@@ -103,7 +103,11 @@ namespace Apotheosis.DebugTool.Core
         public bool WantCaptureMouse { get; private set; }
         public bool WantCaptureKeyboard { get; private set; }
         public bool WantTextInput { get; private set; }
+        public bool ExternalMouseCapture { get; private set; }
         public Vector2 LastMousePos { get; private set; }
+
+        /// <summary>设置由世界空间调试手柄触发的外部鼠标捕获状态（与 ImGui 窗口捕获合并用于泰拉输入隔离）。</summary>
+        public void SetExternalMouseCapture(bool capturing) => ExternalMouseCapture = capturing;
 
         public void Attach()
         {
@@ -225,13 +229,13 @@ namespace Apotheosis.DebugTool.Core
         /// </summary>
         public void ApplyTerrariaInputIsolation(bool isVisible)
         {
-            if (!isVisible)
+            if (!isVisible && !ExternalMouseCapture)
             {
                 ReleaseTerrariaInputLock();
                 return;
             }
 
-            if (WantCaptureMouse)
+            if ((isVisible && WantCaptureMouse) || ExternalMouseCapture)
             {
                 if (!Main.gameMenu && Main.myPlayer >= 0 && Main.myPlayer < Main.player.Length)
                 {
@@ -248,7 +252,7 @@ namespace Apotheosis.DebugTool.Core
                 PlayerInput.ScrollWheelDeltaForUI = 0;
             }
 
-            if (WantCaptureKeyboard)
+            if (isVisible && WantCaptureKeyboard)
             {
                 Main.blockInput = true;
                 _weBlockedGameInput = true;

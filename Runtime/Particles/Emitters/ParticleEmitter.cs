@@ -48,6 +48,23 @@ namespace Apotheosis.Runtime.Particles.Emitters
         private ParticleTemplate? _template;
         private volatile bool _baked;
 
+#if DEBUG
+        // 仅 Development 调试面板使用：非空时将发射与播放态无锁转发至覆盖蓝图，置 null 即无损还原
+        private volatile ParticleEmitter? _debugOverride;
+
+        internal IParticleSpawnRule[] DebugRules => _rules;
+        internal IParticleSpawnModule[] DebugModules => _modules;
+        internal ParticleEmitter EffectiveBlueprint => _debugOverride ?? this;
+        internal bool HasDebugOverride => _debugOverride is not null;
+
+        internal void SetDebugOverride(ParticleEmitter? overrideBlueprint)
+        {
+            if (overrideBlueprint is not null && !overrideBlueprint.IsBaked)
+                throw new InvalidOperationException($"调试覆盖蓝图 '{overrideBlueprint.Name}' 尚未调用 Bake()。");
+            _debugOverride = ReferenceEquals(overrideBlueprint, this) ? null : overrideBlueprint;
+        }
+#endif
+
         /// <summary>发射器蓝图名称。</summary>
         public string Name { get; }
 
@@ -215,6 +232,14 @@ namespace Apotheosis.Runtime.Particles.Emitters
         /// <summary>仅限粒子工作线程调用：按本蓝图模块栈一次性分配并初始化 <paramref name="count"/> 个粒子（完全无状态）。</summary>
         internal void EmitBurstOnWorker(in ParticleEmitContext ctx, int count, ref ParticleRandom rng)
         {
+#if DEBUG
+            ParticleEmitter? ov = _debugOverride;
+            if (ov is not null)
+            {
+                ov.EmitBurstOnWorker(in ctx, count, ref rng);
+                return;
+            }
+#endif
             if (!_baked || _template is null || count <= 0)
                 return;
 
@@ -331,7 +356,12 @@ namespace Apotheosis.Runtime.Particles.Emitters
         private sealed class ParticleEmitterPlayback : IParticleEmitter
         {
             private readonly ParticleEmitter _blueprint;
+#if DEBUG
+            private ParticleEmitter _activeBlueprint;
+            private object?[]? _ruleStates;
+#else
             private readonly object?[]? _ruleStates;
+#endif
 
             private float _delayElapsed;
             private float _elapsed;
@@ -343,26 +373,55 @@ namespace Apotheosis.Runtime.Particles.Emitters
             public ParticleEmitterPlayback(ParticleEmitter blueprint)
             {
                 _blueprint = blueprint;
-                IParticleSpawnRule[] rules = blueprint._rules;
-                if (rules.Length > 0)
-                {
-                    object?[]? states = null;
-                    for (int i = 0; i < rules.Length; i++)
-                    {
-                        object? state = rules[i].CreateState();
-                        if (state is not null)
-                        {
-                            states ??= new object?[rules.Length];
-                            states[i] = state;
-                        }
-                    }
-
-                    _ruleStates = states;
-                }
+#if DEBUG
+                _activeBlueprint = blueprint.EffectiveBlueprint;
+                _ruleStates = CreateRuleStates(_activeBlueprint._rules);
+#else
+                _ruleStates = CreateRuleStates(blueprint._rules);
+#endif
             }
+
+            private static object?[]? CreateRuleStates(IParticleSpawnRule[] rules)
+            {
+                if (rules.Length == 0)
+                    return null;
+
+                object?[]? states = null;
+                for (int i = 0; i < rules.Length; i++)
+                {
+                    object? state = rules[i].CreateState();
+                    if (state is not null)
+                    {
+                        states ??= new object?[rules.Length];
+                        states[i] = state;
+                    }
+                }
+
+                return states;
+            }
+
+#if DEBUG
+            private ParticleEmitter ResolveActiveBlueprint()
+            {
+                ParticleEmitter current = _blueprint.EffectiveBlueprint;
+                if (!ReferenceEquals(current, _activeBlueprint))
+                {
+                    _activeBlueprint = current;
+                    _ruleStates = CreateRuleStates(current._rules);
+                    _delayElapsed = 0f;
+                    _elapsed = 0f;
+                    _hasTicked = false;
+                    _completed = false;
+                }
+                return current;
+            }
+#else
+            private ParticleEmitter ResolveActiveBlueprint() => _blueprint;
+#endif
 
             public void Reset()
             {
+                ParticleEmitter bp = ResolveActiveBlueprint();
                 _delayElapsed = 0f;
                 _elapsed = 0f;
                 _hasTicked = false;
@@ -370,21 +429,22 @@ namespace Apotheosis.Runtime.Particles.Emitters
 
                 if (_ruleStates is not null)
                 {
-                    IParticleSpawnRule[] rules = _blueprint._rules;
+                    IParticleSpawnRule[] rules = bp._rules;
                     for (int i = 0; i < rules.Length; i++)
                         rules[i].ResetState(_ruleStates[i]);
                 }
             }
 
             public void EmitBurst(in ParticleEmitContext ctx, int count, ref ParticleRandom rng)
-                => _blueprint.EmitBurstOnWorker(in ctx, count, ref rng);
+                => ResolveActiveBlueprint().EmitBurstOnWorker(in ctx, count, ref rng);
 
             public void Tick(in ParticleEmitContext ctx, float deltaTime, ref ParticleRandom rng)
             {
+                ParticleEmitter bp = ResolveActiveBlueprint();
                 if (_completed || !(deltaTime > 0f) || !float.IsFinite(deltaTime))
                     return;
 
-                float delay = _blueprint._startDelay;
+                float delay = bp._startDelay;
                 if (_delayElapsed < delay)
                 {
                     float remainDelay = delay - _delayElapsed;
@@ -398,14 +458,14 @@ namespace Apotheosis.Runtime.Particles.Emitters
                     deltaTime -= remainDelay;
                 }
 
-                float duration = _blueprint._duration;
-                bool loop = _blueprint._loop;
-                long emissionCap = _blueprint._maxParticlesPerTick > 0 ? _blueprint._maxParticlesPerTick : int.MaxValue;
+                float duration = bp._duration;
+                bool loop = bp._loop;
+                long emissionCap = bp._maxParticlesPerTick > 0 ? bp._maxParticlesPerTick : int.MaxValue;
                 long totalToEmit = 0;
 
                 if (!loop && duration == 0f)
                 {
-                    totalToEmit += EvaluateRules(0f, 0f, deltaTime, includeStart: true, emissionCap, in ctx, ref rng);
+                    totalToEmit += EvaluateRules(bp, 0f, 0f, deltaTime, includeStart: true, emissionCap, in ctx, ref rng);
                     _hasTicked = true;
                     _completed = true;
                 }
@@ -418,7 +478,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
                     float next = reachedEnd ? duration : prev + deltaTime;
 
                     if (stepDt > 0f || !_hasTicked)
-                        totalToEmit += EvaluateRules(prev, next, stepDt, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
+                        totalToEmit += EvaluateRules(bp, prev, next, stepDt, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
 
                     _elapsed = next;
                     _hasTicked = true;
@@ -429,7 +489,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
                 {
                     float prev = _elapsed;
                     float next = prev + deltaTime;
-                    totalToEmit += EvaluateRules(prev, next, deltaTime, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
+                    totalToEmit += EvaluateRules(bp, prev, next, deltaTime, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
                     _elapsed = next;
                     _hasTicked = true;
                 }
@@ -448,7 +508,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
                         // 按本步剩余预算递减传入，触达单步上限后仅推进时间游标不再多余求值或空耗 RNG
                         long remainingCap = emissionCap - totalToEmit;
                         if (remainingCap > 0)
-                            totalToEmit += EvaluateRules(prev, next, stepDt, includeStart: !_hasTicked, remainingCap, in ctx, ref rng);
+                            totalToEmit += EvaluateRules(bp, prev, next, stepDt, includeStart: !_hasTicked, remainingCap, in ctx, ref rng);
 
                         remaining = reachedEnd ? remaining - toEnd : 0f;
                         if (reachedEnd)
@@ -469,12 +529,12 @@ namespace Apotheosis.Runtime.Particles.Emitters
                     totalToEmit = emissionCap;
 
                 if (totalToEmit > 0)
-                    _blueprint.EmitBurstOnWorker(in ctx, (int)totalToEmit, ref rng);
+                    bp.EmitBurstOnWorker(in ctx, (int)totalToEmit, ref rng);
             }
 
-            private long EvaluateRules(float prevTime, float nextTime, float stepDt, bool includeStart, long emissionCap, in ParticleEmitContext emitCtx, ref ParticleRandom rng)
+            private long EvaluateRules(ParticleEmitter bp, float prevTime, float nextTime, float stepDt, bool includeStart, long emissionCap, in ParticleEmitContext emitCtx, ref ParticleRandom rng)
             {
-                IParticleSpawnRule[] rules = _blueprint._rules;
+                IParticleSpawnRule[] rules = bp._rules;
                 if (rules.Length == 0 || emissionCap <= 0)
                     return 0;
 

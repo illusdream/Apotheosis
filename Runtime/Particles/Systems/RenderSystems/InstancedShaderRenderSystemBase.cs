@@ -209,7 +209,11 @@ namespace Apotheosis.Runtime.Particles.Systems
         protected abstract MeshHandle ResolveBaseMesh(in ParticleRenderBase render, in TRenderData shaderData);
 
         /// <summary>为单个粒子打包传入 Shader 的 <see cref="InstanceData.Custom"/> 四通道自定义数据。</summary>
-        protected abstract Vector4 PackCustomData(in ParticleRenderBase render, in TRenderData shaderData);
+        protected virtual Vector4 PackCustomData(in ParticleRenderBase render, in TRenderData shaderData) => InstanceData.FullUvRect;
+
+        /// <summary>结合空间速度、生命周期与渲染上下文为单个粒子打包 <see cref="InstanceData.Custom"/> 四通道数据。</summary>
+        protected virtual Vector4 PackCustomData(in ParticleSpatial spatial, in ParticleLife life, in ParticleRenderBase render, in TRenderData shaderData, in ParticleRenderContext ctx)
+            => PackCustomData(in render, in shaderData);
 
         public void BeginPack()
         {
@@ -247,6 +251,9 @@ namespace Apotheosis.Runtime.Particles.Systems
             _tripleBuffer.PublishClearedWrite(static set => set.ClearActiveForNewFrame());
         }
 
+        /// <summary>主线程提交单个非空实例化桶后触发的可选钩子（可用于同网格多通道附加提交，如选择性 BloomMask）。</summary>
+        protected virtual void OnAfterSubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder) { }
+
         public void SubmitOnMainThread()
         {
             if (RenderManager.IsUnloading)
@@ -263,7 +270,10 @@ namespace Apotheosis.Runtime.Particles.Systems
             {
                 BucketEntry entry = active[i];
                 if (!entry.Mesh.IsEmpty)
+                {
                     commands.Submit(entry.Target, entry.Material, entry.MeshHandle, entry.SubLayer, entry.SortOrder);
+                    OnAfterSubmitBucket(entry.Target, entry.Material, entry.MeshHandle, entry.SubLayer, entry.SortOrder);
+                }
             }
         }
 
@@ -277,7 +287,7 @@ namespace Apotheosis.Runtime.Particles.Systems
 
         private void Pack2DQuery(ParticleStoreSlot slot, FrameBucketSet writeSet, in ParticleRenderContext ctx)
         {
-            var query = slot.GetOrCreateQuery(Query2DSlot, static s => s.Query<ParticleSpatial, ParticlePose2D, ParticleRenderBase, TRenderData>());
+            var query = slot.GetOrCreateQuery(Query2DSlot, static s => s.Query<ParticleSpatial, ParticleLife, ParticlePose2D, ParticleRenderBase, TRenderData>());
             bool isLocal = ctx.IsLocalSpace;
             bool hasTargetOverride = ctx.TargetOverride.HasValue;
             RenderTargetHandle overrideTarget = hasTargetOverride ? ctx.TargetOverride!.Value : default;
@@ -286,9 +296,10 @@ namespace Apotheosis.Runtime.Particles.Systems
             RenderBucketKey lastKey = default;
             InstancedMesh? lastMesh = null;
 
-            foreach (var (spatialChunk, poseChunk, renderChunk, dataChunk, _) in query.Chunks)
+            foreach (var (spatialChunk, lifeChunk, poseChunk, renderChunk, dataChunk, _) in query.Chunks)
             {
                 ReadOnlySpan<ParticleSpatial> spatials = spatialChunk.Span;
+                ReadOnlySpan<ParticleLife> lives = lifeChunk.Span;
                 ReadOnlySpan<ParticlePose2D> poses = poseChunk.Span;
                 ReadOnlySpan<ParticleRenderBase> renders = renderChunk.Span;
                 ReadOnlySpan<TRenderData> datas = dataChunk.Span;
@@ -330,7 +341,9 @@ namespace Apotheosis.Runtime.Particles.Systems
                     if (bucketMesh is null)
                         continue;
 
-                    Vector3 pos = spatials[i].Position;
+                    ref readonly ParticleSpatial spatial = ref spatials[i];
+                    ref readonly ParticleLife life = ref lives[i];
+                    Vector3 pos = spatial.Position;
                     (float sin, float cos) = MathF.SinCos(pose.Rotation);
                     float m11 = sx * cos;
                     float m12 = sx * sin;
@@ -345,7 +358,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                         posY -= m12 * render.Pivot.X + m22 * render.Pivot.Y;
                     }
 
-                    Vector4 custom = PackCustomData(in render, in data);
+                    Vector4 custom = PackCustomData(in spatial, in life, in render, in data, in ctx);
                     InstanceData inst;
                     if (!isLocal)
                     {
@@ -378,7 +391,7 @@ namespace Apotheosis.Runtime.Particles.Systems
 
         private void Pack3DQuery(ParticleStoreSlot slot, FrameBucketSet writeSet, in ParticleRenderContext ctx)
         {
-            var query = slot.GetOrCreateQuery(Query3DSlot, static s => s.Query<ParticleSpatial, ParticlePose3D, ParticleRenderBase, TRenderData>());
+            var query = slot.GetOrCreateQuery(Query3DSlot, static s => s.Query<ParticleSpatial, ParticleLife, ParticlePose3D, ParticleRenderBase, TRenderData>());
             bool isLocal = ctx.IsLocalSpace;
             bool hasTargetOverride = ctx.TargetOverride.HasValue;
             RenderTargetHandle overrideTarget = hasTargetOverride ? ctx.TargetOverride!.Value : default;
@@ -392,9 +405,10 @@ namespace Apotheosis.Runtime.Particles.Systems
             RenderBucketKey lastKey = default;
             InstancedMesh? lastMesh = null;
 
-            foreach (var (spatialChunk, poseChunk, renderChunk, dataChunk, _) in query.Chunks)
+            foreach (var (spatialChunk, lifeChunk, poseChunk, renderChunk, dataChunk, _) in query.Chunks)
             {
                 ReadOnlySpan<ParticleSpatial> spatials = spatialChunk.Span;
+                ReadOnlySpan<ParticleLife> lives = lifeChunk.Span;
                 ReadOnlySpan<ParticlePose3D> poses = poseChunk.Span;
                 ReadOnlySpan<ParticleRenderBase> renders = renderChunk.Span;
                 ReadOnlySpan<TRenderData> datas = dataChunk.Span;
@@ -416,7 +430,9 @@ namespace Apotheosis.Runtime.Particles.Systems
                     if (!baseMesh.IsValid)
                         continue;
 
-                    Vector3 pos = spatials[i].Position;
+                    ref readonly ParticleSpatial spatial = ref spatials[i];
+                    ref readonly ParticleLife life = ref lives[i];
+                    Vector3 pos = spatial.Position;
                     Quaternion q = NormalizeSafe(pose.Rotation);
                     InstanceData inst;
 
@@ -466,7 +482,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                             TransformCol1 = new Vector4(m12, m22, 0f, posY),
                             TransformCol2 = new Vector4(0f, 0f, 1f, worldPos.Z),
                             Color = render.Color,
-                            Custom = PackCustomData(in render, in data),
+                            Custom = PackCustomData(in spatial, in life, in render, in data, in ctx),
                         };
                     }
                     else
@@ -503,7 +519,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                             tz -= m13 * render.Pivot.X + m23 * render.Pivot.Y;
                         }
 
-                        Vector4 custom = PackCustomData(in render, in data);
+                        Vector4 custom = PackCustomData(in spatial, in life, in render, in data, in ctx);
                         if (!isLocal)
                         {
                             inst = new InstanceData

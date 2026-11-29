@@ -82,7 +82,7 @@ namespace Apotheosis.DebugTool.Gizmos
                 GlobalOpacity = Math.Clamp(settings.GlobalOpacity, 0.05f, 1.0f),
                 ThicknessScale = Math.Clamp(settings.ThicknessScale, 0.25f, 4.0f)
             };
-
+            
             lock (buffer.SyncRoot)
             {
                 buffer.CollectOverlayProvidersLocked();

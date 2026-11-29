@@ -89,6 +89,23 @@ namespace Apotheosis.Runtime.Particles.Systems
                         col.StuckMask = 0;
                     }
 
+                    // 起点中心已位于实心物块内部时严格阻断：避免扫掠误判为从外部撞击表面而反向瞬移或穿地
+                    if (HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, prevPos.X, prevPos.Y, out _))
+                    {
+                        if (col.Mode == ParticleTileCollisionMode.Destroy)
+                        {
+                            cmd.DeleteEntity(ids[i]);
+                            anyDeleted = true;
+                            continue;
+                        }
+
+                        if (col.Mode == ParticleTileCollisionMode.Stick)
+                            col.StuckMask = StuckInside;
+
+                        WriteBackSpatial(ref spatial, prevPos, Vector3.Zero, isLocal, in ctx.InverseOriginMatrix);
+                        continue;
+                    }
+
                     // 高速粒子（>7px/步，覆盖半砖与单格墙）启用上限 8 段零 GC 子步扫掠，低速粒子直走单步快路径
                     float totalDx = worldPos.X - prevPos.X;
                     float totalDy = worldPos.Y - prevPos.Y;
@@ -138,11 +155,6 @@ namespace Apotheosis.Runtime.Particles.Systems
                                     : (hitTy + 1) * TileSize + radius + SurfaceEpsilon;
                             }
                         }
-                        else if (!hitX && s == 0 && HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, resolvedY, out _))
-                        {
-                            hitY = true;
-                            hitMask |= StuckInside;
-                        }
 
                         if (hitX || hitY)
                             break;
@@ -153,6 +165,20 @@ namespace Apotheosis.Runtime.Particles.Systems
 
                     if (!hitX && !hitY)
                         continue;
+
+                    // 若窄缝/半砖碰撞半径推离意外把中心压入对侧实心块，回退至本子步安全位置，防止二次嵌块或穿墙
+                    if (col.Mode != ParticleTileCollisionMode.Destroy && HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, resolvedY, out _))
+                    {
+                        if (hitX && !HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, curX, resolvedY, out _))
+                            resolvedX = curX;
+                        else if (hitY && !HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, curY, out _))
+                            resolvedY = curY;
+                        else
+                        {
+                            resolvedX = curX;
+                            resolvedY = curY;
+                        }
+                    }
 
                     switch (col.Mode)
                     {

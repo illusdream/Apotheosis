@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using Apotheosis.DebugTool.Gizmos;
+using Apotheosis.DebugTool.Handles;
 using Apotheosis.DebugTool.Layout;
 using Apotheosis.DebugTool.Renderer;
 using Apotheosis.DebugTool.Theme;
@@ -42,6 +43,7 @@ namespace Apotheosis.DebugTool.Core
         private static DebugShellWindow? _shellWindow;
         private static GizmoCommandBuffer? _gizmoBuffer;
         private static GizmoOverlayRenderer? _gizmoRenderer;
+        private static DebugHandleContext? _handleContext;
         private static Stopwatch? _frameTimer;
 
         public static DebugThemeSettings Settings { get; } = new();
@@ -72,6 +74,7 @@ namespace Apotheosis.DebugTool.Core
             _shellWindow = new DebugShellWindow();
             _gizmoBuffer = new GizmoCommandBuffer(GizmoSettings);
             _gizmoRenderer = new GizmoOverlayRenderer();
+            _handleContext = new DebugHandleContext();
             DebugGizmos.AttachSink(_gizmoBuffer);
             _frameTimer = Stopwatch.StartNew();
 
@@ -97,6 +100,21 @@ namespace Apotheosis.DebugTool.Core
         public static void OnWorldUnload()
         {
             _gizmoBuffer?.ClearWorldTransient();
+            _handleContext?.Reset();
+            _input?.SetExternalMouseCapture(false);
+
+            if (_registry is not null)
+            {
+                var panels = _registry.Panels;
+                for (int i = 0; i < panels.Count; i++)
+                {
+                    if (panels[i] is IDebugHandlePanel handlePanel)
+                    {
+                        try { handlePanel.OnWorldUnload(); }
+                        catch { /* 忽略卸载期间单面板异常 */ }
+                    }
+                }
+            }
         }
 
         public static void Shutdown()
@@ -111,6 +129,8 @@ namespace Apotheosis.DebugTool.Core
             }
 
             _gizmoRenderer = null;
+            _handleContext?.Reset();
+            _handleContext = null;
             WorldScreenTransform.ResetCurrent();
 
             if (_hooksInstalled)
@@ -183,7 +203,7 @@ namespace Apotheosis.DebugTool.Core
                     }
                 }
 
-                if (!IsVisible || Main.instance is null || !Main.instance.IsActive)
+                if ((!IsVisible && !_input.ExternalMouseCapture) || Main.instance is null || !Main.instance.IsActive)
                     SyncSystemCursor(false);
 
                 // 在原版输入逻辑前同步键盘屏蔽状态，避免在 ImGui 打字触发快捷键
@@ -319,7 +339,36 @@ namespace Apotheosis.DebugTool.Core
                 ImGui.NewFrame();
 
                 if (drawGizmos && _gizmoBuffer is not null && _gizmoRenderer is not null)
+                {
                     _gizmoRenderer.Render(_gizmoBuffer, fbWidth, fbHeight);
+
+                    if (_handleContext is not null)
+                    {
+                        // 手柄作为 Gizmos 的交互层随其开关同步工作；面板窗口悬停优先于世界手柄
+                        bool uiBlockingHandles = drawShell && io.WantCaptureMouse;
+                        _handleContext.BeginFrame(fbWidth, fbHeight, ImGui.GetBackgroundDrawList(), uiBlockingHandles);
+
+                        var panels = _registry.Panels;
+                        for (int i = 0; i < panels.Count; i++)
+                        {
+                            if (panels[i] is IDebugHandlePanel handlePanel)
+                            {
+                                try { handlePanel.OnDrawHandles(_handleContext); }
+                                catch { /* 单面板手柄异常不阻断渲染 */ }
+                            }
+                        }
+
+                        _handleContext.EndFrame();
+                        _input.SetExternalMouseCapture(_handleContext.IsCapturingMouse);
+                    }
+                }
+                else
+                {
+                    _handleContext?.Reset();
+                    _input.SetExternalMouseCapture(false);
+                }
+
+                bool handleCapturing = _handleContext is { IsCapturingMouse: true };
 
                 if (drawShell)
                 {
@@ -328,17 +377,18 @@ namespace Apotheosis.DebugTool.Core
                     if (!open)
                     {
                         IsVisible = false;
-                        _input.ReleaseTerrariaInputLock();
-                        SyncSystemCursor(false);
+                        if (!handleCapturing)
+                            _input.ReleaseTerrariaInputLock();
+                        SyncSystemCursor(handleCapturing && Main.instance is { IsActive: true });
                     }
                     else
                     {
-                        SyncSystemCursor(io.WantCaptureMouse && Main.instance is { IsActive: true });
+                        SyncSystemCursor((io.WantCaptureMouse || handleCapturing) && Main.instance is { IsActive: true });
                     }
                 }
                 else
                 {
-                    SyncSystemCursor(false);
+                    SyncSystemCursor(handleCapturing && Main.instance is { IsActive: true });
                 }
 
                 ImGui.Render();
@@ -356,8 +406,8 @@ namespace Apotheosis.DebugTool.Core
 
         private static void Hook_DrawCursor(On_Main.orig_DrawCursor orig, Microsoft.Xna.Framework.Vector2 bonus, bool smart)
         {
-            // 光标悬停在 ImGui 面板上方时改由 Windows 系统光标显示，跳过原版软件光标避免半透明背景透出双光标
-            if (IsVisible && _input is { WantCaptureMouse: true } && _weShowedSystemCursor)
+            // 光标悬停在 ImGui 面板或世界调试手柄上方时改由 Windows 系统光标显示，跳过原版软件光标避免双光标
+            if (_input is not null && ((IsVisible && _input.WantCaptureMouse) || _input.ExternalMouseCapture) && _weShowedSystemCursor)
                 return;
 
             orig(bonus, smart);
@@ -365,7 +415,7 @@ namespace Apotheosis.DebugTool.Core
 
         private static Microsoft.Xna.Framework.Vector2 Hook_DrawThickCursor(On_Main.orig_DrawThickCursor orig, bool smart)
         {
-            if (IsVisible && _input is { WantCaptureMouse: true } && _weShowedSystemCursor)
+            if (_input is not null && ((IsVisible && _input.WantCaptureMouse) || _input.ExternalMouseCapture) && _weShowedSystemCursor)
                 return Microsoft.Xna.Framework.Vector2.Zero;
 
             return orig(smart);

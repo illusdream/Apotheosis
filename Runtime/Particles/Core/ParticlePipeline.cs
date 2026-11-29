@@ -35,6 +35,8 @@ namespace Apotheosis.Runtime.Particles.Core
             _renderSystems = new IParticleRenderSystem[]
             {
                 new BasicQuadRenderSystem(),
+                new FogRenderSystem(),
+                new EndGlitchRenderSystem(),
             };
         }
 

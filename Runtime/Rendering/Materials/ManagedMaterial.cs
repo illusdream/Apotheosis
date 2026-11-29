@@ -299,6 +299,22 @@ namespace Apotheosis.Runtime.Rendering.Materials
             return this;
         }
 
+#if DEBUG
+        internal Texture? TryGetDebugPrimaryTexture()
+        {
+            lock (_paramLock)
+            {
+                ReadOnlySpan<ParamEntry> entries = _params.AsReadOnlySpan();
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    if (entries[i].Kind == ParamKind.Texture && entries[i].Slot == PrimaryTextureSlot)
+                        return entries[i].RefValue as Texture;
+                }
+            }
+            return null;
+        }
+#endif
+
         /// <summary>将材质管线状态与参数应用到 GPU 并激活对应 Pass。</summary>
         internal bool ApplyToGpu(GraphicsDevice gd, in RenderFrameContext context, bool applyPipelineStates, bool applyUniforms, bool hasWorldMatrix, in Matrix worldMatrix)
         {
