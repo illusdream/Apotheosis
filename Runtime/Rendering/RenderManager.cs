@@ -23,6 +23,7 @@ namespace Apotheosis.Runtime.Rendering
         private static readonly object _lifecycleLock = new();
         private static volatile bool _unloading;
         private static int _activePreDrawSubmitCount;
+        private static int _preDrawSubmitThreadId;
 
         private static RenderFrameContext _frameContext;
         private static ulong _frameCounter;
@@ -73,6 +74,21 @@ namespace Apotheosis.Runtime.Rendering
 
         /// <summary>每渲染帧开始前在主线程触发的通用提交事件。</summary>
         public static event Action? OnPreDrawSubmit;
+
+        /// <summary>安全退订 <see cref="OnPreDrawSubmit"/>，并在跨线程卸载时等待当前帧提交返回。</summary>
+        public static void UnsubscribePreDrawSubmit(Action handler)
+        {
+            lock (_lifecycleLock)
+                OnPreDrawSubmit -= handler;
+
+            // 仅在非提交回调线程（如 tML 后台卸载线程）等待在途提交返回，避免回调内自退订死锁
+            if (Environment.CurrentManagedThreadId != Volatile.Read(ref _preDrawSubmitThreadId))
+            {
+                var spin = new SpinWait();
+                while (Volatile.Read(ref _activePreDrawSubmitCount) > 0)
+                    spin.SpinOnce();
+            }
+        }
 
         /// <summary>当前渲染帧号。</summary>
         public static ulong FrameId => Volatile.Read(ref _frameCounter);
@@ -221,11 +237,13 @@ namespace Apotheosis.Runtime.Rendering
             {
                 try
                 {
+                    Volatile.Write(ref _preDrawSubmitThreadId, Environment.CurrentManagedThreadId);
                     if (!_unloading)
                         submitHandlers.Invoke();
                 }
                 finally
                 {
+                    Volatile.Write(ref _preDrawSubmitThreadId, 0);
                     Interlocked.Decrement(ref _activePreDrawSubmitCount);
                 }
             }

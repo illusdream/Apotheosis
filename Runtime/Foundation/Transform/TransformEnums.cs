@@ -22,6 +22,16 @@ namespace Apotheosis.Runtime.Foundation.Transform
         WorldUnload = 3
     }
 
+    /// <summary>父节点被清理时当前子节点的处理策略。</summary>
+    public enum TransformParentCleanupPolicy : byte
+    {
+        /// <summary>跟随父节点一并级联清理（默认）。</summary>
+        CascadeCleanup = 0,
+
+        /// <summary>保持当前世界空间姿态脱离父节点，成为独立根节点。</summary>
+        DetachToWorld = 1
+    }
+
     /// <summary>
     /// 节点与关联实体之间的自动同步方向。
     /// </summary>

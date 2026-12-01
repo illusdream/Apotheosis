@@ -70,6 +70,9 @@ namespace Apotheosis.Runtime.Foundation.Transform
         /// </summary>
         public Func<TransformNode, TransformCleanupReason, bool>? ShouldCleanupTargetPredicate { get; set; }
 
+        /// <summary>父节点被清理时当前子节点的处理策略（世界卸载时强制级联清理）。</summary>
+        public TransformParentCleanupPolicy ParentCleanupPolicy { get; set; } = TransformParentCleanupPolicy.CascadeCleanup;
+
         /// <summary>构造位于原点、无旋转、单位缩放的变换节点（非池化）。</summary>
         public TransformNode(string? name = null)
             : this(Transform3D.Identity, name)
@@ -626,11 +629,21 @@ namespace Apotheosis.Runtime.Foundation.Transform
             _isCleaningUp = true;
             try
             {
-                // 1. 先倒序递归清理子节点（确保子节点在清理瞬间仍可读取父节点最后的世界坐标）
+                // 1. 先倒序处理子节点（确保子节点在清理或脱离瞬间仍可读取父节点最后的世界坐标）
                 while (_children.Count > 0)
                 {
                     TransformNode child = _children[^1];
-                    child.Cleanup(TransformCleanupReason.ParentCleaned);
+                    if (reason != TransformCleanupReason.WorldUnload && !child.IsDisposed && child.ParentCleanupPolicy == TransformParentCleanupPolicy.DetachToWorld)
+                    {
+                        child.SetParent(null, worldPositionStays: true);
+                    }
+                    else
+                    {
+                        TransformCleanupReason childReason = reason == TransformCleanupReason.WorldUnload
+                            ? TransformCleanupReason.WorldUnload
+                            : TransformCleanupReason.ParentCleaned;
+                        child.Cleanup(childReason);
+                    }
 
                     if (_children.Count > 0 && ReferenceEquals(_children[^1], child))
                     {
@@ -709,6 +722,7 @@ namespace Apotheosis.Runtime.Foundation.Transform
         {
             Name = null;
             ShouldCleanupTargetPredicate = null;
+            ParentCleanupPolicy = TransformParentCleanupPolicy.CascadeCleanup;
             _depth = 0;
             _worldListIndex = RuntimeConstants.InvalidIndex;
             _local = Transform3D.Identity;
