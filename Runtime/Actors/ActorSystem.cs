@@ -3,7 +3,6 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
-using System.Threading;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Rendering;
 using log4net;
@@ -59,40 +58,35 @@ namespace Apotheosis.Runtime.Actors
 
         private static volatile bool _unloading;
         private static bool _isClearingWorld;
-        private static int _worldSession = 1;
 
         // 负数临时 ID 进程内持续递减且跨世界不重置
         private static int _nextTransientId;
         private static int _nextWorldId = 1;
-        private static int _nextPlayerId = 1;
         private static ILog? _logger;
 
         public static int ActiveActorCount => _actors.Count;
         internal static bool IsClearingWorld => _isClearingWorld;
-        internal static int WorldSession => Volatile.Read(ref _worldSession);
 
         // ==================== Actor 接口 ====================
 
         /// <summary>创建默认基类 Actor 并返回句柄。</summary>
-        public static ActorHandle CreateActor(ActorPersistence persistence = ActorPersistence.Transient, int ownerPlayerIndex = RuntimeConstants.InvalidIndex)
-            => CreateActor(new Actor(), persistence, ownerPlayerIndex);
+        public static ActorHandle CreateActor(ActorPersistence persistence = ActorPersistence.Transient)
+            => CreateActor(new Actor(), persistence);
 
         /// <summary>创建指定子类 Actor 并返回句柄。</summary>
-        public static ActorHandle CreateActor<TActor>(ActorPersistence persistence = ActorPersistence.Transient, int ownerPlayerIndex = RuntimeConstants.InvalidIndex) where TActor : Actor, new()
-            => CreateActor(new TActor(), persistence, ownerPlayerIndex);
+        public static ActorHandle CreateActor<TActor>(ActorPersistence persistence = ActorPersistence.Transient) where TActor : Actor, new()
+            => CreateActor(new TActor(), persistence);
 
         /// <summary>注册外部构造的 Actor，依次触发 <see cref="Actor.Build"/>、<see cref="Actor.OnCreate"/> 与启用。</summary>
-        public static ActorHandle CreateActor(Actor actor, ActorPersistence persistence = ActorPersistence.Transient, int ownerPlayerIndex = RuntimeConstants.InvalidIndex)
+        public static ActorHandle CreateActor(Actor actor, ActorPersistence persistence = ActorPersistence.Transient)
         {
             ArgumentNullException.ThrowIfNull(actor);
-            if (persistence == ActorPersistence.Player && ownerPlayerIndex < 0)
-                throw new ArgumentOutOfRangeException(nameof(ownerPlayerIndex), "Player 持久化 Actor 必须指定有效的玩家索引。");
             if (_unloading) return ActorHandle.Invalid;
             if (actor.IsAlive || actor.Id != RuntimeConstants.IndexNone)
                 throw new InvalidOperationException("该 Actor 实例已注册，禁止重复注册。");
 
             int id = AllocateId(persistence);
-            InitActor(actor, id, persistence, ownerPlayerIndex);
+            InitActor(actor, id);
             _actors.Add(id, actor);
 
             try
@@ -114,6 +108,13 @@ namespace Apotheosis.Runtime.Actors
         public static bool IsAlive(ActorHandle handle) => TryGetLiveActor(handle, out _);
         public static bool TryGetActor(ActorHandle handle, [NotNullWhen(true)] out Actor? actor) => TryGetLiveActor(handle, out actor);
 
+        public static bool TryGetActor<TActor>(ActorHandle handle, [NotNullWhen(true)] out TActor? actor) where TActor : Actor
+        {
+            if (TryGetLiveActor(handle, out Actor? raw) && raw is TActor typed) { actor = typed; return true; }
+            actor = null;
+            return false;
+        }
+
         public static bool SetActorEnabled(ActorHandle handle, bool enabled)
         {
             if (!TryGetLiveActor(handle, out Actor? actor)) return false;
@@ -121,9 +122,10 @@ namespace Apotheosis.Runtime.Actors
             return true;
         }
 
-        public static bool DestroyActor(ActorHandle handle)
+        public static bool DestroyActor(ActorHandle handle, bool force = false)
         {
             if (!TryGetLiveActor(handle, out Actor? actor)) return false;
+            if (!force && !actor.AllowExternalDestroy) return false;
             DestroyActorInternal(actor);
             return true;
         }
@@ -215,7 +217,7 @@ namespace Apotheosis.Runtime.Actors
             return true;
         }
 
-        // ==================== ModSystem 钩子与 Player 桥接 ====================
+        // ==================== ModSystem 钩子 ====================
 
         public override void Load()
         {
@@ -225,7 +227,6 @@ namespace Apotheosis.Runtime.Actors
             if (!Main.dedServ) RenderManager.OnPreDrawSubmit += OnPreDrawSubmit;
         }
 
-        public override void OnWorldLoad() => IncrementWorldSession();
         public override void PreUpdateEntities() { if (!_unloading) _preUpdateBucket.ForEach(InvokeUpdate); }
 
         public override void PostUpdateEverything()
@@ -239,18 +240,58 @@ namespace Apotheosis.Runtime.Actors
         {
             if (_unloading) return;
             tag[KeyNextWorldId] = _nextWorldId;
-            List<TagCompound>? list = SerializeActors(ActorPersistence.World, RuntimeConstants.InvalidIndex);
+
+            List<TagCompound>? list = null;
+            foreach (Actor actor in _actors.Values)
+            {
+                if (!actor.IsAlive || actor.IsDestroying || actor.Id <= 0) continue;
+                (list ??= new List<TagCompound>()).Add(SerializeActor(actor, includeId: true, includeType: true));
+            }
+
             if (list is not null) tag[KeyActors] = list;
         }
 
         public override void LoadWorldData(TagCompound tag)
         {
             if (_unloading) return;
-            _nextWorldId = Math.Clamp(tag.ContainsKey(KeyNextWorldId) ? tag.GetInt(KeyNextWorldId) : 1, 1, ActorHandle.PersistenceValueMask);
-            if (tag.TryGet(KeyActors, out List<TagCompound> list)) RestoreActors(list, ActorPersistence.World, RuntimeConstants.InvalidIndex);
+            _nextWorldId = Math.Clamp(tag.ContainsKey(KeyNextWorldId) ? tag.GetInt(KeyNextWorldId) : 1, 1, int.MaxValue);
+            if (!tag.TryGet(KeyActors, out List<TagCompound> list)) return;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                TagCompound actorTag = list[i];
+                Actor? actor;
+                try
+                {
+                    actor = actorTag.ContainsKey(KeyType)
+                        ? (ResolveType(actorTag.GetString(KeyType)) is { IsAbstract: false } t && typeof(Actor).IsAssignableFrom(t) ? Activator.CreateInstance(t, true) as Actor : null)
+                        : new Actor();
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn($"[ActorSystem] 实例化持久化 Actor 失败，已跳过该实体: {ex.Message}");
+                    continue;
+                }
+
+                if (actor is null) continue;
+
+                int id;
+                if (actorTag.GetInt(KeyId) is int savedId && savedId > 0 && !_actors.ContainsKey(savedId))
+                {
+                    id = savedId;
+                    if (id >= _nextWorldId && id < int.MaxValue) _nextWorldId = id + 1;
+                }
+                else
+                {
+                    id = AllocateId(ActorPersistence.World);
+                }
+
+                RestoreActorInternal(actor, id, actorTag);
+            }
         }
 
-        public override void OnWorldUnload() { ClearAllActors(); _nextWorldId = 1; _nextPlayerId = 1; IncrementWorldSession(); }
+        public override void OnWorldLoad() { ClearAllActors(); _nextWorldId = 1; }
+        public override void OnWorldUnload() { ClearAllActors(); _nextWorldId = 1; }
 
         public override void Unload()
         {
@@ -258,35 +299,47 @@ namespace Apotheosis.Runtime.Actors
             if (!Main.dedServ) RenderManager.UnsubscribePreDrawSubmit(OnPreDrawSubmit);
             ClearAllActors();
             _nextWorldId = 1;
-            _nextPlayerId = 1;
             _logger = null;
-            IncrementWorldSession();
         }
 
-        internal static TagCompound? SavePlayerActors(int playerIndex)
+        // ==================== 内部序列化原语 ====================
+
+        internal static TagCompound SerializeActor(Actor actor, bool includeId, bool includeType)
         {
-            if (_unloading || playerIndex < 0) return null;
-            List<TagCompound>? list = SerializeActors(ActorPersistence.Player, playerIndex);
-            return list is not null ? new TagCompound { [KeyActors] = list } : null;
+            var actorTag = new TagCompound();
+            if (includeId) actorTag[KeyId] = actor.Id;
+            if (includeType && actor.GetType() != typeof(Actor)) actorTag[KeyType] = FormatTypeName(actor.GetType());
+            if (!actor.IsEnabled) actorTag[KeyEnabled] = false;
+
+            var data = new TagCompound();
+            actor.SaveData(data);
+            if (data.Count > 0) actorTag[KeyData] = data;
+
+            List<TagCompound>? compTags = null;
+            foreach (Component comp in actor.Components.Values)
+            {
+                if (comp is not IActorSerializable ser) continue;
+                var compTag = new TagCompound { [KeyType] = FormatTypeName(comp.GetType()) };
+                if (!comp.SelfEnabled) compTag[KeyEnabled] = false;
+                var compData = new TagCompound();
+                ser.SaveData(compData);
+                if (compData.Count > 0) compTag[KeyData] = compData;
+                (compTags ??= new List<TagCompound>()).Add(compTag);
+            }
+
+            if (compTags is not null) actorTag[KeyComponents] = compTags;
+            return actorTag;
         }
 
-        internal static void LoadPlayerActors(int playerIndex, TagCompound tag)
+        internal static ActorHandle RestoreTransientActor(Actor actor, TagCompound actorTag)
         {
-            if (!_unloading && playerIndex >= 0 && tag.TryGet(KeyActors, out List<TagCompound> list))
-                RestoreActors(list, ActorPersistence.Player, playerIndex);
-        }
+            ArgumentNullException.ThrowIfNull(actor);
+            ArgumentNullException.ThrowIfNull(actorTag);
+            if (_unloading) return ActorHandle.Invalid;
+            if (actor.IsAlive || actor.Id != RuntimeConstants.IndexNone)
+                throw new InvalidOperationException("该 Actor 实例已注册，禁止重复注册。");
 
-        internal static void DestroyPlayerActors(int playerIndex)
-        {
-            if (playerIndex < 0) return;
-            List<Actor>? targets = null;
-            foreach (Actor actor in _actors.Values)
-                if (actor.IsAlive && !actor.IsDestroying && actor.Persistence == ActorPersistence.Player && actor.OwnerPlayerIndex == playerIndex)
-                    (targets ??= new List<Actor>()).Add(actor);
-
-            if (targets is null) return;
-            for (int i = 0; i < targets.Count; i++)
-                if (targets[i].IsAlive && !targets[i].IsDestroying) DestroyActorInternal(targets[i]);
+            return RestoreActorInternal(actor, AllocateId(ActorPersistence.Transient), actorTag);
         }
 
         // ==================== 内部实现 ====================
@@ -309,11 +362,9 @@ namespace Apotheosis.Runtime.Actors
             return false;
         }
 
-        private static void InitActor(Actor actor, int id, ActorPersistence persistence, int ownerPlayerIndex)
+        private static void InitActor(Actor actor, int id)
         {
             actor.Id = id;
-            actor.Persistence = persistence;
-            actor.OwnerPlayerIndex = persistence == ActorPersistence.Player ? ownerPlayerIndex : RuntimeConstants.InvalidIndex;
             actor.IsAlive = true;
             actor.IsEnabled = false;
             actor.IsDestroying = false;
@@ -336,7 +387,7 @@ namespace Apotheosis.Runtime.Actors
             else
             {
                 List<Component> snapshot = new(actor.Components.Values);
-                for (int i = snapshot.Count - 1; i >= 0; i--)
+                for (int i = snapshot.Count - 1; i >= 0 && actor.IsAlive && !actor.IsDestroying && !actor.IsEnabled; i--)
                     if (snapshot[i].IsAttached && snapshot[i].IsActive) DeactivateComponent(snapshot[i]);
                 if (actor.IsAlive && !actor.IsDestroying && !actor.IsEnabled) 
                     actor.OnDisable();
@@ -386,11 +437,20 @@ namespace Apotheosis.Runtime.Actors
         private static void RemoveComponentInternal(Actor actor, Component comp)
         {
             if (!comp.IsAttached) return;
-            if (comp.IsActive) DeactivateComponent(comp);
+
+            // 先摘除归属状态，防止 OnDisable 重入再次移除导致双 OnDetach 或异常后残留僵尸组件
             actor.Components.Remove(comp.ComponentId);
-            comp.IsActive = false;
             comp.IsAttached = false;
-            comp.OnDetach();
+
+            try
+            {
+                if (comp.IsActive) DeactivateComponent(comp);
+            }
+            finally
+            {
+                comp.IsActive = false;
+                comp.OnDetach();
+            }
         }
 
         private static void ActivateComponent(Component comp)
@@ -398,7 +458,17 @@ namespace Apotheosis.Runtime.Actors
             comp.IsActive = true;
             if (comp is IActorUpdatable u) GetUpdateBucket(u.UpdatePhase).Add(comp, u);
             if (!Main.dedServ && comp is IActorRenderable r) _renderBucket.Add(comp, r);
-            comp.OnEnable();
+
+            try
+            {
+                comp.OnEnable();
+            }
+            catch
+            {
+                comp.IsActive = false;
+                UnregisterBuckets(comp);
+                throw;
+            }
         }
 
         private static void DeactivateComponent(Component comp)
@@ -432,109 +502,68 @@ namespace Apotheosis.Runtime.Actors
                 }
             }
 
-            ref int cursor = ref (persistence == ActorPersistence.World ? ref _nextWorldId : ref _nextPlayerId);
-            int mask = persistence == ActorPersistence.Player ? ActorHandle.PlayerPersistenceBit : 0;
-            while (cursor > 0 && cursor <= ActorHandle.PersistenceValueMask)
+            while (_nextWorldId > 0)
             {
-                int id = mask | cursor++;
+                int id = _nextWorldId;
+                _nextWorldId = id < int.MaxValue ? id + 1 : 0;
                 if (!_actors.ContainsKey(id)) return id;
             }
 
-            throw new InvalidOperationException($"{persistence} 持久化 Actor ID 已耗尽。");
+            throw new InvalidOperationException("World 持久化 Actor ID 已耗尽。");
         }
 
-        private static List<TagCompound>? SerializeActors(ActorPersistence persistence, int ownerPlayerIndex)
+        private static ActorHandle RestoreActorInternal(Actor actor, int id, TagCompound actorTag)
         {
-            List<TagCompound>? list = null;
-            foreach (Actor actor in _actors.Values)
+            try
             {
-                if (!actor.IsAlive || actor.IsDestroying || actor.Persistence != persistence) continue;
-                if (persistence == ActorPersistence.Player && actor.OwnerPlayerIndex != ownerPlayerIndex) continue;
+                InitActor(actor, id);
+                _actors.Add(id, actor);
 
-                var actorTag = new TagCompound();
-                if (persistence == ActorPersistence.World) actorTag[KeyId] = actor.Id;
-                if (actor.GetType() != typeof(Actor)) actorTag[KeyType] = FormatTypeName(actor.GetType());
-                if (!actor.IsEnabled) actorTag[KeyEnabled] = false;
+                if (actorTag.TryGet(KeyData, out TagCompound data)) actor.LoadData(data);
 
-                var data = new TagCompound();
-                actor.SaveData(data);
-                if (data.Count > 0) actorTag[KeyData] = data;
-
-                List<TagCompound>? compTags = null;
-                foreach (Component comp in actor.Components.Values)
+                if (actorTag.TryGet(KeyComponents, out List<TagCompound> compTags))
                 {
-                    if (comp is not IActorSerializable ser) continue;
-                    var compTag = new TagCompound { [KeyType] = FormatTypeName(comp.GetType()) };
-                    if (!comp.SelfEnabled) compTag[KeyEnabled] = false;
-                    var compData = new TagCompound();
-                    ser.SaveData(compData);
-                    if (compData.Count > 0) compTag[KeyData] = compData;
-                    (compTags ??= new List<TagCompound>()).Add(compTag);
-                }
-
-                if (compTags is not null) actorTag[KeyComponents] = compTags;
-                (list ??= new List<TagCompound>()).Add(actorTag);
-            }
-
-            return list;
-        }
-
-        private static void RestoreActors(List<TagCompound> actorTags, ActorPersistence persistence, int ownerPlayerIndex)
-        {
-            for (int i = 0; i < actorTags.Count; i++)
-            {
-                TagCompound actorTag = actorTags[i];
-                Actor? actor = null;
-                try
-                {
-                    actor = actorTag.ContainsKey(KeyType)
-                        ? (ResolveType(actorTag.GetString(KeyType)) is { IsAbstract: false } t && typeof(Actor).IsAssignableFrom(t) ? Activator.CreateInstance(t, true) as Actor : null)
-                        : new Actor();
-                    if (actor is null) continue;
-
-                    int id;
-                    if (persistence == ActorPersistence.World && actorTag.GetInt(KeyId) is int savedId && savedId > 0 && (savedId & ActorHandle.PlayerPersistenceBit) == 0 && !_actors.ContainsKey(savedId))
+                    for (int j = 0; j < compTags.Count && actor.IsAlive && !actor.IsDestroying; j++)
                     {
-                        id = savedId;
-                        if (id >= _nextWorldId && id < ActorHandle.PersistenceValueMask) _nextWorldId = id + 1;
-                    }
-                    else
-                    {
-                        id = AllocateId(persistence);
-                    }
-
-                    InitActor(actor, id, persistence, ownerPlayerIndex);
-                    _actors.Add(id, actor);
-
-                    if (actorTag.TryGet(KeyData, out TagCompound data)) actor.LoadData(data);
-
-                    if (actorTag.TryGet(KeyComponents, out List<TagCompound> compTags))
-                    {
-                        for (int j = 0; j < compTags.Count && actor.IsAlive && !actor.IsDestroying; j++)
+                        TagCompound compTag = compTags[j];
+                        Component? comp = null;
+                        try
                         {
-                            TagCompound compTag = compTags[j];
                             if (ResolveType(compTag.GetString(KeyType)) is not { IsAbstract: false } ct || !typeof(Component).IsAssignableFrom(ct) || !typeof(IActorSerializable).IsAssignableFrom(ct))
                                 continue;
-                            if (Activator.CreateInstance(ct, true) is not Component comp) continue;
+                            if (Activator.CreateInstance(ct, true) is not Component created) continue;
+                            comp = created;
 
                             comp.SelfEnabled = !compTag.ContainsKey(KeyEnabled) || compTag.GetBool(KeyEnabled);
                             actor.AttachComponent(comp);
                             if (compTag.TryGet(KeyData, out TagCompound compData)) ((IActorSerializable)comp).LoadData(compData);
                             comp.OnAttach();
                         }
+                        catch (Exception ex)
+                        {
+                            _logger?.Warn($"[ActorSystem] 恢复组件失败，已跳过该组件: {ex.Message}");
+                            if (comp is { IsAttached: true })
+                            {
+                                try { RemoveComponentInternal(actor, comp); }
+                                catch (Exception detachEx) { _logger?.Warn($"[ActorSystem] 清理异常组件失败: {detachEx.Message}"); }
+                            }
+                        }
                     }
+                }
 
-                    if (!actor.IsAlive || actor.IsDestroying) continue;
-                    actor.OnCreate();
-                    if (actor.IsAlive && !actor.IsDestroying && (!actorTag.ContainsKey(KeyEnabled) || actorTag.GetBool(KeyEnabled)))
-                        SetActorEnabledInternal(actor, true);
-                }
-                catch (Exception ex)
-                {
-                    _logger?.Warn($"[ActorSystem] 恢复持久化 Actor 失败，已跳过该实体: {ex.Message}");
-                    if (actor is { IsAlive: true, IsDestroying: false })
-                        DestroyActorInternal(actor);
-                }
+                if (!actor.IsAlive || actor.IsDestroying) return ActorHandle.Invalid;
+                actor.OnCreate();
+                if (actor.IsAlive && !actor.IsDestroying && (!actorTag.ContainsKey(KeyEnabled) || actorTag.GetBool(KeyEnabled)))
+                    SetActorEnabledInternal(actor, true);
+
+                return actor.IsAlive ? actor.Handle : ActorHandle.Invalid;
+            }
+            catch (Exception ex)
+            {
+                _logger?.Warn($"[ActorSystem] 恢复持久化 Actor 失败，已跳过该实体: {ex.Message}");
+                if (actor is { IsAlive: true, IsDestroying: false })
+                    DestroyActorInternal(actor);
+                return ActorHandle.Invalid;
             }
         }
 
@@ -576,12 +605,6 @@ namespace Apotheosis.Runtime.Actors
                 _renderBucket.Clear();
                 _isClearingWorld = false;
             }
-        }
-
-        private static void IncrementWorldSession()
-        {
-            int next = _worldSession + 1;
-            Volatile.Write(ref _worldSession, next == 0 ? 1 : next);
         }
     }
 }

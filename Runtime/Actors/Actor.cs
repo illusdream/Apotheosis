@@ -1,7 +1,6 @@
 #nullable enable
 
 using System.Collections.Generic;
-using Apotheosis.Runtime.Foundation;
 using Terraria.ModLoader.IO;
 
 namespace Apotheosis.Runtime.Actors
@@ -15,11 +14,11 @@ namespace Apotheosis.Runtime.Actors
 
         public int Id { get; internal set; }
         public ActorHandle Handle => new(Id);
-        public ActorPersistence Persistence { get; internal set; }
-        public int OwnerPlayerIndex { get; internal set; } = RuntimeConstants.InvalidIndex;
+        public ActorPersistence Persistence => Id > 0 ? ActorPersistence.World : ActorPersistence.Transient;
         public bool IsAlive { get; internal set; }
         public bool IsEnabled { get; internal set; }
         public int ComponentCount => Components.Count;
+        public virtual bool AllowExternalDestroy => true;
 
         /// <summary>仅在非序列化新建时调用，用于装配默认组件与初始状态。</summary>
         protected internal virtual void Build() { }

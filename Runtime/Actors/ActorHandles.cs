@@ -8,7 +8,7 @@ using Apotheosis.Runtime.Foundation;
 namespace Apotheosis.Runtime.Actors
 {
     /// <summary>Actor 持久化策略。</summary>
-    public enum ActorPersistence : byte { Transient = 0, World = 1, Player = 2 }
+    public enum ActorPersistence : byte { Transient = 0, World = 1 }
 
     /// <summary>逻辑组件更新阶段。</summary>
     public enum ActorUpdatePhase : byte { PreUpdate = 0, Update = 1, LateUpdate = 2 }
@@ -17,10 +17,7 @@ namespace Apotheosis.Runtime.Actors
     [StructLayout(LayoutKind.Sequential, Size = 4)]
     public readonly struct ActorHandle : IEquatable<ActorHandle>
     {
-        // bit 31: 1=临时(<0), 0=持久化(>0); bit 30(仅正数): 0=World, 1=Player; 0=无效
-        internal const int PlayerPersistenceBit = 1 << 30;
-        internal const int PersistenceValueMask = PlayerPersistenceBit - 1;
-
+        // 0=无效, <0=临时(不随世界序列化，含 PlayerActor), >0=世界持久化(1..int.MaxValue)
         public static readonly ActorHandle Invalid = default;
         public readonly int Id;
 
@@ -29,8 +26,6 @@ namespace Apotheosis.Runtime.Actors
         public bool HasValue => Id != RuntimeConstants.IndexNone;
         public bool IsTransient => Id < 0;
         public bool IsPersistent => Id > 0;
-        public bool IsWorldPersistent => Id > 0 && (Id & PlayerPersistenceBit) == 0;
-        public bool IsPlayerPersistent => Id > 0 && (Id & PlayerPersistenceBit) != 0;
         public bool IsValid => ActorSystem.IsAlive(this);
 
         public bool Equals(ActorHandle other) => Id == other.Id;

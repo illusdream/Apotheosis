@@ -1,55 +1,77 @@
 #nullable enable
 
+using System.Diagnostics.CodeAnalysis;
 using Terraria;
 using Terraria.ModLoader;
 using Terraria.ModLoader.IO;
 
 namespace Apotheosis.Runtime.Actors
 {
-    /// <summary>随玩家存档读写 Player 持久化 Actor 的 <see cref="ModPlayer"/> 桥接器。</summary>
+    /// <summary>托管并随玩家存档序列化唯一 <see cref="PlayerActor"/> 的 <see cref="ModPlayer"/> 宿主。</summary>
     public sealed class ActorModPlayer : ModPlayer
     {
-        private const string KeyPlayerActors = "PlayerActors";
+        private const string KeyPlayerActor = "PlayerActor";
 
+        private ActorHandle _actorHandle;
         private TagCompound? _pendingActorData;
-        private int _enteredWorldSession;
+
+        public ActorHandle ActorHandle => _actorHandle;
+        public bool HasActor => TryGetActor(out _);
+
+        public bool TryGetActor([NotNullWhen(true)] out PlayerActor? actor) => ActorSystem.TryGetActor(_actorHandle, out actor);
+
+        public override void Initialize()
+        {
+            _actorHandle = ActorHandle.Invalid;
+            _pendingActorData = null;
+        }
 
         public override void LoadData(TagCompound tag)
         {
             // 仅暂存存档数据，避免在主菜单选人预览阶段实例化进全局 ActorSystem
-            _enteredWorldSession = 0;
-            _pendingActorData = tag.TryGet(KeyPlayerActors, out TagCompound saved) ? saved : null;
+            _actorHandle = ActorHandle.Invalid;
+            _pendingActorData = tag.TryGet(KeyPlayerActor, out TagCompound saved) ? saved : null;
         }
 
         public override void OnEnterWorld()
         {
-            _enteredWorldSession = ActorSystem.WorldSession;
-            ActorSystem.DestroyPlayerActors(Player.whoAmI);
+            if (_actorHandle.HasValue)
+            {
+                ActorSystem.DestroyActor(_actorHandle, force: true);
+                _actorHandle = ActorHandle.Invalid;
+            }
 
             if (_pendingActorData is not null)
-                ActorSystem.LoadPlayerActors(Player.whoAmI, _pendingActorData);
+            {
+                _actorHandle = ActorSystem.RestoreTransientActor(new PlayerActor(Player), _pendingActorData);
+                if (!_actorHandle.HasValue)
+                    _actorHandle = ActorSystem.CreateActor(new PlayerActor(Player));
+            }
+            else
+            {
+                _actorHandle = ActorSystem.CreateActor(new PlayerActor(Player));
+            }
         }
 
         public override void SaveData(TagCompound tag)
         {
-            if (_enteredWorldSession != 0 && _enteredWorldSession == ActorSystem.WorldSession)
+            if (TryGetActor(out PlayerActor? actor))
             {
-                TagCompound? saved = ActorSystem.SavePlayerActors(Player.whoAmI);
+                TagCompound saved = ActorSystem.SerializeActor(actor, includeId: false, includeType: false);
                 _pendingActorData = saved;
-                if (saved is not null)
-                    tag[KeyPlayerActors] = saved;
+                tag[KeyPlayerActor] = saved;
             }
             else if (_pendingActorData is not null)
             {
-                tag[KeyPlayerActors] = _pendingActorData;
+                tag[KeyPlayerActor] = _pendingActorData;
             }
         }
 
         public override ModPlayer Clone(Player newEntity)
         {
             var clone = (ActorModPlayer)base.Clone(newEntity);
+            clone._actorHandle = ActorHandle.Invalid;
             clone._pendingActorData = null;
-            clone._enteredWorldSession = 0;
             return clone;
         }
     }
