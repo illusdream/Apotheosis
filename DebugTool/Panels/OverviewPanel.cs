@@ -38,11 +38,12 @@ namespace Apotheosis.DebugTool.Panels
             float availW = ImGui.GetContentRegionAvail().X;
             float cardW = Math.Max(110f, (availW - 8f) * 0.5f);
 
-            Vector4 fpsColor = fps >= 55f
-                ? CyberpunkTheme.NeonGreen
-                : fps >= 30f
-                    ? CyberpunkTheme.AcidYellow
-                    : CyberpunkTheme.NeonMagenta;
+            Vector4 fpsColor = fps switch
+            {
+                >= 55f => CyberpunkTheme.NeonGreen,
+                >= 30f => CyberpunkTheme.AcidYellow,
+                _ => CyberpunkTheme.NeonMagenta
+            };
 
             CyberpunkWidgets.MetricCard("FRAME_RATE", $"{fps:0.0} FPS", fpsColor, cardW);
             ImGui.SameLine(0f, 8f);
@@ -130,11 +131,13 @@ namespace Apotheosis.DebugTool.Panels
             GizmoCommandBuffer? buffer = DebugToolRuntime.Gizmos;
 
             bool overflow = buffer is { LastFrameOverflowed: true } or { TimedOverflowed: true };
-            string rightHint = overflow
-                ? "OVERFLOW"
-                : settings.Enabled
-                    ? (DebugToolRuntime.IsGizmoOverlayActive ? "ACTIVE" : "STANDBY")
-                    : "OFF";
+            string rightHint;
+            if (overflow)
+                rightHint = "OVERFLOW";
+            else if (!settings.Enabled)
+                rightHint = "OFF";
+            else
+                rightHint = DebugToolRuntime.IsGizmoOverlayActive ? "ACTIVE" : "STANDBY";
 
             CyberpunkWidgets.SectionHeader("WORLD_GIZMOS", rightHint);
 

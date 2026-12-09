@@ -72,7 +72,10 @@ namespace Apotheosis.DebugTool.Panels
             if (ImGui.ColorEdit3("光晕染色 (Tint)", ref bloomTint)) pp.Bloom.Tint = ToXnaColor(bloomTint);
 
             // 2. Distortion
-            CyberpunkWidgets.SectionHeader("2_DISTORTION_FP16", !pp.IsDistortionSupported ? "UNSUPPORTED" : (pp.Distortion.Enabled ? "ON" : "OFF"));
+            string distortionStatus = "UNSUPPORTED";
+            if (pp.IsDistortionSupported)
+                distortionStatus = pp.Distortion.Enabled ? "ON" : "OFF";
+            CyberpunkWidgets.SectionHeader("2_DISTORTION_FP16", distortionStatus);
             if (!pp.IsDistortionSupported)
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, CyberpunkTheme.TextMuted);

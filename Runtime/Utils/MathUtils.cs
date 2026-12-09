@@ -28,7 +28,10 @@ namespace Apotheosis.Runtime.Utils
         public static float EvaluateEase(EaseType ease, float t)
         {
             // 显式拦截 NaN 并钳位至 [0, 1]（Math.Clamp 会透传 NaN）
-            t = !(t > 0f) ? 0f : (t >= 1f ? 1f : t);
+            if (!(t > 0f))
+                t = 0f;
+            else if (t >= 1f)
+                t = 1f;
             switch (ease)
             {
                 case EaseType.InQuad:

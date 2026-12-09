@@ -212,9 +212,9 @@ namespace Apotheosis.DebugTool.Gizmos
                     GizmoSegmentStyle.Arrow => float.IsFinite(dashOrHeadPixels) ? MathF.Max(3f, dashOrHeadPixels) : 9f,
                     _ => 0f
                 };
-                float pB = style == GizmoSegmentStyle.Dashed
-                    ? (float.IsFinite(gapPixels) ? MathF.Max(2f, gapPixels) : 5f)
-                    : 0f;
+                float pB = 0f;
+                if (style == GizmoSegmentStyle.Dashed)
+                    pB = float.IsFinite(gapPixels) ? MathF.Max(2f, gapPixels) : 5f;
 
                 var payload = new SegmentPayload(start, end, style, pA, pB);
                 EnqueueLocked(_segments, payload, color, thickness, duration, channel);

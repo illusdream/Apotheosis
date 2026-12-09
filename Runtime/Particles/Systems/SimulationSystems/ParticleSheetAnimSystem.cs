@@ -51,8 +51,11 @@ namespace Apotheosis.Runtime.Particles.Systems
                         }
                         else if (anim.FrameRate == 0f)
                         {
-                            float norm = lives[i].NormalizedAge;
-                            float clamped = !(norm > 0f) ? 0f : (norm >= 1f ? 1f : norm);
+                            float clamped = lives[i].NormalizedAge;
+                            if (!(clamped > 0f))
+                                clamped = 0f;
+                            else if (clamped >= 1f)
+                                clamped = 1f;
                             int frameIdx = (int)(clamped * anim.FrameCount);
                             nextFrame = (ushort)Math.Clamp(frameIdx, 0, anim.FrameCount - 1);
                         }

@@ -31,8 +31,13 @@ namespace Apotheosis.Runtime.Particles.Fields
         public override int GetHashCode() => HashCode.Combine(SystemHandle, FieldId);
         public static bool operator ==(ForceFieldHandle left, ForceFieldHandle right) => left.Equals(right);
         public static bool operator !=(ForceFieldHandle left, ForceFieldHandle right) => !left.Equals(right);
-        public override string ToString() => !IsValid
-            ? "ForceFieldHandle(Invalid)"
-            : (IsGlobal ? $"ForceFieldHandle(Global, #{FieldId})" : $"ForceFieldHandle({SystemHandle}, #{FieldId})");
+        public override string ToString()
+        {
+            if (!IsValid)
+                return "ForceFieldHandle(Invalid)";
+            if (IsGlobal)
+                return $"ForceFieldHandle(Global, #{FieldId})";
+            return $"ForceFieldHandle({SystemHandle}, #{FieldId})";
+        }
     }
 }

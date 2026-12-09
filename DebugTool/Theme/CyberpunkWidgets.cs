@@ -81,9 +81,11 @@ namespace Apotheosis.DebugTool.Theme
             }
 
             float textY = pos.Y + (height - lineHeight) * 0.5f;
-            uint labelColor = isSelected
-                ? ToU32(CyberpunkTheme.NeonCyan)
-                : ToU32(CyberpunkTheme.TextPrimary, hovered ? 0.96f : 0.84f);
+            uint labelColor;
+            if (isSelected)
+                labelColor = ToU32(CyberpunkTheme.NeonCyan);
+            else
+                labelColor = ToU32(CyberpunkTheme.TextPrimary, hovered ? 0.96f : 0.84f);
 
             dl.AddText(new Vector2(pos.X + 12f, textY), labelColor, label);
 

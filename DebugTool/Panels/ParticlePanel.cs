@@ -101,7 +101,12 @@ namespace Apotheosis.DebugTool.Panels
 
             CyberpunkWidgets.MetricCard("TOTAL_PARTICLES", $"{stats.TotalParticles:N0}", CyberpunkTheme.NeonCyan, cardW);
             ImGui.SameLine(0f, 8f);
-            Vector4 stepColor = stats.LastStepMs < 2.0 ? CyberpunkTheme.NeonGreen : (stats.LastStepMs < 6.0 ? CyberpunkTheme.AcidYellow : CyberpunkTheme.NeonMagenta);
+            Vector4 stepColor = stats.LastStepMs switch
+            {
+                < 2.0 => CyberpunkTheme.NeonGreen,
+                < 6.0 => CyberpunkTheme.AcidYellow,
+                _ => CyberpunkTheme.NeonMagenta
+            };
             CyberpunkWidgets.MetricCard("WORKER_STEP_MS", $"{stats.LastStepMs:F3} ms", stepColor, cardW);
 
             CyberpunkWidgets.MetricCard("GLOBAL / INST", $"{stats.GlobalParticles:N0} / {stats.InstanceParticles:N0}", CyberpunkTheme.AcidYellow, cardW);
@@ -120,7 +125,10 @@ namespace Apotheosis.DebugTool.Panels
         private void DrawWorkbenchSection()
         {
             GizmoSettings gizmos = DebugToolRuntime.GizmoSettings;
-            CyberpunkWidgets.SectionHeader("PROTOTYPE_WORKBENCH", Main.gameMenu ? "ENTER_WORLD" : (gizmos.Enabled ? "HANDLES_ON" : "HANDLES_OFF"));
+            string workbenchStatus = "ENTER_WORLD";
+            if (!Main.gameMenu)
+                workbenchStatus = gizmos.Enabled ? "HANDLES_ON" : "HANDLES_OFF";
+            CyberpunkWidgets.SectionHeader("PROTOTYPE_WORKBENCH", workbenchStatus);
 
             if (Main.gameMenu)
             {

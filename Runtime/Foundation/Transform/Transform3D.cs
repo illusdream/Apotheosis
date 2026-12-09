@@ -356,25 +356,31 @@ namespace Apotheosis.Runtime.Foundation.Transform
 
             if (det2D >= 0f)
             {
-                float rotation = scaleX > Epsilon
-                    ? MathF.Atan2(ux.Y, ux.X)
-                    : (scaleY > Epsilon ? MathF.Atan2(-uy.X, uy.Y) : 0f);
+                float rotation = 0f;
+                if (scaleX > Epsilon)
+                    rotation = MathF.Atan2(ux.Y, ux.X);
+                else if (scaleY > Epsilon)
+                    rotation = MathF.Atan2(-uy.X, uy.Y);
                 return new SpriteTransform2D(pos, rotation, new Vector2(scaleX, scaleY), SpriteEffects.None, depthZ, isBackFacing: false);
             }
 
             bool useHorizontalFlip = preferHorizontalFlip || ux.X <= 0f;
             if (useHorizontalFlip)
             {
-                float rotation = scaleX > Epsilon
-                    ? MathF.Atan2(-ux.Y, -ux.X)
-                    : (scaleY > Epsilon ? MathF.Atan2(-uy.X, uy.Y) : 0f);
+                float rotation = 0f;
+                if (scaleX > Epsilon)
+                    rotation = MathF.Atan2(-ux.Y, -ux.X);
+                else if (scaleY > Epsilon)
+                    rotation = MathF.Atan2(-uy.X, uy.Y);
                 return new SpriteTransform2D(pos, rotation, new Vector2(scaleX, scaleY), SpriteEffects.FlipHorizontally, depthZ, isBackFacing: true);
             }
             else
             {
-                float rotation = scaleX > Epsilon
-                    ? MathF.Atan2(ux.Y, ux.X)
-                    : (scaleY > Epsilon ? MathF.Atan2(uy.X, -uy.Y) : 0f);
+                float rotation = 0f;
+                if (scaleX > Epsilon)
+                    rotation = MathF.Atan2(ux.Y, ux.X);
+                else if (scaleY > Epsilon)
+                    rotation = MathF.Atan2(uy.X, -uy.Y);
                 return new SpriteTransform2D(pos, rotation, new Vector2(scaleX, scaleY), SpriteEffects.FlipVertically, depthZ, isBackFacing: true);
             }
         }

@@ -57,8 +57,12 @@ namespace Apotheosis.Runtime.Rendering
         {
             SpriteViewMatrix viewMatrix = Main.GameViewMatrix;
             Viewport viewport = Main.graphics?.GraphicsDevice?.Viewport ?? default;
-            int width = viewport.Width > 0 ? viewport.Width : (Main.screenWidth > 0 ? Main.screenWidth : 1);
-            int height = viewport.Height > 0 ? viewport.Height : (Main.screenHeight > 0 ? Main.screenHeight : 1);
+            int width = viewport.Width;
+            if (width <= 0)
+                width = Main.screenWidth > 0 ? Main.screenWidth : 1;
+            int height = viewport.Height;
+            if (height <= 0)
+                height = Main.screenHeight > 0 ? Main.screenHeight : 1;
 
             int logicalWidth = Main.screenWidth > 0 ? Main.screenWidth : width;
             int logicalHeight = Main.screenHeight > 0 ? Main.screenHeight : height;

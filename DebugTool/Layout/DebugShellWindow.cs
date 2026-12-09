@@ -191,7 +191,12 @@ namespace Apotheosis.DebugTool.Layout
             float fpsX = headerMax.X - rightControlsW - fpsSize.X - 12f;
             if (fpsX > winPos.X + 260f)
             {
-                Vector4 fpsCol = fps >= 55f ? CyberpunkTheme.NeonGreen : fps >= 30f ? CyberpunkTheme.AcidYellow : CyberpunkTheme.NeonMagenta;
+                Vector4 fpsCol = fps switch
+                {
+                    >= 55f => CyberpunkTheme.NeonGreen,
+                    >= 30f => CyberpunkTheme.AcidYellow,
+                    _ => CyberpunkTheme.NeonMagenta
+                };
                 dl.AddText(new Vector2(fpsX, textY), CyberpunkWidgets.ToU32(fpsCol), fpsTag);
             }
 
@@ -297,18 +302,26 @@ namespace Apotheosis.DebugTool.Layout
             string leftText = $"DEV // FNA :: {sceneTag}";
             dl.AddText(new Vector2(pos.X + 10f, textY), CyberpunkWidgets.ToU32(CyberpunkTheme.TextMuted), leftText);
 
-            string rightText = input.WantCaptureKeyboard
-                ? "CAPTURE: KB+MOUSE | CTRL+`"
-                : input.WantCaptureMouse
-                    ? "CAPTURE: MOUSE | CTRL+`"
-                    : "CTRL+` TOGGLE";
+            string rightText;
+            Vector4 captureColor;
+            if (input.WantCaptureKeyboard)
+            {
+                rightText = "CAPTURE: KB+MOUSE | CTRL+`";
+                captureColor = CyberpunkTheme.NeonMagenta;
+            }
+            else if (input.WantCaptureMouse)
+            {
+                rightText = "CAPTURE: MOUSE | CTRL+`";
+                captureColor = CyberpunkTheme.NeonCyan;
+            }
+            else
+            {
+                rightText = "CTRL+` TOGGLE";
+                captureColor = CyberpunkTheme.TextMuted;
+            }
 
             Vector2 rSize = ImGui.CalcTextSize(rightText);
-            uint rCol = input.WantCaptureKeyboard
-                ? CyberpunkWidgets.ToU32(CyberpunkTheme.NeonMagenta)
-                : input.WantCaptureMouse
-                    ? CyberpunkWidgets.ToU32(CyberpunkTheme.NeonCyan)
-                    : CyberpunkWidgets.ToU32(CyberpunkTheme.TextMuted);
+            uint rCol = CyberpunkWidgets.ToU32(captureColor);
 
             dl.AddText(new Vector2(max.X - rSize.X - 10f, textY), rCol, rightText);
             ImGui.Dummy(new Vector2(width, FooterHeight));

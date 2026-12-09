@@ -263,9 +263,12 @@ namespace Apotheosis.Runtime.Actors
                 Actor? actor;
                 try
                 {
-                    actor = actorTag.ContainsKey(KeyType)
-                        ? (ResolveType(actorTag.GetString(KeyType)) is { IsAbstract: false } t && typeof(Actor).IsAssignableFrom(t) ? Activator.CreateInstance(t, true) as Actor : null)
-                        : new Actor();
+                    if (!actorTag.ContainsKey(KeyType))
+                        actor = new Actor();
+                    else if (ResolveType(actorTag.GetString(KeyType)) is { IsAbstract: false } t && typeof(Actor).IsAssignableFrom(t))
+                        actor = Activator.CreateInstance(t, true) as Actor;
+                    else
+                        actor = null;
                 }
                 catch (Exception ex)
                 {

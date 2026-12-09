@@ -102,9 +102,11 @@ namespace Apotheosis.Generator.ParticleAnalyzer
 
                 if (!hasLife || !hasSpatial)
                 {
-                    string missing = (!hasLife && !hasSpatial)
-                        ? "ParticleLife, ParticleSpatial"
-                        : (!hasLife ? "ParticleLife" : "ParticleSpatial");
+                    string missing;
+                    if (!hasLife && !hasSpatial)
+                        missing = "ParticleLife, ParticleSpatial";
+                    else
+                        missing = !hasLife ? "ParticleLife" : "ParticleSpatial";
                     opContext.ReportDiagnostic(Diagnostic.Create(MissingCoreRule, location, missing));
                 }
             }, OperationKind.Invocation);
