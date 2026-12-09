@@ -24,6 +24,7 @@ namespace Apotheosis.Runtime.Foundation.Diagnostics
     }
 
 #if DEBUG
+    [SkipEnumDoc]
     internal enum GizmoSegmentStyle : byte
     {
         Solid = 0,
@@ -31,6 +32,7 @@ namespace Apotheosis.Runtime.Foundation.Diagnostics
         Arrow = 2
     }
 
+    [SkipEnumDoc]
     internal enum GizmoRadialMode : byte
     {
         Circle = 0,

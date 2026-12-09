@@ -8,10 +8,24 @@ using Apotheosis.Runtime.Foundation;
 namespace Apotheosis.Runtime.Actors
 {
     /// <summary>Actor 持久化策略。</summary>
-    public enum ActorPersistence : byte { Transient = 0, World = 1 }
+    public enum ActorPersistence : byte
+    {
+        /// <summary>临时 Actor，不随世界存档保存。</summary>
+        Transient = 0,
+        /// <summary>随世界存档保存的 Actor。</summary>
+        World = 1
+    }
 
     /// <summary>逻辑组件更新阶段。</summary>
-    public enum ActorUpdatePhase : byte { PreUpdate = 0, Update = 1, LateUpdate = 2 }
+    public enum ActorUpdatePhase : byte
+    {
+        /// <summary>在常规组件更新前执行。</summary>
+        PreUpdate = 0,
+        /// <summary>在常规组件更新阶段执行。</summary>
+        Update = 1,
+        /// <summary>在常规组件更新后执行。</summary>
+        LateUpdate = 2
+    }
 
     /// <summary>4 字节 Actor 句柄。</summary>
     [StructLayout(LayoutKind.Sequential, Size = 4)]

@@ -9,14 +9,23 @@ namespace Apotheosis.Runtime.Particles.Emitters
     /// <summary>通用发射器采样几何形状分类。</summary>
     public enum EmitterShapeKind : byte
     {
+        /// <summary>从固定偏移点发射。</summary>
         Point = 0,
+        /// <summary>在平面圆盘内或圆周上采样发射位置。</summary>
         Circle = 1,
+        /// <summary>在内外半径限定的平面圆环内采样。</summary>
         Ring = 2,
+        /// <summary>在平面矩形内采样发射位置。</summary>
         Box2D = 3,
+        /// <summary>在三维长方体内采样发射位置。</summary>
         Box3D = 4,
+        /// <summary>在球体内或球面上采样发射位置。</summary>
         Sphere = 5,
+        /// <summary>在平面内围绕中心角采样发射方向。</summary>
         Cone2D = 6,
+        /// <summary>围绕指定空间轴在圆锥内采样发射方向。</summary>
         Cone3D = 7,
+        /// <summary>在起点与终点之间的线段上采样。</summary>
         Line = 8,
     }
 

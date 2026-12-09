@@ -15,8 +15,11 @@ namespace Apotheosis.Runtime.Foundation.Collections
         [Flags]
         private enum SlotFlags : byte
         {
+            /// <summary>槽位没有保护或待释放标记。</summary>
             None = 0,
+            /// <summary>槽位受保护，无法标记为待释放。</summary>
             Protected = 1 << 0,
+            /// <summary>槽位已标记为待释放。</summary>
             PendingRelease = 1 << 1,
         }
 

@@ -13,13 +13,21 @@ namespace Apotheosis.Runtime.Particles.Core
     [Flags]
     public enum ParticleFieldMask : uint
     {
+        /// <summary>不匹配任何力场通道。</summary>
         None = 0,
+        /// <summary>匹配风力通道。</summary>
         Wind = 1u << 0,
+        /// <summary>匹配引力井通道。</summary>
         GravityWell = 1u << 1,
+        /// <summary>匹配冲击波通道。</summary>
         Shockwave = 1u << 2,
+        /// <summary>匹配涡旋通道。</summary>
         Vortex = 1u << 3,
+        /// <summary>匹配湍流通道。</summary>
         Turbulence = 1u << 4,
+        /// <summary>匹配魔法力场通道。</summary>
         Magic = 1u << 5,
+        /// <summary>匹配所有力场通道。</summary>
         All = uint.MaxValue,
     }
 
@@ -36,7 +44,9 @@ namespace Apotheosis.Runtime.Particles.Core
     /// <summary>粒子子系统所属更新域（用于区分世界暂停策略与未来 UI 粒子扩展）。</summary>
     public enum ParticleUpdateDomain : byte
     {
+        /// <summary>随世界模拟推进，世界暂停时跳过更新。</summary>
         World = 0,
+        /// <summary>界面粒子域，在世界模拟暂停时仍可更新。</summary>
         Ui = 1,
     }
 
@@ -56,8 +66,11 @@ namespace Apotheosis.Runtime.Particles.Core
     /// <summary>小型独立粒子子系统的运行状态。</summary>
     public enum ParticleInstanceState : byte
     {
+        /// <summary>实例可发射粒子并驱动已挂载的发射器。</summary>
         Active = 0,
+        /// <summary>停止发射，等待残留粒子消亡后回收。</summary>
         Stopping = 1,
+        /// <summary>实例已进入回收阶段。</summary>
         Disposing = 2,
     }
 

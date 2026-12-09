@@ -1,5 +1,6 @@
 #nullable enable
 
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Materials;
 using Apotheosis.Runtime.Rendering.Targets;
@@ -8,6 +9,7 @@ using Microsoft.Xna.Framework.Graphics;
 
 namespace Apotheosis.Runtime.Rendering.Commands
 {
+    [SkipEnumDoc]
     internal enum DrawBatchKind : byte
     {
         DynamicIndexed = 0,

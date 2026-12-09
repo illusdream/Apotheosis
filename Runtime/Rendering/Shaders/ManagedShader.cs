@@ -28,11 +28,17 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         [Flags]
         private enum GlobalOverrideFlags : byte
         {
+            /// <summary>未选中任何全局参数。</summary>
             None = 0,
+            /// <summary>选中时间参数。</summary>
             Time = 1 << 0,
+            /// <summary>选中变换矩阵参数。</summary>
             TransformMatrix = 1 << 1,
+            /// <summary>选中屏幕分辨率参数。</summary>
             ScreenResolution = 1 << 2,
+            /// <summary>选中缩放参数。</summary>
             Zoom = 1 << 3,
+            /// <summary>选中全部全局参数。</summary>
             All = Time | TransformMatrix | ScreenResolution | Zoom,
         }
 

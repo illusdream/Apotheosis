@@ -8,11 +8,17 @@ namespace Apotheosis.Runtime.Rendering.Targets
     /// </summary>
     public enum BuiltInRenderTarget : byte
     {
+        /// <summary>在主屏绑定前提交离屏预绘制命令。</summary>
         PreDrawOffscreen = 0,
+        /// <summary>在物块绘制后提交命令。</summary>
         AfterTiles = 1,
+        /// <summary>在弹幕绘制前提交命令。</summary>
         BeforeProjectiles = 2,
+        /// <summary>在弹幕绘制后提交命令。</summary>
         AfterProjectiles = 3,
+        /// <summary>在尘埃绘制后提交命令。</summary>
         AfterDust = 4,
+        /// <summary>在界面绘制后提交命令。</summary>
         AfterInterface = 5,
     }
 

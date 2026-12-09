@@ -9,8 +9,11 @@ namespace Apotheosis.Runtime.Particles.Core
     /// <summary>粒子子系统原点绑定类型。</summary>
     public enum ParticleOriginKind : byte
     {
+        /// <summary>使用绑定时指定的固定变换。</summary>
         Static = 0,
+        /// <summary>从绑定的变换节点采集世界变换。</summary>
         TransformNode = 1,
+        /// <summary>通过自定义回调采集原点快照。</summary>
         Custom = 2,
     }
 

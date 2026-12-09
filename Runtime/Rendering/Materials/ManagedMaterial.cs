@@ -2,6 +2,7 @@
 
 using System;
 using System.Threading;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Collections;
 using Apotheosis.Runtime.Rendering.Shaders;
 using Microsoft.Xna.Framework;
@@ -15,6 +16,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
     {
         private static int _nextLockOrder;
 
+        [SkipEnumDoc]
         private enum ParamKind : byte
         {
             None = 0,

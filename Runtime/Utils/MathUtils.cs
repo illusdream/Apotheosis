@@ -2,10 +2,12 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Foundation;
 
 namespace Apotheosis.Runtime.Utils
 {
     /// <summary>通用缓动曲线类型。</summary>
+    [SkipEnumDoc]
     public enum EaseType : byte
     {
         Linear = 0,

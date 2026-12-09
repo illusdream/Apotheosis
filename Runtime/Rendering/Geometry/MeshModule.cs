@@ -17,9 +17,13 @@ namespace Apotheosis.Runtime.Rendering.Geometry
 
         private enum RetirementKind : byte
         {
+            /// <summary>注销动态网格并归还动态网格池。</summary>
             ReturnDynamicPool = 0,
+            /// <summary>注销实例化网格并归还实例化网格池。</summary>
             ReturnInstancedPool = 1,
+            /// <summary>仅注销网格，保留网格资源。</summary>
             UnregisterOnly = 2,
+            /// <summary>注销网格并释放其资源。</summary>
             UnregisterAndDispose = 3,
         }
 

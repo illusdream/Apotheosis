@@ -69,22 +69,39 @@ namespace Apotheosis.Runtime.Particles.Core
 
         private enum ControlCommandKind : byte
         {
+            /// <summary>在工作线程创建粒子子系统实例。</summary>
             CreateInstance = 0,
+            /// <summary>停止实例发射并等待残留粒子消亡。</summary>
             StopInstance = 1,
+            /// <summary>按指定策略销毁实例并处理残留粒子。</summary>
             DestroyInstance = 2,
+            /// <summary>在粒子工作线程执行自定义回调。</summary>
             CustomWorkerAction = 3,
+            /// <summary>向实例挂载发射器。</summary>
             AttachEmitter = 4,
+            /// <summary>清除实例挂载的全部发射器。</summary>
             ClearEmitters = 5,
+            /// <summary>向全局世界粒子存储发射粒子。</summary>
             EmitGlobal = 6,
+            /// <summary>向指定实例发射粒子。</summary>
             EmitToInstance = 7,
+            /// <summary>设置发射器的发射速率倍率。</summary>
             SetEmitterRateScale = 8,
+            /// <summary>设置发射器是否启用。</summary>
             SetEmitterEnabled = 9,
+            /// <summary>从实例移除指定发射器。</summary>
             DetachEmitter = 10,
+            /// <summary>触发指定发射器的突发发射。</summary>
             TriggerEmitterBurst = 11,
+            /// <summary>设置实例的模拟时间倍率。</summary>
             SetInstanceTimeScale = 12,
+            /// <summary>添加全局力场或实例局部力场。</summary>
             AddForceField = 13,
+            /// <summary>更新指定全局或局部力场的参数。</summary>
             UpdateForceField = 14,
+            /// <summary>移除指定的全局或局部力场。</summary>
             RemoveForceField = 15,
+            /// <summary>清除全部全局力场。</summary>
             ClearGlobalForceFields = 16,
         }
 
