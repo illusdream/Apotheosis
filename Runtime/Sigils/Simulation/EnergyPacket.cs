@@ -1,7 +1,7 @@
 #nullable enable
 
-using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 
 namespace Apotheosis.Runtime.Sigils.Simulation
 {
@@ -12,16 +12,16 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         public float Energy
         {
             get;
-            set
-            {
-                if (!float.IsFinite(value) || value < 0f)
-                    throw new ArgumentOutOfRangeException(nameof(value));
-                field = value;
-            }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => field = float.IsFinite(value) && value > 0f ? value : 0f;
         }
 
         /// <summary>能量是否已耗尽。</summary>
-        public bool IsDepleted => !(Energy > 0f);
+        public bool IsDepleted
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => !(Energy > 0f);
+        }
 
         /// <summary>能量包当前携带的特征。</summary>
         public FeatureSet Features = FeatureSet.Default;
@@ -30,10 +30,11 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         public List<ISigilEffect> Effects { get; } = new();
 
         /// <summary>扣除能量，耗尽时清空载荷并返回 false。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool ConsumeEnergy(float amount)
         {
-            if (!float.IsFinite(amount) || amount < 0f)
-                throw new ArgumentOutOfRangeException(nameof(amount));
+            if (float.IsNaN(amount) || amount <= 0f)
+                return !IsDepleted;
 
             if (Energy > amount)
             {

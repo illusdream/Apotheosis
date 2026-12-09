@@ -20,6 +20,8 @@ namespace Apotheosis.Runtime.Sigils.Topology
         /// <summary>法阵当前的有向连接。</summary>
         public IReadOnlyList<SigilConnection> Connections { get; }
 
+        internal Dictionary<SigilRingLevelId, SigilRing>.KeyCollection RingLevels => _rings.Keys;
+
         public Sigil()
         {
             Rings = _rings.AsReadOnly();

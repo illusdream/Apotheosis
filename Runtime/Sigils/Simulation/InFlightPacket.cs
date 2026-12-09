@@ -1,0 +1,45 @@
+#nullable enable
+
+using System;
+using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Sigils.Topology;
+
+namespace Apotheosis.Runtime.Sigils.Simulation
+{
+    /// <summary>记录能量包在有向连接上的传输进度。</summary>
+    public struct InFlightPacket
+    {
+        /// <summary>出发槽位。</summary>
+        public SlotAddress Source { get; }
+
+        /// <summary>目标槽位。</summary>
+        public SlotAddress Target { get; }
+
+        /// <summary>到达所需的总帧数。</summary>
+        public int TotalTicks { get; }
+
+        /// <summary>已传输的帧数。</summary>
+        public int ElapsedTicks { get; internal set; }
+
+        /// <summary>当前传输进度。</summary>
+        public float Progress
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => TotalTicks > 0 ? Math.Clamp((float)ElapsedTicks / TotalTicks, 0f, 1f) : 1f;
+        }
+
+        /// <summary>正在传输的能量包。</summary>
+        public EnergyPacket Packet { get; }
+
+        internal float LossPerTick { get; }
+
+        internal InFlightPacket(SigilConnection edge, EnergyPacket packet, int totalTicks, float lossPerTick)
+        {
+            Source = edge.Source;
+            Target = edge.Target;
+            Packet = packet;
+            TotalTicks = totalTicks;
+            LossPerTick = lossPerTick;
+        }
+    }
+}

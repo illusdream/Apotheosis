@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Sigils.Nodes;
+using Apotheosis.Runtime.Sigils.Simulation;
 
 namespace Apotheosis.Runtime.Sigils.Topology
 {
@@ -28,6 +29,17 @@ namespace Apotheosis.Runtime.Sigils.Topology
             Slots = new List<RingSlot>(slots).AsReadOnly();
             _nodes = new SigilNode?[Slots.Count];
         }
+
+        /// <summary>在节点更新前更新环。</summary>
+        public virtual void OnTickRing(in SigilRingTickContext context)
+        {
+        }
+
+        /// <summary>处理即将进入环内节点的能量包。</summary>
+        public virtual void OnPacketEnterRing(in SigilInputContext context, EnergyPacket packet)
+        {
+        }
+
         /// <summary>获取指定槽位的节点。</summary>
         public SigilNode? GetNode(int slotIndex) => _nodes[slotIndex];
 

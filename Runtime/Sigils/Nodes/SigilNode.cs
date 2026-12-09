@@ -1,5 +1,6 @@
 #nullable enable
 
+using Apotheosis.Runtime.Sigils.Simulation;
 using Apotheosis.Runtime.Sigils.Topology;
 using Terraria.ModLoader.IO;
 
@@ -8,9 +9,13 @@ namespace Apotheosis.Runtime.Sigils.Nodes
     /// <summary>描述节点在法阵中的职责。</summary>
     public enum NodeSemantic
     {
+        /// <summary>触发节点。</summary>
         Trigger,
+        /// <summary>流转节点。</summary>
         Flow,
+        /// <summary>功能节点。</summary>
         Function,
+        /// <summary>目标节点。</summary>
         Target
     }
 
@@ -38,6 +43,14 @@ namespace Apotheosis.Runtime.Sigils.Nodes
         public bool HasOutput => PortRule.MaxOutputs != 0;
 
         internal bool IsAttached { get; set; }
+
+        /// <summary>接收抵达的能量包，返回是否交给下一帧处理。</summary>
+        public virtual bool OnInputEnergy(in SigilInputContext context, EnergyPacket packet) => true;
+
+        /// <summary>处理本帧输入并更新节点。</summary>
+        public virtual void OnTick(in SigilTickContext context)
+        {
+        }
 
         /// <summary>校验节点能否放入目标槽位。</summary>
         public virtual SigilEditResult CanAttachTo(Sigil sigil, SlotAddress address) => SigilEditResult.Success;
