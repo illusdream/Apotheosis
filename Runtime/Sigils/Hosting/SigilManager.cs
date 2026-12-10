@@ -216,6 +216,7 @@ namespace Apotheosis.Runtime.Sigils.Hosting
             ClearAll();
             RingRegistry.Clear();
             NodeActivator.Clear();
+            SigilItemHostRules.Clear();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
