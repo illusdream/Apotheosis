@@ -22,9 +22,6 @@ namespace Apotheosis.Runtime.Sigils.Nodes
     /// <summary>定义法阵节点的端口、挂载规则和持久化行为。</summary>
     public abstract class SigilNode
     {
-        /// <summary>节点类型标识。</summary>
-        public virtual string NodeType => GetType().Name;
-
         /// <summary>节点在法阵中的职责。</summary>
         public abstract NodeSemantic Semantic { get; }
 

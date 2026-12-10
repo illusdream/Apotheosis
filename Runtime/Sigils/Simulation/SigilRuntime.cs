@@ -3,14 +3,17 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Collections;
+using Apotheosis.Runtime.Foundation.Transform;
+using Apotheosis.Runtime.Sigils.Hosting;
 using Apotheosis.Runtime.Sigils.Nodes;
 using Apotheosis.Runtime.Sigils.Topology;
 
 namespace Apotheosis.Runtime.Sigils.Simulation
 {
     /// <summary>推进一份法阵的节点、能量传输与超载状态。</summary>
-    public sealed class SigilRuntime
+    public sealed class SigilRuntime : IIndexedSwapItem
     {
         private readonly List<InFlightPacket> _inFlight = new();
         private readonly Queue<InFlightPacket> _arrivals = new();
@@ -20,6 +23,17 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         private readonly BoundedObjectPool<List<EnergyPacket>> _batchPool = new(initialCapacity: 8, maxSize: 64, factory: static () => new List<EnergyPacket>());
         private float _overload;
         private int _delivering;
+
+        int IIndexedSwapItem.SwapListIndex { get; set; } = RuntimeConstants.InvalidIndex;
+
+        internal SigilHostKind HostKind;
+        internal TransformHandle CarrierTransform;
+        internal bool HasCarrierTransform;
+        internal bool TouchedThisFrame;
+        internal int MissedTouchTicks;
+
+        /// <summary>当前运行态是否已被管理器销毁。</summary>
+        public bool IsDisposed { get; private set; }
 
         /// <summary>此实例使用的静态法阵。</summary>
         public Sigil Sigil { get; }
@@ -81,7 +95,7 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void AddOverload(float delta)
         {
-            if (!float.IsFinite(delta))
+            if (IsDisposed || !float.IsFinite(delta))
                 return;
             _overload = Math.Clamp(Overload + delta, 0f, MathF.Max(0f, Config.MaxOverload));
         }
@@ -89,6 +103,9 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         /// <summary>将外部能量包送入指定节点。</summary>
         public bool TryInjectEnergy(SlotAddress target, EnergyPacket packet)
         {
+            if (IsDisposed)
+                return false;
+
             ArgumentNullException.ThrowIfNull(packet);
             SigilNode? node = Sigil.GetNode(target);
             if (packet.IsDepleted || node == null || !HasPacketCapacity())
@@ -110,6 +127,9 @@ namespace Apotheosis.Runtime.Sigils.Simulation
 
         internal bool TryEmit(SlotAddress source, SlotAddress target, EnergyPacket packet)
         {
+            if (IsDisposed)
+                return false;
+
             ArgumentNullException.ThrowIfNull(packet);
             if (packet.IsDepleted)
                 return false;
@@ -148,12 +168,31 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             PendingInputCount = 0;
         }
 
+        internal void MarkDisposed()
+        {
+            IsDisposed = true;
+            HostKind = default;
+            CarrierTransform = TransformHandle.Invalid;
+            HasCarrierTransform = false;
+            TouchedThisFrame = false;
+            MissedTouchTicks = 0;
+            ClearInFlight();
+            _batchPool.Clear();
+            _levels.Clear();
+        }
+
         /// <summary>依次更新环和节点、推进传输并交付抵达包。</summary>
         public void Tick()
         {
+            if (IsDisposed)
+                return;
+
             TickRingsAndNodes();
+            if (IsDisposed)
+                return;
+
             AdvancePackets();
-            while (_arrivals.TryDequeue(out InFlightPacket arrival))
+            while (!IsDisposed && _arrivals.TryDequeue(out InFlightPacket arrival))
             {
                 SigilNode? node = Sigil.GetNode(arrival.Target);
                 if (node == null)
@@ -172,17 +211,21 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                 _levels.Add(level);
             _levels.Sort();
 
-            foreach (SigilRingLevelId level in _levels)
+            for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
             {
+                SigilRingLevelId level = _levels[levelIndex];
                 if (Sigil.TryGetRing(level, out SigilRing? ring))
                 {
                     SigilRingTickContext context = new(this, level);
                     ring.OnTickRing(in context);
+                    if (IsDisposed)
+                        return;
                 }
             }
 
-            foreach (SigilRingLevelId level in _levels)
+            for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
             {
+                SigilRingLevelId level = _levels[levelIndex];
                 if (!Sigil.TryGetRing(level, out SigilRing? ring))
                     continue;
 
@@ -210,6 +253,9 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                         if (batch != null)
                             ReturnBatch(batch);
                     }
+
+                    if (IsDisposed)
+                        return;
                 }
             }
 
@@ -265,7 +311,8 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         private void ReturnBatch(List<EnergyPacket> batch)
         {
             batch.Clear();
-            _batchPool.Return(batch);
+            if (!IsDisposed)
+                _batchPool.Return(batch);
         }
 
         private bool Deliver(SlotAddress target, SigilRing ring, SigilNode node, EnergyPacket packet)
@@ -275,7 +322,13 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             {
                 SigilInputContext context = new(this, target);
                 ring.OnPacketEnterRing(in context, packet);
+                if (IsDisposed)
+                    return false;
+
                 bool retain = !packet.IsDepleted && node.OnInputEnergy(in context, packet);
+                if (IsDisposed)
+                    return false;
+
                 if (packet.IsDepleted)
                 {
                     DissipatedPacketCount++;

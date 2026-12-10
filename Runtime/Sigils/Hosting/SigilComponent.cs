@@ -1,0 +1,118 @@
+#nullable enable
+
+using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Actors;
+using Apotheosis.Runtime.Sigils.Serialization;
+using Apotheosis.Runtime.Sigils.Simulation;
+using Apotheosis.Runtime.Sigils.Topology;
+using Terraria.ModLoader.IO;
+
+namespace Apotheosis.Runtime.Sigils.Hosting
+{
+    /// <summary>将法阵作为载体运行态挂载到 <see cref="Actor"/> 的组件。</summary>
+    public sealed class SigilComponent : Component, IActorSerializable
+    {
+        private const string KeySigil = "Sigil";
+
+        private Sigil _sigil;
+        private readonly SigilSimulationConfig? _config;
+        private SigilRuntime? _runtime;
+
+        /// <summary>用于序列化与默认构造的无参构造函数。</summary>
+        public SigilComponent() : this(new Sigil()) { }
+
+        /// <summary>使用指定法阵构筑与可选模拟配置构造法阵组件。</summary>
+        public SigilComponent(Sigil sigil, SigilSimulationConfig? config = null)
+        {
+            ArgumentNullException.ThrowIfNull(sigil);
+            _sigil = sigil;
+            _config = config;
+        }
+
+        /// <summary>当前组件持有的静态法阵构筑。</summary>
+        public Sigil Sigil => _sigil;
+
+        /// <summary>当前关联的存活运行态实例；未挂载或已销毁时为 <c>null</c>。</summary>
+        public SigilRuntime? Runtime => SigilManager.IsAlive(_runtime) ? _runtime : null;
+
+        /// <summary>尝试安全获取组件关联的法阵运行态。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetRuntime([NotNullWhen(true)] out SigilRuntime? runtime)
+        {
+            if (SigilManager.IsAlive(_runtime))
+            {
+                runtime = _runtime;
+                return true;
+            }
+
+            runtime = null;
+            return false;
+        }
+
+        protected internal override void OnAttach()
+        {
+            if (SigilManager.IsAlive(_runtime))
+                SigilManager.Destroy(_runtime);
+
+            RegisterRuntime();
+        }
+
+        protected internal override void OnEnable()
+        {
+            if (TryGetRuntime(out SigilRuntime? runtime) && runtime.State != SigilRuntimeState.OrphanDissipating)
+                runtime.State = SigilRuntimeState.Active;
+        }
+
+        protected internal override void OnDisable()
+        {
+            if (TryGetRuntime(out SigilRuntime? runtime) && runtime.State != SigilRuntimeState.OrphanDissipating)
+                runtime.State = SigilRuntimeState.BackgroundDecay;
+        }
+
+        protected internal override void OnDetach()
+        {
+            SigilRuntime? runtime = _runtime;
+            _runtime = null;
+            if (!SigilManager.IsAlive(runtime))
+                return;
+
+            if (ActorSystem.IsClearingWorld)
+                SigilManager.Destroy(runtime);
+            else
+                SigilManager.DetachCarrier(runtime);
+        }
+
+        public void SaveData(TagCompound tag)
+        {
+            ArgumentNullException.ThrowIfNull(tag);
+            tag[KeySigil] = SigilSerializer.Save(_sigil);
+        }
+
+        public void LoadData(TagCompound tag)
+        {
+            ArgumentNullException.ThrowIfNull(tag);
+            _sigil = tag.TryGet(KeySigil, out TagCompound sigilTag)
+                ? SigilSerializer.Load(sigilTag, SigilManager.RingRegistry, SigilManager.NodeActivator)
+                : new Sigil();
+
+            if (SigilManager.IsAlive(_runtime))
+            {
+                SigilManager.Destroy(_runtime);
+                RegisterRuntime();
+            }
+            else
+            {
+                _runtime = null;
+            }
+        }
+
+        private void RegisterRuntime()
+        {
+            _runtime = SigilManager.Register(_sigil, SigilHostKind.Carrier, _config);
+            if (_runtime is not null && _runtime.State != SigilRuntimeState.OrphanDissipating)
+                _runtime.State = IsActive ? SigilRuntimeState.Active : SigilRuntimeState.BackgroundDecay;
+        }
+    }
+}

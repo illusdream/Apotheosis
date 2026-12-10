@@ -42,5 +42,8 @@ namespace Apotheosis.Runtime.Sigils.Topology
 
             return factory.Create();
         }
+
+        /// <summary>清空已登记的环工厂。</summary>
+        public void Clear() => _factories.Clear();
     }
 }
