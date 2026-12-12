@@ -1,0 +1,3 @@
+# Apotheosis Event Registry (auto-synced by PrepareEvents before build)
+# Format: <id> = <FullTypeName | DISCARDED>
+MaxEventCount = 0

@@ -42,6 +42,8 @@
 		                 Condition="Exists('$(ShaderMetaOutputDir)')"
 		                 IsShaderMeta="true" />
 		<AdditionalFiles Remove="Generator/**;Generated/**;Tools/**" />
+		<AdditionalFiles Remove="Runtime\Events\EventRegistry.txt" />
+		<AdditionalFiles Include="Runtime\Events\EventRegistry.txt" />
 	</ItemGroup>
 
 	<!-- Incremental build-time shader pipeline: compile .fx -> uncompressed SM 3.0 .xnb and extract .xnb parameter metadata for Roslyn.
@@ -78,6 +80,33 @@
 			<AdditionalFiles Include="Assets\**\*.xnb" />
 			<AdditionalFiles Include="$(ShaderMetaOutputDir)\**\*.shader.meta.json" Condition="Exists('$(ShaderMetaOutputDir)')" IsShaderMeta="true" />
 		</ItemGroup>
+	</Target>
+
+	<!-- Pre-build event registry sync: scan [Event] structs and idempotently update Runtime/Events/EventRegistry.txt without writing when unchanged. -->
+	<Target Name="PrepareEvents"
+	        BeforeTargets="CoreCompile;CleanGeneratedFilesBeforeCompile"
+	        Condition="'$(DesignTimeBuild)' != 'true' and '$(BuildingProject)' == 'true'">
+		<PropertyGroup>
+			<_EventToolsProject>$(ProjectDir)Tools\Apotheosis.EventTools\Apotheosis.EventTools.csproj</_EventToolsProject>
+			<_EventToolsAssetsFile>$(ProjectDir)Tools\Apotheosis.EventTools\obj\project.assets.json</_EventToolsAssetsFile>
+			<_EventToolsDll>$(ProjectDir)Tools\Apotheosis.EventTools\bin\$(Configuration)\net10.0\Apotheosis.EventTools.dll</_EventToolsDll>
+			<_DotNetHost Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_DotNetHost>
+			<_DotNetHost Condition="'$(_DotNetHost)' == ''">dotnet</_DotNetHost>
+		</PropertyGroup>
+
+		<!-- Fallback only when built with BuildProjectReferences=false and EventTools output does not exist yet -->
+		<MSBuild Projects="$(_EventToolsProject)"
+		         Targets="Restore"
+		         RemoveProperties="TargetFramework;RuntimeIdentifier;Platform;SelfContained"
+		         Condition="!Exists('$(_EventToolsAssetsFile)')" />
+
+		<MSBuild Projects="$(_EventToolsProject)"
+		         Targets="Build"
+		         Properties="Configuration=$(Configuration)"
+		         RemoveProperties="TargetFramework;RuntimeIdentifier;Platform;SelfContained"
+		         Condition="!Exists('$(_EventToolsDll)')" />
+
+		<Exec Command="&quot;$(_DotNetHost)&quot; &quot;$(_EventToolsDll)&quot; --project-dir &quot;$(MSBuildProjectDirectory)&quot; --registry &quot;Runtime\Events\EventRegistry.txt&quot;" />
 	</Target>
 
 	<!-- Clean stale generated files ONLY when CoreCompile inputs are newer than IntermediateAssembly (never wipe Generated/ on up-to-date incremental builds or design-time builds). -->
@@ -123,6 +152,11 @@
 		<ProjectReference Include="Generator\Apotheosis.Generator.csproj"
 		                  OutputItemType="Analyzer"
 		                  ReferenceOutputAssembly="false" />
+		<ProjectReference Include="Tools\Apotheosis.EventTools\Apotheosis.EventTools.csproj"
+		                  ReferenceOutputAssembly="false"
+		                  OutputItemType="None"
+		                  SkipGetTargetFrameworkProperties="true"
+		                  Private="false" />
 		<ProjectReference Include="Tools\Apotheosis.ShaderTools\Apotheosis.ShaderTools.csproj"
 		                  ReferenceOutputAssembly="false"
 		                  OutputItemType="None"

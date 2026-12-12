@@ -3,4 +3,4 @@ displayName.zh-Hans = Apotheosis
 author = YumeiL
 version = 0.1
 dllReferences = Friflo.Engine.ECS, Friflo.Json.Fliox, Friflo.Json.Burst, Friflo.Json.Fliox.Annotation
-buildIgnore = Generator\*, Tools\*, DebugTool\*, lib\*.xml, *.fx, *.fxh, *.hlsl, *.slnx, *.sln, *.csproj, *.user, .idea\*, .vs\*, .git\*, .gitignore, bin\*, obj\*, *.md
+buildIgnore = Generator\*, Tools\*, DebugTool\*, lib\*.xml, *.fx, *.fxh, *.hlsl, *.slnx, *.sln, *.csproj, *.user, .idea\*, .vs\*, .git\*, .gitignore, bin\*, obj\*, *.md, Runtime\Events\EventRegistry.txt
