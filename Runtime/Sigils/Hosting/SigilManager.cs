@@ -199,10 +199,13 @@ namespace Apotheosis.Runtime.Sigils.Hosting
             _unloading = false;
         }
 
-        public override void PostUpdateEverything()
+        /// <summary>由帧总控调用，推进所有活跃法阵的帧尾更新。</summary>
+        internal static void StepFrame()
         {
             if (!_unloading)
+            {
                 TickAll();
+            }
         }
 
         public override void OnWorldUnload()

@@ -46,7 +46,8 @@ namespace Apotheosis.Runtime.Foundation.Transform
             _unloading = false;
         }
 
-        public override void PostUpdateEverything()
+        /// <summary>由帧总控调用，执行受托管变换节点的失活清理与 Pull/Push 同步。</summary>
+        internal static void StepFrame()
         {
             if (_unloading)
                 return;
@@ -152,7 +153,7 @@ namespace Apotheosis.Runtime.Foundation.Transform
 
         private static void CleanupAllManaged(TransformCleanupReason reason)
         {
-            // 使用局部快照，避免与主线程 PostUpdateEverything 争用静态 _iterationBuffer
+            // 使用局部快照，避免与主线程 StepFrame 争用静态 _iterationBuffer
             List<TransformNode> snapshot = new();
             if (!SnapshotManagedNodes(snapshot))
                 return;

@@ -229,11 +229,19 @@ namespace Apotheosis.Runtime.Actors
 
         public override void PreUpdateEntities() { if (!_unloading) _preUpdateBucket.ForEach(InvokeUpdate); }
 
-        public override void PostUpdateEverything()
+        /// <summary>由帧总控调用，依次执行 Actor 的 Update 与 LateUpdate 阶段。</summary>
+        internal static void StepFrame()
         {
-            if (_unloading) return;
+            if (_unloading)
+            {
+                return;
+            }
+
             _updateBucket.ForEach(InvokeUpdate);
-            if (!_unloading) _lateUpdateBucket.ForEach(InvokeUpdate);
+            if (!_unloading)
+            {
+                _lateUpdateBucket.ForEach(InvokeUpdate);
+            }
         }
 
         public override void SaveWorldData(TagCompound tag)

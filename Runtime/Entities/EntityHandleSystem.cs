@@ -29,7 +29,8 @@ namespace Apotheosis.Runtime.Entities
 
         internal static readonly PlayerHandleTable Players = new(static () => Main.player);
 
-        public override void PostUpdateEverything()
+        /// <summary>由帧总控调用，执行所有原版实体表的帧尾快照刷新与墓碑回收。</summary>
+        internal static void StepFrameEnd()
         {
             Projectiles.StepFrameEnd();
             Npcs.StepFrameEnd();
