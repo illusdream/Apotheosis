@@ -7,8 +7,5 @@ namespace Apotheosis.Runtime.Sigils.Simulation
     {
         /// <summary>创建独立的效果副本。</summary>
         ISigilEffect Clone();
-
-        /// <summary>在指定上下文中应用效果。</summary>
-        void Apply(in SigilEffectContext context);
     }
 }
