@@ -34,6 +34,16 @@ namespace Apotheosis.Runtime.Projectiles.Modifiers
             player.GetModPlayer<ProjectileModifierModPlayer>().GetOrCreateContainer().SetOrRefresh(ref handle, in data, durationTicks, shots);
         }
 
+        /// <summary>按句柄读取玩家的活跃弹幕修饰槽位副本。</summary>
+        public static bool TryGetProjectileModifier<TData>(this Player player, ProjectileModifierHandle handle, out ProjectileModifierSlot<TData> slot) where TData : struct
+        {
+            if (player.TryGetProjectileModifierContainer(out ProjectileModifierContainer? container))
+                return container.TryGet(handle, Main.GameUpdateCount, out slot);
+
+            slot = default;
+            return false;
+        }
+
         /// <summary>移除玩家的指定弹幕修饰并重置句柄。</summary>
         public static bool RemoveProjectileModifier(this Player player, ref ProjectileModifierHandle handle)
         {
@@ -79,6 +89,16 @@ namespace Apotheosis.Runtime.Projectiles.Modifiers
             }
 
             global.GetOrCreateContainer().SetOrRefresh(ref handle, in data, durationTicks, shots);
+        }
+
+        /// <summary>按句柄读取物品的活跃弹幕修饰槽位副本。</summary>
+        public static bool TryGetProjectileModifier<TData>(this Item item, ProjectileModifierHandle handle, out ProjectileModifierSlot<TData> slot) where TData : struct
+        {
+            if (item.TryGetProjectileModifierContainer(out ProjectileModifierContainer? container))
+                return container.TryGet(handle, Main.GameUpdateCount, out slot);
+
+            slot = default;
+            return false;
         }
 
         /// <summary>移除物品的指定弹幕修饰并重置句柄。</summary>

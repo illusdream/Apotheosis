@@ -60,6 +60,16 @@ namespace Apotheosis.Runtime.Projectiles.Modifiers
             channel.AddWithHandle(allocated, in data, durationTicks, shots);
         }
 
+        /// <summary>按句柄读取指定通道的活跃修饰槽位副本。</summary>
+        public bool TryGet<TData>(ProjectileModifierHandle handle, ulong currentTick, out ProjectileModifierSlot<TData> slot) where TData : struct
+        {
+            if (handle.IsValid && ProjectileModifierRegistry.TryGetKindId<TData>(out int kindId) && GetChannel(kindId) is ProjectileModifierChannel<TData> channel)
+                return channel.TryGet(handle, currentTick, out slot);
+
+            slot = default;
+            return false;
+        }
+
         /// <summary>按句柄移除对应活跃槽位并将句柄清回无效态，返回是否实际移除了存活槽位。</summary>
         public bool Remove(ref ProjectileModifierHandle handle)
         {

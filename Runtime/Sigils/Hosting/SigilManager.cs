@@ -3,8 +3,10 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Collections;
+using Apotheosis.Runtime.Sigils.Nodes;
 using Apotheosis.Runtime.Sigils.Serialization;
 using Apotheosis.Runtime.Sigils.Simulation;
 using Apotheosis.Runtime.Sigils.Topology;
@@ -43,6 +45,22 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => _activeRuntimes.Count;
+        }
+
+        /// <summary>注册程序集中的法阵环定义与节点定义。</summary>
+        public static void RegisterAssemblyDefinitions(Assembly assembly)
+        {
+            ArgumentNullException.ThrowIfNull(assembly);
+            foreach (Type type in assembly.GetTypes())
+            {
+                if (type.IsAbstract || type.ContainsGenericParameters || type.GetConstructor(Type.EmptyTypes) is null)
+                    continue;
+
+                if (type.IsSubclassOf(typeof(SigilRingDefinition)))
+                    RingRegistry.Register(type);
+                else if (type.IsSubclassOf(typeof(SigilNodeDefinition)))
+                    NodeRegistry.Register(type);
+            }
         }
 
         /// <summary>注册一份静态法阵并为其创建受托管的运行态实例。</summary>
@@ -179,6 +197,8 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         public override void Load()
         {
             _unloading = false;
+            if (Mod?.Code is Assembly code)
+                RegisterAssemblyDefinitions(code);
         }
 
         /// <summary>由帧总控调用，推进所有活跃法阵的帧尾更新。</summary>
