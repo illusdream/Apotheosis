@@ -12,14 +12,22 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         /// <summary>出发槽位。</summary>
         public SlotAddress Source { get; }
 
+        internal int TargetRingIndex { get; }
+
+        /// <summary>目标槽位地址。</summary>
+        public SlotAddress TargetAddress { get; }
+
         /// <summary>目标槽位。</summary>
-        public SlotAddress Target { get; }
+        public SlotAddress Target => TargetAddress;
 
         /// <summary>到达所需的总帧数。</summary>
         public int TotalTicks { get; }
 
         /// <summary>已传输的帧数。</summary>
-        public int ElapsedTicks { get; internal set; }
+        public int ElapsedTicks => TotalTicks - RemainingTicks;
+
+        /// <summary>距离到达剩余的帧数。</summary>
+        public int RemainingTicks { get; internal set; }
 
         /// <summary>当前传输进度。</summary>
         public float Progress
@@ -33,12 +41,14 @@ namespace Apotheosis.Runtime.Sigils.Simulation
 
         internal float LossPerTick { get; }
 
-        internal InFlightPacket(SigilConnection edge, EnergyPacket packet, int totalTicks, float lossPerTick)
+        internal InFlightPacket(SlotAddress source, int targetRingIndex, SlotAddress targetAddress, EnergyPacket packet, int totalTicks, float lossPerTick)
         {
-            Source = edge.Source;
-            Target = edge.Target;
+            Source = source;
+            TargetRingIndex = targetRingIndex;
+            TargetAddress = targetAddress;
             Packet = packet;
             TotalTicks = totalTicks;
+            RemainingTicks = totalTicks;
             LossPerTick = lossPerTick;
         }
     }

@@ -24,11 +24,11 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         private static bool _isTicking;
         private static bool _unloading;
 
-        /// <summary>全局环类型工厂注册表（Mod 加载期生命周期）。</summary>
+        /// <summary>全局环定义注册表。</summary>
         public static SigilRingRegistry RingRegistry { get; } = new();
 
-        /// <summary>全局节点反射激活器（Mod 加载期生命周期）。</summary>
-        public static SigilNodeActivator NodeActivator { get; } = new();
+        /// <summary>全局节点定义注册表。</summary>
+        public static SigilNodeRegistry NodeRegistry { get; } = new();
 
         /// <summary>背包托管法阵离包后的容差续活帧数（设负值时钳制为 0；0 表示单帧严格清扫）。</summary>
         public static int InventoryGraceTicks
@@ -200,7 +200,7 @@ namespace Apotheosis.Runtime.Sigils.Hosting
             _unloading = true;
             ClearAll();
             RingRegistry.Clear();
-            NodeActivator.Clear();
+            NodeRegistry.Clear();
             SigilItemHostRules.Clear();
         }
 

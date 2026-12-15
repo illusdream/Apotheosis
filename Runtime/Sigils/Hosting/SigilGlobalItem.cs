@@ -19,7 +19,7 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         private const string KeySigil = "Sigil";
 
         private Sigil? _sigil;
-        private bool _isSigilShared;
+        private bool _sigilShared;
         private SigilRuntime? _runtime;
 
         public override bool InstancePerEntity => true;
@@ -61,19 +61,17 @@ namespace Apotheosis.Runtime.Sigils.Hosting
                 return false;
             }
 
-            SigilRuntime? runtime = _runtime;
-            _runtime = null;
-            if (SigilManager.IsAlive(runtime))
-                SigilManager.Destroy(runtime);
+            InvalidateRuntime();
 
             if (_sigil is null)
             {
                 _sigil = new Sigil();
-                _isSigilShared = false;
+                _sigilShared = false;
             }
-            else if (_isSigilShared)
+            else if (_sigilShared)
             {
-                DetachSharedSigil();
+                _sigil = _sigil.Clone();
+                _sigilShared = false;
             }
 
             sigil = _sigil;
@@ -93,14 +91,14 @@ namespace Apotheosis.Runtime.Sigils.Hosting
 
         public override GlobalItem Clone(Item? from, Item to)
         {
-            var clone = (SigilGlobalItem)base.Clone(from, to);
+            SigilGlobalItem clone = (SigilGlobalItem)base.Clone(from, to);
             clone._runtime = null;
 
             // 静态法阵采用零拷贝写时复制，避免预览或联机快照产生无谓分配。
             if (_sigil is not null)
             {
-                _isSigilShared = true;
-                clone._isSigilShared = true;
+                _sigilShared = true;
+                clone._sigilShared = true;
             }
 
             return clone;
@@ -121,14 +119,12 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         {
             ArgumentNullException.ThrowIfNull(tag);
 
-            if (SigilManager.IsAlive(_runtime))
-                SigilManager.Destroy(_runtime);
-            _runtime = null;
-            _isSigilShared = false;
+            InvalidateRuntime();
+            _sigilShared = false;
 
             IsSigilModified = tag.GetBool(KeyModified);
             if (IsSigilModified && tag.TryGet(KeySigil, out TagCompound sigilTag))
-                _sigil = SigilSerializer.Load(sigilTag, SigilManager.RingRegistry, SigilManager.NodeActivator);
+                _sigil = SigilSerializer.Load(sigilTag, SigilManager.RingRegistry, SigilManager.NodeRegistry);
             else
                 _sigil = null;
         }
@@ -146,20 +142,14 @@ namespace Apotheosis.Runtime.Sigils.Hosting
                 return;
             }
 
-            // 克隆体首次激活运行态前必须拆出独立法阵与节点实例，防止共享状态串扰。
-            if (_isSigilShared)
-                DetachSharedSigil();
-
             _runtime = SigilManager.Register(_sigil, in host);
         }
 
-        private void DetachSharedSigil()
+        private void InvalidateRuntime()
         {
-            if (_sigil is null)
-                return;
-
-            _sigil = SigilSerializer.Load(SigilSerializer.Save(_sigil), SigilManager.RingRegistry, SigilManager.NodeActivator);
-            _isSigilShared = false;
+            SigilRuntime? runtime = _runtime;
+            _runtime = null;
+            SigilManager.Destroy(runtime);
         }
     }
 

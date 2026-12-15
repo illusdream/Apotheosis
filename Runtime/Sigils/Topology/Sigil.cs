@@ -11,16 +11,16 @@ namespace Apotheosis.Runtime.Sigils.Topology
     /// <summary>管理法阵的环、节点与有向连接。</summary>
     public sealed class Sigil
     {
-        private readonly Dictionary<SigilRingLevelId, SigilRing> _rings = new();
+        private readonly Dictionary<SigilRingLevelId, SigilRingDefinition> _rings = new();
         private readonly List<SigilConnection> _connections = new();
 
         /// <summary>按层级索引的已挂载环。</summary>
-        public IReadOnlyDictionary<SigilRingLevelId, SigilRing> Rings { get; }
+        public IReadOnlyDictionary<SigilRingLevelId, SigilRingDefinition> Rings { get; }
 
         /// <summary>法阵当前的有向连接。</summary>
         public IReadOnlyList<SigilConnection> Connections { get; }
 
-        internal Dictionary<SigilRingLevelId, SigilRing>.KeyCollection RingLevels => _rings.Keys;
+        internal Dictionary<SigilRingLevelId, SigilRingDefinition>.KeyCollection RingLevels => _rings.Keys;
 
         public Sigil()
         {
@@ -28,8 +28,23 @@ namespace Apotheosis.Runtime.Sigils.Topology
             Connections = _connections.AsReadOnly();
         }
 
+        /// <summary>复制法阵的全部环、节点定义和连接。</summary>
+        public Sigil Clone()
+        {
+            Sigil clone = new();
+            foreach (SigilRingDefinition ring in _rings.Values)
+            {
+                // 复制已验证的拓扑，不在尚未完整的副本上重跑挂载规则。
+                SigilRingDefinition copy = ring.Clone();
+                clone._rings.Add(copy.Level, copy);
+                copy.IsAttached = true;
+            }
+            clone._connections.AddRange(_connections);
+            return clone;
+        }
+
         /// <summary>将环挂载至其声明的层级。</summary>
-        public SigilEditResult TryAddRing(SigilRing ring)
+        public SigilEditResult TryAddRing(SigilRingDefinition ring)
         {
             ArgumentNullException.ThrowIfNull(ring);
             if (ring.Level == SigilRingLevelId.None)
@@ -39,6 +54,10 @@ namespace Apotheosis.Runtime.Sigils.Topology
             if (_rings.ContainsKey(ring.Level))
                 return SigilEditResult.LevelOccupied;
 
+            SigilEditResult result = ring.CanAttachTo(this);
+            if (result != SigilEditResult.Success)
+                return result;
+
             _rings.Add(ring.Level, ring);
             ring.IsAttached = true;
             return SigilEditResult.Success;
@@ -47,7 +66,7 @@ namespace Apotheosis.Runtime.Sigils.Topology
         /// <summary>移除指定层级的环、环内节点及关联连接。</summary>
         public SigilEditResult TryRemoveRing(SigilRingLevelId level)
         {
-            if (!_rings.TryGetValue(level, out SigilRing? ring))
+            if (!_rings.TryGetValue(level, out SigilRingDefinition? ring))
                 return SigilEditResult.RingNotFound;
 
             SigilEditResult result = ring.CanRemove(this);
@@ -75,19 +94,21 @@ namespace Apotheosis.Runtime.Sigils.Topology
         }
 
         /// <summary>变更槽位节点并清除失效的连接。</summary>
-        public SigilEditResult TrySetNode(SlotAddress address, SigilNode? node)
+        public SigilEditResult TrySetNode(SlotAddress address, SigilNodeDefinition? node)
         {
-            if (!TryResolve(address, out SigilRing? ring))
+            if (!TryResolve(address, out SigilRingDefinition? ring))
                 return SigilEditResult.SlotNotFound;
             if (node?.IsAttached == true && !ReferenceEquals(ring.GetNode(address.SlotIndex), node))
                 return SigilEditResult.NodeAlreadyAttached;
 
-            SigilEditResult result = ring.CanPlaceNode(address.SlotIndex, node);
-            if (result != SigilEditResult.Success)
-                return result;
+            if (!ring.Slots[address.SlotIndex].IsEditable)
+                return SigilEditResult.SlotNotEditable;
 
             if (node != null)
             {
+                SigilEditResult result = ring.CanAttachNode(this, address.SlotIndex, node);
+                if (result != SigilEditResult.Success)
+                    return result;
                 result = node.CanAttachTo(this, address);
                 if (result != SigilEditResult.Success)
                     return result;
@@ -124,9 +145,9 @@ namespace Apotheosis.Runtime.Sigils.Topology
             return SigilEditResult.Success;
         }
 
-        internal void SetNodeUnchecked(SlotAddress address, SigilNode? node)
+        internal void SetNodeUnchecked(SlotAddress address, SigilNodeDefinition? node)
         {
-            if (!TryResolve(address, out SigilRing? ring))
+            if (!TryResolve(address, out SigilRingDefinition? ring))
                 throw new ArgumentOutOfRangeException(nameof(address));
             ring.SetNodeInternal(address.SlotIndex, node);
         }
@@ -134,12 +155,12 @@ namespace Apotheosis.Runtime.Sigils.Topology
         /// <summary>连接具有可用输出和输入端口的两个槽位。</summary>
         public SigilEditResult TryConnect(SlotAddress source, SlotAddress target, bool isLocked = false)
         {
-            if (!TryResolve(source, out SigilRing? fromRing) || !TryResolve(target, out SigilRing? toRing))
+            if (!TryResolve(source, out SigilRingDefinition? fromRing) || !TryResolve(target, out SigilRingDefinition? toRing))
                 return SigilEditResult.SlotNotFound;
             if (source == target)
                 return SigilEditResult.SelfConnection;
-            SigilNode? sourceNode = fromRing.GetNode(source.SlotIndex);
-            SigilNode? targetNode = toRing.GetNode(target.SlotIndex);
+            SigilNodeDefinition? sourceNode = fromRing.GetNode(source.SlotIndex);
+            SigilNodeDefinition? targetNode = toRing.GetNode(target.SlotIndex);
             if (sourceNode?.HasOutput != true || targetNode?.HasInput != true)
                 return SigilEditResult.MissingRequiredPort;
 
@@ -184,9 +205,9 @@ namespace Apotheosis.Runtime.Sigils.Topology
         }
 
         /// <summary>按层级查找环。</summary>
-        public bool TryGetRing(SigilRingLevelId level, [NotNullWhen(true)] out SigilRing? ring) => _rings.TryGetValue(level, out ring);
+        public bool TryGetRing(SigilRingLevelId level, [NotNullWhen(true)] out SigilRingDefinition? ring) => _rings.TryGetValue(level, out ring);
 
-        private bool TryResolve(SlotAddress address, [NotNullWhen(true)] out SigilRing? ring)
+        private bool TryResolve(SlotAddress address, [NotNullWhen(true)] out SigilRingDefinition? ring)
         {
             return TryGetRing(address.Level, out ring) && (uint)address.SlotIndex < (uint)ring.Slots.Count;
         }
@@ -194,7 +215,7 @@ namespace Apotheosis.Runtime.Sigils.Topology
         /// <summary>按地址查找槽位。</summary>
         public bool TryGetSlot(SlotAddress address, out RingSlot slot)
         {
-            if (TryResolve(address, out SigilRing? ring))
+            if (TryResolve(address, out SigilRingDefinition? ring))
             {
                 slot = ring.Slots[address.SlotIndex];
                 return true;
@@ -205,7 +226,14 @@ namespace Apotheosis.Runtime.Sigils.Topology
         }
 
         /// <summary>获取地址上的节点，空槽或无效地址返回 null。</summary>
-        public SigilNode? GetNode(SlotAddress address) => TryResolve(address, out SigilRing? ring) ? ring.GetNode(address.SlotIndex) : null;
+        public SigilNodeDefinition? GetNode(SlotAddress address) => TryResolve(address, out SigilRingDefinition? ring) ? ring.GetNode(address.SlotIndex) : null;
+
+        /// <summary>按地址查找节点定义。</summary>
+        public bool TryGetNode(SlotAddress address, [NotNullWhen(true)] out SigilNodeDefinition? node)
+        {
+            node = GetNode(address);
+            return node != null;
+        }
 
         /// <summary>用指定槽位的出边填充结果列表。</summary>
         public void GetOutgoingConnections(SlotAddress address, List<SigilConnection> results)

@@ -11,13 +11,6 @@ namespace Apotheosis.Runtime.Sigils.Simulation
     {
         private readonly SigilRuntime _runtime;
 
-        /// <summary>当前法阵。</summary>
-        public Sigil Sigil
-        {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => _runtime.Sigil;
-        }
-
         /// <summary>当前宿主。</summary>
         public ref readonly SigilHost Host
         {

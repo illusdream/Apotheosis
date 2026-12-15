@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Apotheosis.Runtime.Foundation;
@@ -15,17 +16,21 @@ namespace Apotheosis.Runtime.Sigils.Simulation
     /// <summary>推进一份法阵的节点、能量传输与超载状态。</summary>
     public sealed class SigilRuntime : IIndexedSwapItem
     {
-        private readonly record struct ActiveNodeEntry(SlotAddress Address, SigilNode Node);
+        private readonly record struct ActiveNodeEntry(SlotAddress Address, SigilNodeRuntime Node);
+        private readonly record struct BakedEdge(int TargetRingIndex, SlotAddress TargetAddress, float Distance, bool IsLocked);
 
+        private readonly SigilRingRuntime[] _rings;
+        private readonly int[] _slotOffsets;
+        private readonly (int Start, int Count)[] _outgoing;
+        private readonly BakedEdge[] _edges;
         private readonly List<ActiveNodeEntry> _activeNodes = new();
         private SigilHost _host;
         private SigilRuntimeState _state;
         private readonly List<InFlightPacket> _inFlight = new();
         private readonly Queue<InFlightPacket> _arrivals = new();
-        private readonly List<SigilRingLevelId> _levels = new();
-        private Dictionary<SlotAddress, List<EnergyPacket>> _pending = new();
-        private Dictionary<SlotAddress, List<EnergyPacket>> _ready = new();
-        private readonly BoundedObjectPool<List<EnergyPacket>> _batchPool = new(initialCapacity: 8, maxSize: 64, factory: static () => new List<EnergyPacket>());
+        private List<EnergyPacket>?[] _pending;
+        private List<EnergyPacket>?[] _ready;
+        private readonly BoundedObjectPool<List<EnergyPacket>> _batchPool;
         private float _overload;
         private int _delivering;
 
@@ -37,8 +42,8 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         /// <summary>当前运行态是否已被管理器销毁。</summary>
         public bool IsDisposed { get; private set; }
 
-        /// <summary>此实例使用的静态法阵。</summary>
-        public Sigil Sigil { get; }
+        /// <summary>按层级升序排列的环运行态。</summary>
+        public IReadOnlyList<SigilRingRuntime> Rings { get; }
 
         /// <summary>此实例使用的模拟参数。</summary>
         public SigilSimulationConfig Config { get; }
@@ -109,10 +114,38 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         public int DissipatedPacketCount { get; private set; }
 
         /// <summary>为指定法阵创建独立的运行实例。</summary>
-        public SigilRuntime(Sigil sigil, SigilSimulationConfig? config = null, in SigilHost host = default, SigilRuntimeState initialState = SigilRuntimeState.Active)
+        public SigilRuntime(Sigil blueprint, SigilSimulationConfig? config = null, SigilHost host = default) : this(blueprint, config, in host, SigilRuntimeState.Active)
         {
-            ArgumentNullException.ThrowIfNull(sigil);
-            Sigil = sigil;
+        }
+
+        internal SigilRuntime(Sigil blueprint, SigilSimulationConfig? config, in SigilHost host, SigilRuntimeState initialState)
+        {
+            ArgumentNullException.ThrowIfNull(blueprint);
+            SigilRingLevelId[] levels = new SigilRingLevelId[blueprint.Rings.Count];
+            blueprint.RingLevels.CopyTo(levels, 0);
+            Array.Sort(levels);
+            _rings = new SigilRingRuntime[levels.Length];
+            _slotOffsets = new int[levels.Length];
+            int slotCount = 0;
+            for (int i = 0; i < levels.Length; i++)
+            {
+                SigilRingDefinition ring = blueprint.Rings[levels[i]];
+                SigilNodeRuntime?[] nodes = new SigilNodeRuntime?[ring.Slots.Count];
+                for (int j = 0; j < nodes.Length; j++)
+                    nodes[j] = ring.GetNode(j)?.CreateRuntime();
+
+                _rings[i] = ring.CreateRuntime(nodes);
+                _slotOffsets[i] = slotCount;
+                slotCount += nodes.Length;
+            }
+
+            Rings = Array.AsReadOnly(_rings);
+            _outgoing = new (int Start, int Count)[slotCount];
+            _edges = new BakedEdge[blueprint.Connections.Count];
+            BakeEdges(blueprint, levels);
+            _pending = new List<EnergyPacket>?[slotCount];
+            _ready = new List<EnergyPacket>?[slotCount];
+            _batchPool = new(initialCapacity: 8, maxSize: slotCount * 2, factory: static () => new List<EnergyPacket>());
             Config = config ?? new SigilSimulationConfig();
             ActivePackets = _inFlight.AsReadOnly();
             _host = host;
@@ -130,6 +163,62 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                     throw;
                 }
             }
+        }
+
+        private void BakeEdges(Sigil blueprint, SigilRingLevelId[] levels)
+        {
+            // 先统计每槽出度，以前缀和划分连续区间，再按连接原序填充。
+            for (int i = 0; i < _edges.Length; i++)
+            {
+                SlotAddress source = blueprint.Connections[i].Source;
+                int ringIndex = Array.BinarySearch(levels, source.Level);
+                _outgoing[_slotOffsets[ringIndex] + source.SlotIndex].Count++;
+            }
+
+            int start = 0;
+            for (int i = 0; i < _outgoing.Length; i++)
+            {
+                int count = _outgoing[i].Count;
+                _outgoing[i] = (start, 0);
+                start += count;
+            }
+
+            for (int i = 0; i < _edges.Length; i++)
+            {
+                SigilConnection edge = blueprint.Connections[i];
+                int sourceRingIndex = Array.BinarySearch(levels, edge.Source.Level);
+                int targetRingIndex = Array.BinarySearch(levels, edge.Target.Level);
+                ref (int Start, int Count) slice = ref _outgoing[_slotOffsets[sourceRingIndex] + edge.Source.SlotIndex];
+                _edges[slice.Start + slice.Count++] = new BakedEdge(targetRingIndex, edge.Target, edge.Distance, edge.IsLocked);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int FindRingIndex(SigilRingLevelId level)
+        {
+            for (int i = 0; i < _rings.Length; i++)
+            {
+                if (_rings[i].Level == level)
+                    return i;
+            }
+            return -1;
+        }
+
+        /// <summary>按层级查找环运行态。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetRing(SigilRingLevelId level, [NotNullWhen(true)] out SigilRingRuntime? ring)
+        {
+            int index = FindRingIndex(level);
+            ring = index >= 0 ? _rings[index] : null;
+            return ring != null;
+        }
+
+        /// <summary>按地址查找节点运行态。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetNode(SlotAddress address, [NotNullWhen(true)] out SigilNodeRuntime? node)
+        {
+            node = TryGetRing(address.Level, out SigilRingRuntime? ring) && (uint)address.SlotIndex < (uint)ring.SlotCount ? ring.GetNode(address.SlotIndex) : null;
+            return node != null;
         }
 
         /// <summary>更换宿主并重新绑定活跃节点。</summary>
@@ -162,20 +251,16 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             if (IsDisposed || _state != SigilRuntimeState.Active || _activeNodes.Count > 0)
                 return;
 
-            CollectSortedLevels();
-            for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
+            for (int ringIndex = 0; ringIndex < _rings.Length; ringIndex++)
             {
-                SigilRingLevelId level = _levels[levelIndex];
-                if (!Sigil.TryGetRing(level, out SigilRing? ring))
-                    continue;
-
-                for (int i = 0; i < ring.Slots.Count; i++)
+                SigilRingRuntime ring = _rings[ringIndex];
+                for (int i = 0; i < ring.SlotCount; i++)
                 {
-                    SigilNode? node = ring.GetNode(i);
+                    SigilNodeRuntime? node = ring.GetNode(i);
                     if (node is null)
                         continue;
 
-                    SlotAddress address = new(level, i);
+                    SlotAddress address = new(ring.Level, i);
                     _activeNodes.Add(new ActiveNodeEntry(address, node));
                     SigilNodeLifecycleContext context = new(this, address);
                     node.OnActivate(in context);
@@ -234,11 +319,12 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                 return false;
 
             ArgumentNullException.ThrowIfNull(packet);
-            SigilNode? node = Sigil.GetNode(target);
-            if (packet.IsDepleted || node == null || !HasPacketCapacity())
+            int ringIndex = FindRingIndex(target.Level);
+            if (packet.IsDepleted || ringIndex < 0 || (uint)target.SlotIndex >= (uint)_rings[ringIndex].SlotCount ||
+                _rings[ringIndex].GetNode(target.SlotIndex) == null || !HasPacketCapacity())
                 return false;
 
-            return Deliver(target, Sigil.Rings[target.Level], node, packet);
+            return Deliver(ringIndex, target, packet);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -252,7 +338,14 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             return false;
         }
 
-        internal bool TryEmit(SlotAddress source, SlotAddress target, EnergyPacket packet)
+        /// <summary>沿起点的第一条出边发射能量包。</summary>
+        public bool TryEmit(SlotAddress source, EnergyPacket packet)
+        {
+            int ringIndex = FindRingIndex(source.Level);
+            return ringIndex >= 0 && (uint)source.SlotIndex < (uint)_rings[ringIndex].SlotCount && TryEmit(ringIndex, source, packet);
+        }
+
+        internal bool TryEmit(int ringIndex, SlotAddress source, EnergyPacket packet, SlotAddress? target = null)
         {
             if (IsDisposed)
                 return false;
@@ -261,10 +354,11 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             if (packet.IsDepleted)
                 return false;
 
-            for (int i = 0; i < Sigil.Connections.Count; i++)
+            (int start, int count) = _outgoing[_slotOffsets[ringIndex] + source.SlotIndex];
+            for (int i = start; i < start + count; i++)
             {
-                SigilConnection edge = Sigil.Connections[i];
-                if (edge.Source != source || edge.Target != target)
+                ref readonly BakedEdge edge = ref _edges[i];
+                if (target.HasValue && edge.TargetAddress != target.Value)
                     continue;
                 if (!HasPacketCapacity())
                     return false;
@@ -274,11 +368,23 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                 int ticks = speed > 0f ? Math.Max(1, (int)MathF.Ceiling(edge.Distance / speed)) : 1;
                 float totalLoss = MathF.Max(0f, edge.Distance * Config.BaseEnergyLossPerUnit * Config.GetOverloadLossMultiplier(heat));
                 float lossPerTick = totalLoss / ticks;
-                _inFlight.Add(new InFlightPacket(edge, packet, ticks, lossPerTick));
+                _inFlight.Add(new InFlightPacket(source, edge.TargetRingIndex, edge.TargetAddress, packet, ticks, lossPerTick));
                 return true;
             }
 
             return false;
+        }
+
+        internal void GetOutgoingConnections(int ringIndex, SlotAddress source, List<SigilConnection> results)
+        {
+            ArgumentNullException.ThrowIfNull(results);
+            results.Clear();
+            (int start, int count) = _outgoing[_slotOffsets[ringIndex] + source.SlotIndex];
+            for (int i = start; i < start + count; i++)
+            {
+                ref readonly BakedEdge edge = ref _edges[i];
+                results.Add(new SigilConnection(source, edge.TargetAddress, edge.Distance, edge.IsLocked));
+            }
         }
 
         /// <summary>清空所有传输与待处理输入。</summary>
@@ -286,12 +392,15 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         {
             _inFlight.Clear();
             _arrivals.Clear();
-            foreach (List<EnergyPacket> batch in _pending.Values)
-                ReturnBatch(batch);
-            foreach (List<EnergyPacket> batch in _ready.Values)
-                ReturnBatch(batch);
-            _pending.Clear();
-            _ready.Clear();
+            for (int i = 0; i < _pending.Length; i++)
+            {
+                if (_pending[i] is List<EnergyPacket> pending)
+                    ReturnBatch(pending);
+                if (_ready[i] is List<EnergyPacket> ready)
+                    ReturnBatch(ready);
+                _pending[i] = null;
+                _ready[i] = null;
+            }
             PendingInputCount = 0;
         }
 
@@ -312,7 +421,6 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                 MissedTouchTicks = 0;
                 ClearInFlight();
                 _batchPool.Clear();
-                _levels.Clear();
             }
         }
 
@@ -328,62 +436,43 @@ namespace Apotheosis.Runtime.Sigils.Simulation
 
             AdvancePackets();
             while (!IsDisposed && _arrivals.TryDequeue(out InFlightPacket arrival))
-            {
-                SigilNode? node = Sigil.GetNode(arrival.Target);
-                if (node == null)
-                    DissipatedPacketCount++;
-                else
-                    Deliver(arrival.Target, Sigil.Rings[arrival.Target.Level], node, arrival.Packet);
-            }
-        }
-
-        private void CollectSortedLevels()
-        {
-            _levels.Clear();
-            foreach (SigilRingLevelId level in Sigil.RingLevels)
-                _levels.Add(level);
-            _levels.Sort();
+                Deliver(arrival.TargetRingIndex, arrival.TargetAddress, arrival.Packet);
         }
 
         private void TickRingsAndNodes()
         {
             // 在第一个钩子之前切换输入队列，本帧注入一律留到下帧。
             (_ready, _pending) = (_pending, _ready);
-            CollectSortedLevels();
 
-            for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
+            for (int ringIndex = 0; ringIndex < _rings.Length; ringIndex++)
             {
-                SigilRingLevelId level = _levels[levelIndex];
-                if (Sigil.TryGetRing(level, out SigilRing? ring))
-                {
-                    SigilRingTickContext context = new(this, level);
-                    ring.OnTickRing(in context);
-                    if (IsDisposed)
-                        return;
-                }
+                SigilRingRuntime ring = _rings[ringIndex];
+                SigilRingTickContext context = new(this, ring);
+                ring.OnTickRing(in context);
+                if (IsDisposed)
+                    return;
             }
 
-            for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
+            for (int ringIndex = 0; ringIndex < _rings.Length; ringIndex++)
             {
-                SigilRingLevelId level = _levels[levelIndex];
-                if (!Sigil.TryGetRing(level, out SigilRing? ring))
-                    continue;
-
-                for (int i = 0; i < ring.Slots.Count; i++)
+                SigilRingRuntime ring = _rings[ringIndex];
+                for (int i = 0; i < ring.SlotCount; i++)
                 {
-                    SigilNode? node = ring.GetNode(i);
+                    SigilNodeRuntime? node = ring.GetNode(i);
                     if (node == null)
                         continue;
 
-                    SlotAddress address = new(level, i);
+                    int slotIndex = _slotOffsets[ringIndex] + i;
+                    List<EnergyPacket>? batch = _ready[slotIndex];
                     IReadOnlyList<EnergyPacket> inputs = Array.Empty<EnergyPacket>();
-                    if (_ready.Remove(address, out List<EnergyPacket>? batch))
+                    if (batch != null)
                     {
+                        _ready[slotIndex] = null;
                         PendingInputCount -= batch.Count;
                         inputs = batch;
                     }
 
-                    SigilTickContext context = new(this, address, inputs);
+                    SigilTickContext context = new(this, ringIndex, new SlotAddress(ring.Level, i), inputs);
                     try
                     {
                         node.OnTick(in context);
@@ -398,15 +487,6 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                         return;
                 }
             }
-
-            // 拓扑编辑可能已经移除原定接收输入的槽位。
-            foreach (List<EnergyPacket> missing in _ready.Values)
-            {
-                DissipatedPacketCount += missing.Count;
-                PendingInputCount -= missing.Count;
-                ReturnBatch(missing);
-            }
-            _ready.Clear();
         }
 
         private void AdvancePackets()
@@ -420,7 +500,7 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             for (int i = 0; i < _inFlight.Count; i++)
             {
                 InFlightPacket flight = _inFlight[i];
-                flight.ElapsedTicks++;
+                flight.RemainingTicks--;
                 float loss = flight.LossPerTick;
                 if (dissipate)
                     loss += MathF.Max(0f, flatLoss) + flight.Packet.Energy * MathF.Max(0f, percentLoss);
@@ -432,7 +512,7 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                     continue;
                 }
 
-                if (flight.ElapsedTicks >= flight.TotalTicks)
+                if (flight.RemainingTicks == 0)
                 {
                     _arrivals.Enqueue(flight);
                     continue;
@@ -455,8 +535,10 @@ namespace Apotheosis.Runtime.Sigils.Simulation
                 _batchPool.Return(batch);
         }
 
-        private bool Deliver(SlotAddress target, SigilRing ring, SigilNode node, EnergyPacket packet)
+        private bool Deliver(int ringIndex, SlotAddress target, EnergyPacket packet)
         {
+            SigilRingRuntime ring = _rings[ringIndex];
+            SigilNodeRuntime node = ring.GetNode(target.SlotIndex)!;
             _delivering++;
             try
             {
@@ -477,11 +559,7 @@ namespace Apotheosis.Runtime.Sigils.Simulation
 
                 if (retain)
                 {
-                    if (!_pending.TryGetValue(target, out List<EnergyPacket>? batch))
-                    {
-                        batch = _batchPool.Rent();
-                        _pending.Add(target, batch);
-                    }
+                    List<EnergyPacket> batch = _pending[_slotOffsets[ringIndex] + target.SlotIndex] ??= _batchPool.Rent();
                     batch.Add(packet);
                     PendingInputCount++;
                 }

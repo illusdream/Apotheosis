@@ -11,12 +11,8 @@ namespace Apotheosis.Runtime.Sigils.Simulation
     {
         private readonly SigilRuntime _runtime;
 
-        /// <summary>当前法阵。</summary>
-        public Sigil Sigil
-        {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => _runtime.Sigil;
-        }
+        /// <summary>当前环运行态。</summary>
+        public SigilRingRuntime Ring { get; }
 
         /// <summary>当前宿主。</summary>
         public ref readonly SigilHost Host
@@ -26,7 +22,7 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         }
 
         /// <summary>当前环层级。</summary>
-        public SigilRingLevelId Level { get; }
+        public SigilRingLevelId Level => Ring.Level;
 
         /// <summary>当前运行态。</summary>
         public SigilRuntimeState State
@@ -49,10 +45,10 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             get => _runtime.OrphanTicks;
         }
 
-        internal SigilRingTickContext(SigilRuntime runtime, SigilRingLevelId level)
+        internal SigilRingTickContext(SigilRuntime runtime, SigilRingRuntime ring)
         {
             _runtime = runtime;
-            Level = level;
+            Ring = ring;
         }
 
         /// <summary>调整法阵超载热量。</summary>

@@ -52,12 +52,38 @@ namespace Apotheosis.Runtime.Sigils.Hosting
             return false;
         }
 
+        /// <summary>销毁当前运行态并获取可编辑的法阵蓝图。</summary>
+        public bool TryGetSigilForEdit([NotNullWhen(true)] out Sigil? sigil)
+        {
+            if (_sigil is null)
+            {
+                sigil = null;
+                return false;
+            }
+
+            SigilManager.Destroy(_runtime);
+            _runtime = null;
+            sigil = _sigil;
+            return true;
+        }
+
+        /// <summary>根据当前蓝图和宿主重新创建法阵运行态。</summary>
+        public bool RebuildRuntime()
+        {
+            if (_sigil is null || !IsAttached || !ActorSystem.IsAlive(Owner))
+                return false;
+
+            SigilManager.Destroy(_runtime);
+            _runtime = null;
+            PlayerHandle playerHandle = ActorSystem.TryGetActor(Owner, out PlayerActor? playerActor) ? playerActor.Player.GetHandle() : PlayerHandle.Invalid;
+            SigilHost host = SigilHost.ForActor(Owner, playerHandle);
+            _runtime = SigilManager.Register(_sigil, in host, _config, initialState: IsActive ? SigilRuntimeState.Active : SigilRuntimeState.BackgroundDecay);
+            return _runtime != null;
+        }
+
         protected internal override void OnAttach()
         {
-            if (SigilManager.IsAlive(_runtime))
-                SigilManager.Destroy(_runtime);
-
-            RegisterRuntime();
+            RebuildRuntime();
         }
 
         protected internal override void OnEnable()
@@ -95,25 +121,14 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         {
             ArgumentNullException.ThrowIfNull(tag);
             _sigil = tag.TryGet(KeySigil, out TagCompound sigilTag)
-                ? SigilSerializer.Load(sigilTag, SigilManager.RingRegistry, SigilManager.NodeActivator)
+                ? SigilSerializer.Load(sigilTag, SigilManager.RingRegistry, SigilManager.NodeRegistry)
                 : new Sigil();
 
+            // Actor 恢复时先读档，再由 OnAttach 首次烘焙。
             if (SigilManager.IsAlive(_runtime))
-            {
-                SigilManager.Destroy(_runtime);
-                RegisterRuntime();
-            }
+                RebuildRuntime();
             else
-            {
                 _runtime = null;
-            }
-        }
-
-        private void RegisterRuntime()
-        {
-            PlayerHandle playerHandle = ActorSystem.TryGetActor(Owner, out PlayerActor? playerActor) ? playerActor.Player.GetHandle() : PlayerHandle.Invalid;
-            SigilHost host = SigilHost.ForActor(Owner, playerHandle);
-            _runtime = SigilManager.Register(_sigil, in host, _config, initialState: IsActive ? SigilRuntimeState.Active : SigilRuntimeState.BackgroundDecay);
         }
     }
 }

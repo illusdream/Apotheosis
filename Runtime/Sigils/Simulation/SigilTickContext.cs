@@ -11,13 +11,7 @@ namespace Apotheosis.Runtime.Sigils.Simulation
     public readonly struct SigilTickContext
     {
         private readonly SigilRuntime _runtime;
-
-        /// <summary>当前法阵。</summary>
-        public Sigil Sigil
-        {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => _runtime.Sigil;
-        }
+        private readonly int _ringIndex;
 
         /// <summary>当前宿主。</summary>
         public ref readonly SigilHost Host
@@ -53,9 +47,10 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         /// <summary>本帧供节点处理的输入。</summary>
         public IReadOnlyList<EnergyPacket> PendingInputs { get; }
 
-        internal SigilTickContext(SigilRuntime runtime, SlotAddress address, IReadOnlyList<EnergyPacket> pendingInputs)
+        internal SigilTickContext(SigilRuntime runtime, int ringIndex, SlotAddress address, IReadOnlyList<EnergyPacket> pendingInputs)
         {
             _runtime = runtime;
+            _ringIndex = ringIndex;
             Address = address;
             PendingInputs = pendingInputs;
         }
@@ -64,12 +59,16 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void AddOverload(float delta) => _runtime.AddOverload(delta);
 
-        /// <summary>沿当前槽位的出边发射能量包。</summary>
+        /// <summary>沿当前槽位的第一条出边发射能量包。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryEmit(SlotAddress target, EnergyPacket packet) => _runtime.TryEmit(Address, target, packet);
+        public bool TryEmit(EnergyPacket packet) => _runtime.TryEmit(_ringIndex, Address, packet);
+
+        /// <summary>沿指定出边发射能量包。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryEmit(SlotAddress target, EnergyPacket packet) => _runtime.TryEmit(_ringIndex, Address, packet, target);
 
         /// <summary>将当前槽位的出边写入结果列表。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void GetOutgoingConnections(List<SigilConnection> results) => Sigil.GetOutgoingConnections(Address, results);
+        public void GetOutgoingConnections(List<SigilConnection> results) => _runtime.GetOutgoingConnections(_ringIndex, Address, results);
     }
 }

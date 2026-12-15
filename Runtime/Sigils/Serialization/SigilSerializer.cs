@@ -14,7 +14,8 @@ namespace Apotheosis.Runtime.Sigils.Serialization
         private const string KeyRings = "Rings";
         private const string KeyRingType = "RingType";
         private const string KeyLevel = "Level";
-        private const string KeySlots = "Slots";
+        private const string KeyRingData = "RingData";
+        private const string KeyNodes = "Nodes";
         private const string KeyNodeType = "NodeType";
         private const string KeyNodeData = "NodeData";
         private const string KeyConnections = "Connections";
@@ -42,7 +43,7 @@ namespace Apotheosis.Runtime.Sigils.Serialization
                 List<TagCompound> ringTags = new(levels.Count);
                 for (int i = 0; i < levels.Count; i++)
                 {
-                    SigilRing ring = sigil.Rings[levels[i]];
+                    SigilRingDefinition ring = sigil.Rings[levels[i]];
                     ringTags.Add(SaveRing(ring));
                 }
                 tag[KeyRings] = ringTags;
@@ -71,34 +72,32 @@ namespace Apotheosis.Runtime.Sigils.Serialization
         }
 
         /// <summary>从 <see cref="TagCompound"/> 还原法阵静态构筑。</summary>
-        public static Sigil Load(TagCompound tag, SigilRingRegistry ringRegistry, SigilNodeActivator nodeActivator)
+        public static Sigil Load(TagCompound tag, SigilRingRegistry ringRegistry, SigilNodeRegistry nodeRegistry)
         {
             ArgumentNullException.ThrowIfNull(tag);
             ArgumentNullException.ThrowIfNull(ringRegistry);
-            ArgumentNullException.ThrowIfNull(nodeActivator);
+            ArgumentNullException.ThrowIfNull(nodeRegistry);
 
             Sigil sigil = new();
             if (!tag.TryGet(KeyRings, out List<TagCompound> ringTags))
                 return sigil;
 
-            // 阶段 1 与阶段 2：先由工厂创建环，再全槽位统一注入（空槽显式置空，覆盖工厂默认节点）。
             for (int i = 0; i < ringTags.Count; i++)
             {
                 TagCompound ringTag = ringTags[i];
-                string ringType = ringTag.GetString(KeyRingType);
-                if (!ringRegistry.TryGet(ringType, out _) ||
-                    !ringTag.TryGet<string>(KeyLevel, out string? levelName) ||
-                    !SigilRingLevelRegistry.TryParse(levelName, out SigilRingLevelId savedLevel))
+                if (!ringTag.TryGet<string>(KeyLevel, out string? levelName) || !SigilRingLevelRegistry.TryParse(levelName, out SigilRingLevelId savedLevel))
                     continue;
 
-                SigilRing ring = ringRegistry.Create(ringType);
-                if (ring.Level != savedLevel || sigil.TryAddRing(ring) != SigilEditResult.Success)
+                if (!ringRegistry.TryCreateEmpty(ringTag.GetString(KeyRingType), out SigilRingDefinition? ring) || ring.Level != savedLevel)
                     continue;
 
-                LoadRingSlots(sigil, ring, ringTag, nodeActivator);
+                if (ringTag.TryGet(KeyRingData, out TagCompound ringData))
+                    ring.LoadData(ringData);
+                if (sigil.TryAddRing(ring) == SigilEditResult.Success)
+                    LoadRingSlots(sigil, ring, ringTag, nodeRegistry);
             }
 
-            // 阶段 3：还原全部合法连接，距离由当前静态槽位坐标重新计算。
+            // 全部槽位恢复后再连接，距离由当前槽位坐标重新计算。
             if (tag.TryGet(KeyConnections, out List<TagCompound> connectionTags))
             {
                 for (int i = 0; i < connectionTags.Count; i++)
@@ -120,20 +119,25 @@ namespace Apotheosis.Runtime.Sigils.Serialization
             return sigil;
         }
 
-        private static TagCompound SaveRing(SigilRing ring)
+        private static TagCompound SaveRing(SigilRingDefinition ring)
         {
+            TagCompound ringTag = new()
+            {
+                [KeyRingType] = ring.TypeName,
+                [KeyLevel] = SigilRingLevelRegistry.GetName(ring.Level)
+            };
+            TagCompound ringData = new();
+            ring.SaveData(ringData);
+            if (ringData.Count > 0)
+                ringTag[KeyRingData] = ringData;
+
             List<TagCompound> slotTags = new(ring.Slots.Count);
             for (int i = 0; i < ring.Slots.Count; i++)
             {
-                SigilNode? node = ring.GetNode(i);
                 TagCompound slotTag = new();
-                if (node == null)
+                if (ring.GetNode(i) is SigilNodeDefinition node)
                 {
-                    slotTag[KeyNodeType] = string.Empty;
-                }
-                else
-                {
-                    slotTag[KeyNodeType] = SigilNodeActivator.GetTypeKey(node.GetType());
+                    slotTag[KeyNodeType] = node.TypeName;
                     TagCompound nodeData = new();
                     node.SaveData(nodeData);
                     if (nodeData.Count > 0)
@@ -142,43 +146,26 @@ namespace Apotheosis.Runtime.Sigils.Serialization
                 slotTags.Add(slotTag);
             }
 
-            return new TagCompound
-            {
-                [KeyRingType] = ring.RingType,
-                [KeyLevel] = SigilRingLevelRegistry.GetName(ring.Level),
-                [KeySlots] = slotTags
-            };
+            ringTag[KeyNodes] = slotTags;
+            return ringTag;
         }
 
-        private static void LoadRingSlots(Sigil sigil, SigilRing ring, TagCompound ringTag, SigilNodeActivator nodeActivator)
+        private static void LoadRingSlots(Sigil sigil, SigilRingDefinition ring, TagCompound ringTag, SigilNodeRegistry nodeRegistry)
         {
-            if (!ringTag.TryGet(KeySlots, out List<TagCompound> slotTags))
+            if (!ringTag.TryGet(KeyNodes, out List<TagCompound> slotTags))
                 return;
 
-            // 超出当前环槽数的存档条目截断；若存档槽数少于当前环，剩余槽位保留工厂默认装配。
+            // 未保存或无法识别的节点保持空槽，不装配默认节点。
             int slotCount = Math.Min(slotTags.Count, ring.Slots.Count);
             for (int i = 0; i < slotCount; i++)
             {
                 TagCompound slotTag = slotTags[i];
-                SlotAddress address = new(ring.Level, i);
-                string nodeType = slotTag.GetString(KeyNodeType);
-                if (string.IsNullOrWhiteSpace(nodeType))
-                {
-                    sigil.SetNodeUnchecked(address, null);
+                if (!slotTag.TryGet<string>(KeyNodeType, out string? nodeType) || !nodeRegistry.TryCreate(nodeType, out SigilNodeDefinition? node))
                     continue;
-                }
 
-                if (nodeActivator.TryCreate(nodeType, out SigilNode? node))
-                {
-                    if (slotTag.TryGet(KeyNodeData, out TagCompound nodeData))
-                        node.LoadData(nodeData);
-
-                    sigil.SetNodeUnchecked(address, node);
-                }
-                else
-                {
-                    sigil.SetNodeUnchecked(address, null);
-                }
+                if (slotTag.TryGet(KeyNodeData, out TagCompound nodeData))
+                    node.LoadData(nodeData);
+                sigil.SetNodeUnchecked(new SlotAddress(ring.Level, i), node);
             }
         }
     }

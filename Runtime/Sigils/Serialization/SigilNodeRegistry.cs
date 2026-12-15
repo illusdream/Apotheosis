@@ -9,18 +9,19 @@ using Apotheosis.Runtime.Sigils.Nodes;
 
 namespace Apotheosis.Runtime.Sigils.Serialization
 {
-    /// <summary>基于反射缓存构造 <see cref="SigilNode"/> 具体子类的激活器。</summary>
-    public sealed class SigilNodeActivator
+    /// <summary>按完整类型名登记和创建法阵节点定义。</summary>
+    public sealed class SigilNodeRegistry
     {
         private readonly Dictionary<string, ConstructorInfo> _constructors = new(StringComparer.Ordinal);
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static string GetTypeKey(Type type) => type.FullName ?? type.Name;
-
-        /// <summary>已登记的节点类型数量。</summary>
+        /// <summary>已登记的节点定义类型数量。</summary>
         public int Count => _constructors.Count;
 
-        /// <summary>扫描程序集中的所有具体 <see cref="SigilNode"/> 子类并登记。</summary>
+        /// <summary>获取节点定义的类型标识。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static string GetTypeName(Type type) => type.FullName ?? type.Name;
+
+        /// <summary>登记程序集中的具体节点定义类型。</summary>
         public void RegisterAssembly(Assembly assembly)
         {
             ArgumentNullException.ThrowIfNull(assembly);
@@ -43,46 +44,46 @@ namespace Apotheosis.Runtime.Sigils.Serialization
             }
         }
 
-        /// <summary>登记单个具体 <see cref="SigilNode"/> 子类的无参构造函数。</summary>
+        /// <summary>登记节点定义的无参构造函数。</summary>
         public bool Register(Type type)
         {
-            if (type == null || !typeof(SigilNode).IsAssignableFrom(type) || type.IsAbstract || type.ContainsGenericParameters)
+            if (type == null || !typeof(SigilNodeDefinition).IsAssignableFrom(type) || type.IsAbstract || type.ContainsGenericParameters)
                 return false;
 
             ConstructorInfo? ctor = type.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, binder: null, Type.EmptyTypes, modifiers: null);
             if (ctor == null)
                 return false;
 
-            string typeKey = GetTypeKey(type);
-            if (string.IsNullOrWhiteSpace(typeKey))
+            string typeName = GetTypeName(type);
+            if (string.IsNullOrWhiteSpace(typeName))
                 return false;
 
-            if (_constructors.TryGetValue(typeKey, out ConstructorInfo? existing))
+            if (_constructors.TryGetValue(typeName, out ConstructorInfo? existing))
             {
                 if (existing.DeclaringType == type)
                     return true;
 
-                throw new InvalidOperationException($"节点类型标识 '{typeKey}' 冲突：已由 {existing.DeclaringType?.FullName} 注册，无法再注册 {type.FullName}。");
+                throw new InvalidOperationException($"节点定义类型名 '{typeName}' 冲突：已由 {existing.DeclaringType?.Assembly.FullName} 注册，无法再从 {type.Assembly.FullName} 注册。");
             }
 
-            _constructors.Add(typeKey, ctor);
+            _constructors.Add(typeName, ctor);
             return true;
         }
 
-        /// <summary>按节点类型标识实例化新的节点。</summary>
-        public bool TryCreate(string? nodeType, [NotNullWhen(true)] out SigilNode? node)
+        /// <summary>按类型名创建节点定义。</summary>
+        public bool TryCreate(string? typeName, [NotNullWhen(true)] out SigilNodeDefinition? definition)
         {
-            if (string.IsNullOrWhiteSpace(nodeType) || !_constructors.TryGetValue(nodeType, out ConstructorInfo? ctor))
+            if (string.IsNullOrWhiteSpace(typeName) || !_constructors.TryGetValue(typeName, out ConstructorInfo? ctor))
             {
-                node = null;
+                definition = null;
                 return false;
             }
 
-            node = (SigilNode)ctor.Invoke(null);
+            definition = (SigilNodeDefinition)ctor.Invoke(null);
             return true;
         }
 
-        /// <summary>清空已缓存的构造函数映射。</summary>
+        /// <summary>清空已登记的节点定义类型。</summary>
         public void Clear() => _constructors.Clear();
     }
 }
