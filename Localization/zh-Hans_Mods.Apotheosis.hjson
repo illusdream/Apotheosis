@@ -1,1 +1,10 @@
-
+Items: {
+	SurveyDefenseRifleMK12: {
+		DisplayName: 勘测防卫步枪 MK 12
+		Tooltip:
+			'''
+			内置制式法阵：抽取回蓝并在射击时触发相位折跃
+			保留中心空槽可供改线
+			'''
+	}
+}

@@ -1,1 +1,10 @@
-
+Items: {
+	SurveyDefenseRifleMK12: {
+		DisplayName: Survey Defense Rifle MK 12
+		Tooltip:
+			'''
+			Built-in standard sigil: drains mana regen to trigger phase warp on shot
+			Retains an empty core slot for rewiring
+			'''
+	}
+}
