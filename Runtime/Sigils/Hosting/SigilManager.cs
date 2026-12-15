@@ -5,7 +5,6 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Collections;
-using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Sigils.Serialization;
 using Apotheosis.Runtime.Sigils.Simulation;
 using Apotheosis.Runtime.Sigils.Topology;
@@ -47,29 +46,16 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         }
 
         /// <summary>注册一份静态法阵并为其创建受托管的运行态实例。</summary>
-        public static SigilRuntime? Register(Sigil sigil, SigilHostKind hostKind, SigilSimulationConfig? config = null, TransformHandle carrierTransform = default)
+        public static SigilRuntime? Register(Sigil sigil, in SigilHost host, SigilSimulationConfig? config = null, SigilRuntimeState initialState = SigilRuntimeState.Active)
         {
             ArgumentNullException.ThrowIfNull(sigil);
             if (_unloading)
                 return null;
 
-            SigilRuntime runtime = new(sigil, config)
+            SigilRuntime runtime = new(sigil, config, in host, initialState)
             {
-                HostKind = hostKind,
-                TouchedThisFrame = hostKind == SigilHostKind.InventoryItem,
-                MissedTouchTicks = 0
+                TouchedThisFrame = host.Kind == SigilHostKind.InventoryItem
             };
-
-            if (hostKind == SigilHostKind.Carrier)
-            {
-                runtime.HasCarrierTransform = carrierTransform != TransformHandle.Invalid;
-                runtime.CarrierTransform = carrierTransform;
-            }
-            else
-            {
-                runtime.HasCarrierTransform = false;
-                runtime.CarrierTransform = TransformHandle.Invalid;
-            }
 
             _activeRuntimes.Add(runtime);
             return runtime;
@@ -101,8 +87,7 @@ namespace Apotheosis.Runtime.Sigils.Hosting
             if (!IsAlive(runtime) || runtime.HostKind != SigilHostKind.Carrier)
                 return false;
 
-            runtime.HasCarrierTransform = false;
-            runtime.CarrierTransform = TransformHandle.Invalid;
+            runtime.ClearCarrierTransform();
             runtime.State = SigilRuntimeState.OrphanDissipating;
             return true;
         }
@@ -156,10 +141,9 @@ namespace Apotheosis.Runtime.Sigils.Hosting
                         }
                     }
 
-                    if (runtime.HasCarrierTransform && runtime.State != SigilRuntimeState.OrphanDissipating && !runtime.CarrierTransform.IsValid)
+                    if (runtime.Host.HasCarrierTransform && runtime.State != SigilRuntimeState.OrphanDissipating && !runtime.Host.Transform.IsValid)
                     {
-                        runtime.HasCarrierTransform = false;
-                        runtime.CarrierTransform = TransformHandle.Invalid;
+                        runtime.ClearCarrierTransform();
                         runtime.State = SigilRuntimeState.OrphanDissipating;
                     }
                 }
@@ -187,11 +171,9 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         /// <summary>清空当前世界全部动态法阵运行态（保留加载期注册表）。</summary>
         public static void ClearAll()
         {
-            ReadOnlySpan<SigilRuntime> span = _activeRuntimes.AsSpan();
-            for (int i = 0; i < span.Length; i++)
-                span[i].MarkDisposed();
-
-            _activeRuntimes.Clear();
+            // 失活回调可能销毁其他运行态，每次从当前列表尾部移除。
+            while (_activeRuntimes.Count > 0)
+                DestroyRuntime(_activeRuntimes[_activeRuntimes.Count - 1]);
         }
 
         public override void Load()

@@ -52,7 +52,7 @@ namespace Apotheosis.Runtime.Sigils.Hosting
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Sigil? PeekSigil() => _sigil;
 
-        /// <summary>获取用于编辑的独占静态法阵实例；若处于共享状态则先分离拷贝。</summary>
+        /// <summary>销毁当前运行态并获取用于编辑的独占静态法阵实例。</summary>
         public bool TryGetSigilForEdit([NotNullWhen(true)] out Sigil? sigil)
         {
             if (!IsSigilModified)
@@ -61,6 +61,11 @@ namespace Apotheosis.Runtime.Sigils.Hosting
                 return false;
             }
 
+            SigilRuntime? runtime = _runtime;
+            _runtime = null;
+            if (SigilManager.IsAlive(runtime))
+                SigilManager.Destroy(runtime);
+
             if (_sigil is null)
             {
                 _sigil = new Sigil();
@@ -68,7 +73,7 @@ namespace Apotheosis.Runtime.Sigils.Hosting
             }
             else if (_isSigilShared)
             {
-                DetachSharedSigil(destroyActiveRuntime: true);
+                DetachSharedSigil();
             }
 
             sigil = _sigil;
@@ -128,38 +133,33 @@ namespace Apotheosis.Runtime.Sigils.Hosting
                 _sigil = null;
         }
 
-        internal void TouchHeldRuntime()
+        /// <summary>更新手持物品的宿主并续活法阵。</summary>
+        public void TouchHeldRuntime(in SigilHost host)
         {
             if (!IsSigilModified || _sigil is null || _sigil.Rings.Count == 0)
                 return;
 
             if (SigilManager.IsAlive(_runtime))
             {
+                _runtime.SetHost(in host);
                 SigilManager.TouchInventoryHost(_runtime, isActive: true);
                 return;
             }
 
             // 克隆体首次激活运行态前必须拆出独立法阵与节点实例，防止共享状态串扰。
             if (_isSigilShared)
-                DetachSharedSigil(destroyActiveRuntime: false);
+                DetachSharedSigil();
 
-            _runtime = SigilManager.Register(_sigil, SigilHostKind.InventoryItem);
+            _runtime = SigilManager.Register(_sigil, in host);
         }
 
-        private void DetachSharedSigil(bool destroyActiveRuntime)
+        private void DetachSharedSigil()
         {
             if (_sigil is null)
                 return;
 
             _sigil = SigilSerializer.Load(SigilSerializer.Save(_sigil), SigilManager.RingRegistry, SigilManager.NodeActivator);
             _isSigilShared = false;
-
-            if (destroyActiveRuntime)
-            {
-                if (SigilManager.IsAlive(_runtime))
-                    SigilManager.Destroy(_runtime);
-                _runtime = null;
-            }
         }
     }
 

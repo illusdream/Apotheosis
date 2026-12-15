@@ -41,6 +41,16 @@ namespace Apotheosis.Runtime.Sigils.Nodes
 
         internal bool IsAttached { get; set; }
 
+        /// <summary>节点进入活跃状态时绑定运行期资源。</summary>
+        public virtual void OnActivate(in SigilNodeLifecycleContext context)
+        {
+        }
+
+        /// <summary>节点离开活跃状态时释放运行期资源。</summary>
+        public virtual void OnDeactivate(in SigilNodeLifecycleContext context)
+        {
+        }
+
         /// <summary>接收抵达的能量包，返回是否交给下一帧处理。</summary>
         public virtual bool OnInputEnergy(in SigilInputContext context, EnergyPacket packet) => true;
 

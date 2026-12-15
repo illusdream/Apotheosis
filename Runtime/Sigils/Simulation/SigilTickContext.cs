@@ -2,6 +2,7 @@
 
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Sigils.Hosting;
 using Apotheosis.Runtime.Sigils.Topology;
 
 namespace Apotheosis.Runtime.Sigils.Simulation
@@ -16,6 +17,13 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => _runtime.Sigil;
+        }
+
+        /// <summary>当前宿主。</summary>
+        public ref readonly SigilHost Host
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => ref _runtime.Host;
         }
 
         /// <summary>当前槽位。</summary>

@@ -3,9 +3,9 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Collections;
-using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Sigils.Hosting;
 using Apotheosis.Runtime.Sigils.Nodes;
 using Apotheosis.Runtime.Sigils.Topology;
@@ -15,6 +15,11 @@ namespace Apotheosis.Runtime.Sigils.Simulation
     /// <summary>推进一份法阵的节点、能量传输与超载状态。</summary>
     public sealed class SigilRuntime : IIndexedSwapItem
     {
+        private readonly record struct ActiveNodeEntry(SlotAddress Address, SigilNode Node);
+
+        private readonly List<ActiveNodeEntry> _activeNodes = new();
+        private SigilHost _host;
+        private SigilRuntimeState _state;
         private readonly List<InFlightPacket> _inFlight = new();
         private readonly Queue<InFlightPacket> _arrivals = new();
         private readonly List<SigilRingLevelId> _levels = new();
@@ -26,9 +31,6 @@ namespace Apotheosis.Runtime.Sigils.Simulation
 
         int IIndexedSwapItem.SwapListIndex { get; set; } = RuntimeConstants.InvalidIndex;
 
-        internal SigilHostKind HostKind;
-        internal TransformHandle CarrierTransform;
-        internal bool HasCarrierTransform;
         internal bool TouchedThisFrame;
         internal int MissedTouchTicks;
 
@@ -41,15 +43,39 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         /// <summary>此实例使用的模拟参数。</summary>
         public SigilSimulationConfig Config { get; }
 
+        /// <summary>当前宿主。</summary>
+        public ref readonly SigilHost Host
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => ref _host;
+        }
+
+        /// <summary>当前宿主类型。</summary>
+        public SigilHostKind HostKind
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => _host.Kind;
+        }
+
         /// <summary>当前运行态。</summary>
         public SigilRuntimeState State
         {
-            get;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => _state;
             set
             {
-                if (field != value && (field == SigilRuntimeState.OrphanDissipating || value == SigilRuntimeState.OrphanDissipating))
+                if (IsDisposed || _state == value)
+                    return;
+
+                SigilRuntimeState previous = _state;
+                _state = value;
+                if (previous == SigilRuntimeState.OrphanDissipating || value == SigilRuntimeState.OrphanDissipating)
                     OrphanTicks = 0;
-                field = value;
+
+                if (value == SigilRuntimeState.Active)
+                    ActivateAllNodes();
+                else if (previous == SigilRuntimeState.Active)
+                    DeactivateAllNodes();
             }
         }
 
@@ -83,12 +109,113 @@ namespace Apotheosis.Runtime.Sigils.Simulation
         public int DissipatedPacketCount { get; private set; }
 
         /// <summary>为指定法阵创建独立的运行实例。</summary>
-        public SigilRuntime(Sigil sigil, SigilSimulationConfig? config = null)
+        public SigilRuntime(Sigil sigil, SigilSimulationConfig? config = null, in SigilHost host = default, SigilRuntimeState initialState = SigilRuntimeState.Active)
         {
             ArgumentNullException.ThrowIfNull(sigil);
             Sigil = sigil;
             Config = config ?? new SigilSimulationConfig();
             ActivePackets = _inFlight.AsReadOnly();
+            _host = host;
+            _state = initialState;
+            if (_state == SigilRuntimeState.Active)
+            {
+                try
+                {
+                    ActivateAllNodes();
+                }
+                catch
+                {
+                    // 构造失败后调用方拿不到实例，须在此释放已绑定的资源。
+                    MarkDisposed();
+                    throw;
+                }
+            }
+        }
+
+        /// <summary>更换宿主并重新绑定活跃节点。</summary>
+        public void SetHost(in SigilHost newHost)
+        {
+            if (IsDisposed || _host == newHost)
+                return;
+
+            if (_state != SigilRuntimeState.Active || _activeNodes.Count == 0)
+            {
+                _host = newHost;
+                return;
+            }
+
+            DeactivateAllNodes();
+            if (IsDisposed)
+                return;
+
+            _host = newHost;
+            if (_state == SigilRuntimeState.Active)
+                ActivateAllNodes();
+        }
+
+        /// <summary>解除载体变换绑定。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ClearCarrierTransform() => _host = _host.WithoutCarrierTransform();
+
+        private void ActivateAllNodes()
+        {
+            if (IsDisposed || _state != SigilRuntimeState.Active || _activeNodes.Count > 0)
+                return;
+
+            CollectSortedLevels();
+            for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
+            {
+                SigilRingLevelId level = _levels[levelIndex];
+                if (!Sigil.TryGetRing(level, out SigilRing? ring))
+                    continue;
+
+                for (int i = 0; i < ring.Slots.Count; i++)
+                {
+                    SigilNode? node = ring.GetNode(i);
+                    if (node is null)
+                        continue;
+
+                    SlotAddress address = new(level, i);
+                    _activeNodes.Add(new ActiveNodeEntry(address, node));
+                    SigilNodeLifecycleContext context = new(this, address);
+                    node.OnActivate(in context);
+                    if (IsDisposed || _state != SigilRuntimeState.Active)
+                        return;
+                }
+            }
+        }
+
+        private void DeactivateNodeAt(int index)
+        {
+            ActiveNodeEntry entry = _activeNodes[index];
+            _activeNodes.RemoveAt(index);
+            SigilNodeLifecycleContext context = new(this, entry.Address);
+            entry.Node.OnDeactivate(in context);
+        }
+
+        private void DeactivateAllNodes()
+        {
+            bool leavingActive = _state != SigilRuntimeState.Active;
+            Exception? failure = null;
+            while (_activeNodes.Count > 0)
+            {
+                try
+                {
+                    DeactivateNodeAt(_activeNodes.Count - 1);
+                }
+                catch (Exception ex)
+                {
+                    // 单个节点退订失败不应阻止其他节点释放资源。
+                    failure ??= ex;
+                }
+
+                // 失活回调可能重新启用运行态，此时剩余记录已归新一轮激活所有。
+                if (leavingActive && _state == SigilRuntimeState.Active)
+                    break;
+            }
+
+            if (failure is not null)
+                ExceptionDispatchInfo.Throw(failure);
         }
 
         /// <summary>调整法阵的超载热量。</summary>
@@ -170,15 +297,23 @@ namespace Apotheosis.Runtime.Sigils.Simulation
 
         internal void MarkDisposed()
         {
+            if (IsDisposed)
+                return;
+
             IsDisposed = true;
-            HostKind = default;
-            CarrierTransform = TransformHandle.Invalid;
-            HasCarrierTransform = false;
-            TouchedThisFrame = false;
-            MissedTouchTicks = 0;
-            ClearInFlight();
-            _batchPool.Clear();
-            _levels.Clear();
+            try
+            {
+                DeactivateAllNodes();
+            }
+            finally
+            {
+                _host = default;
+                TouchedThisFrame = false;
+                MissedTouchTicks = 0;
+                ClearInFlight();
+                _batchPool.Clear();
+                _levels.Clear();
+            }
         }
 
         /// <summary>依次更新环和节点、推进传输并交付抵达包。</summary>
@@ -202,14 +337,19 @@ namespace Apotheosis.Runtime.Sigils.Simulation
             }
         }
 
-        private void TickRingsAndNodes()
+        private void CollectSortedLevels()
         {
-            // 在第一个钩子之前切换输入队列，本帧注入一律留到下帧。
-            (_ready, _pending) = (_pending, _ready);
             _levels.Clear();
             foreach (SigilRingLevelId level in Sigil.RingLevels)
                 _levels.Add(level);
             _levels.Sort();
+        }
+
+        private void TickRingsAndNodes()
+        {
+            // 在第一个钩子之前切换输入队列，本帧注入一律留到下帧。
+            (_ready, _pending) = (_pending, _ready);
+            CollectSortedLevels();
 
             for (int levelIndex = 0; levelIndex < _levels.Count; levelIndex++)
             {

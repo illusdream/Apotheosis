@@ -1,5 +1,6 @@
 #nullable enable
 
+using Apotheosis.Runtime.Entities;
 using Terraria;
 using Terraria.ModLoader;
 
@@ -25,7 +26,10 @@ namespace Apotheosis.Runtime.Sigils.Hosting
                 return;
 
             if (held.TryGetGlobalItem(out SigilGlobalItem? sigilItem) && sigilItem is not null && sigilItem.IsSigilModified)
-                sigilItem.TouchHeldRuntime();
+            {
+                SigilHost host = SigilHost.ForInventoryItem(Player.GetHandle(), held);
+                sigilItem.TouchHeldRuntime(in host);
+            }
         }
     }
 }

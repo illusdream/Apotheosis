@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Actors;
+using Apotheosis.Runtime.Entities;
 using Apotheosis.Runtime.Sigils.Serialization;
 using Apotheosis.Runtime.Sigils.Simulation;
 using Apotheosis.Runtime.Sigils.Topology;
@@ -110,9 +111,9 @@ namespace Apotheosis.Runtime.Sigils.Hosting
 
         private void RegisterRuntime()
         {
-            _runtime = SigilManager.Register(_sigil, SigilHostKind.Carrier, _config);
-            if (_runtime is not null && _runtime.State != SigilRuntimeState.OrphanDissipating)
-                _runtime.State = IsActive ? SigilRuntimeState.Active : SigilRuntimeState.BackgroundDecay;
+            PlayerHandle playerHandle = ActorSystem.TryGetActor(Owner, out PlayerActor? playerActor) ? playerActor.Player.GetHandle() : PlayerHandle.Invalid;
+            SigilHost host = SigilHost.ForActor(Owner, playerHandle);
+            _runtime = SigilManager.Register(_sigil, in host, _config, initialState: IsActive ? SigilRuntimeState.Active : SigilRuntimeState.BackgroundDecay);
         }
     }
 }
