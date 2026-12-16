@@ -281,6 +281,38 @@ namespace Apotheosis.DebugTool.Panels.Particles
             _ => EmitterShape.Point(),
         };
 
+        /// <summary>保留的扩展模块中是否包含自定义渲染阶段模块（如 Fog / EndGlitch / PhaseWarp）。</summary>
+        public bool HasPreservedRenderModule
+        {
+            get
+            {
+                for (int i = 0; i < PreservedExtraModules.Count; i++)
+                {
+                    if (PreservedExtraModules[i].Phase == ParticleSpawnPhase.Render)
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        /// <summary>返回保留的自定义渲染阶段模块类型名列表（供工作台 UI 提示）。</summary>
+        public string GetPreservedRenderModuleSummary()
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < PreservedExtraModules.Count; i++)
+            {
+                if (PreservedExtraModules[i].Phase != ParticleSpawnPhase.Render)
+                    continue;
+
+                if (sb.Length > 0)
+                    sb.Append(", ");
+                sb.Append(PreservedExtraModules[i].GetType().Name);
+            }
+
+            return sb.Length > 0 ? sb.ToString() : "CustomRenderModule";
+        }
+
         /// <summary>按当前配方重新构建并烘焙不可变 <see cref="ParticleEmitter"/> 蓝图。</summary>
         public ParticleEmitter BuildCustomEmitter(MaterialHandle material, XnaVec4? uvRectOverride)
         {
@@ -340,12 +372,15 @@ namespace Apotheosis.DebugTool.Panels.Particles
                     angularVelocity: new FloatRange(avMin, avMax)));
             }
 
-            MaterialHandle effectiveMat = UsePreservedMaterial && PreservedMaterialHandle.IsValid ? PreservedMaterialHandle : material;
-            XnaVec4? effectiveUv = UsePreservedMaterial ? PreservedUvRect : uvRectOverride;
-            XnaVec4 c0 = ToXnaVec4(StartColorMin);
-            XnaVec4? c1 = UseRandomStartColor ? ToXnaVec4(StartColorMax) : null;
-            builder.AddModule(new InitQuadRenderModule(ResolveRenderTarget(), effectiveMat, BaseSize, c0, c1, effectiveUv,
-                PreservedSubLayer, PreservedSortOrder, PreservedPivot));
+            if (!HasPreservedRenderModule)
+            {
+                MaterialHandle effectiveMat = UsePreservedMaterial && PreservedMaterialHandle.IsValid ? PreservedMaterialHandle : material;
+                XnaVec4? effectiveUv = UsePreservedMaterial ? PreservedUvRect : uvRectOverride;
+                XnaVec4 c0 = ToXnaVec4(StartColorMin);
+                XnaVec4? c1 = UseRandomStartColor ? ToXnaVec4(StartColorMax) : null;
+                builder.AddModule(new InitQuadRenderModule(ResolveRenderTarget(), effectiveMat, BaseSize, c0, c1, effectiveUv,
+                    PreservedSubLayer, PreservedSortOrder, PreservedPivot));
+            }
 
             if (UseGravity)
                 builder.AddModule(new InitGravityModule(Gravity));
@@ -414,8 +449,11 @@ namespace Apotheosis.DebugTool.Panels.Particles
                 sb.AppendLine($"    .AddModule(new InitPose2DModule(scale: new FloatRange({F(ScaleMin)}, {F(ScaleMax)}), scaleMultiplier: new Vector2({F(ScaleMultiplier.X)}, {F(ScaleMultiplier.Y)}), randomRotation: {(RandomRotation ? "true" : "false")}, angularVelocity: new FloatRange({F(AngularVelMin)}, {F(AngularVelMax)})))");
             }
 
-            string colorMaxArg = UseRandomStartColor ? $", {FormatVec4(StartColorMax)}" : string.Empty;
-            sb.AppendLine($"    .AddModule(new InitQuadRenderModule({targetExpr}, mat, new Vector2({F(BaseSize.X)}, {F(BaseSize.Y)}), {FormatVec4(StartColorMin)}{colorMaxArg}))");
+            if (!HasPreservedRenderModule)
+            {
+                string colorMaxArg = UseRandomStartColor ? $", {FormatVec4(StartColorMax)}" : string.Empty;
+                sb.AppendLine($"    .AddModule(new InitQuadRenderModule({targetExpr}, mat, new Vector2({F(BaseSize.X)}, {F(BaseSize.Y)}), {FormatVec4(StartColorMin)}{colorMaxArg}))");
+            }
 
             if (UseGravity)
                 sb.AppendLine($"    .AddModule(new InitGravityModule(new Vector2({F(Gravity.X)}, {F(Gravity.Y)})))");

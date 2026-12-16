@@ -231,6 +231,11 @@ namespace Apotheosis
             private static Asset<Texture2D>? _lightningShape;
             public static Asset<Texture2D> LightningShape => _lightningShape ??= ModContent.Request<Texture2D>(LightningShapePath);
 
+            /// <summary>原版光之驱逐弹幕序列帧（<c>Terraria/Images/Projectile_974</c>，<see cref="ProjectileID.LightsBane"/>，171×702 共 13 帧水平切口）。</summary>
+            public const string LightsBaneSlashPath = "Terraria/Images/Projectile_974";
+            private static Asset<Texture2D>? _lightsBaneSlash;
+            public static Asset<Texture2D> LightsBaneSlash => _lightsBaneSlash ??= ModContent.Request<Texture2D>(LightsBaneSlashPath);
+
             // ==================== 按 ExtrasID 兜底懒加载 ====================
 
             /// <summary>获取指定 <see cref="ExtrasID"/> 对应的 tML 资源路径。</summary>
@@ -292,6 +297,7 @@ namespace Apotheosis
                 _auroraNoise = null;
                 _auroraShape = null;
                 _lightningShape = null;
+                _lightsBaneSlash = null;
             }
         }
 

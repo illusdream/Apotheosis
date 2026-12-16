@@ -30,6 +30,16 @@ namespace Apotheosis.Runtime.Particles.Components
         Stick = 2,
     }
 
+    /// <summary>通用 ECS 细胞步进运动规则（康威 / Noita 风格离散晶格跳步；纯平滑运动时不挂载此组件）。</summary>
+    public enum CellularStepRule : byte
+    {
+        /// <summary>8 向康威八邻域离散随机跳格。</summary>
+        RandomWalk8 = 0,
+
+        /// <summary>4 向正交 90° 折线步进（直行 50% / 左转 25% / 右转 25%，记录上一步方向且绝不 180° 回头）。</summary>
+        OrthogonalTurn90 = 1,
+    }
+
     // ==================== 核心必备模拟组件 ====================
 
     /// <summary>粒子生命周期组件（单位：秒）。</summary>
@@ -348,6 +358,55 @@ namespace Apotheosis.Runtime.Particles.Components
             FrameRate = frameRate;
             FrameTimer = 0f;
             UvSynced = false;
+        }
+    }
+
+    /// <summary>通用 ECS 细胞步进运动组件（驱动粒子按固定帧间隔在像素晶格上离散跳步并可选启用离散 3 档缩阶与闪烁）。</summary>
+    public struct ParticleCellularStep : IComponent
+    {
+        /// <summary>细胞步进规则（8 向随机游走或 4 向正交 90° 折线）。</summary>
+        public CellularStepRule Rule;
+
+        /// <summary>单步晶格边长（像素，默认 <c>2.0</c>，跳步后自动对齐该晶格）。</summary>
+        public float CellSize;
+
+        /// <summary>步进帧间隔（以 60Hz 计，默认 <c>2</c> 帧）。</summary>
+        public byte StepInterval;
+
+        /// <summary>每次触发步进时保持原地不动的概率（<c>0..1</c>，默认 <c>0.20</c>）。</summary>
+        public float StayChance;
+
+        /// <summary>是否启用离散 3 档缩阶与轻度细胞闪烁（未挂载 <see cref="ParticleScaleOverLife"/> 时生效）。</summary>
+        public bool EnableDiscreteStepFade;
+
+        /// <summary>上一步正交方向索引（<c>0=+X, 1=+Y, 2=-X, 3=-Y</c>，供 <see cref="CellularStepRule.OrthogonalTurn90"/> 禁回头使用）。</summary>
+        public byte LastDir;
+
+        /// <summary>每粒子无锁确定性整数位哈希状态。</summary>
+        public uint RngState;
+
+        /// <summary>步进时间累积器（秒，出生时按随机错峰相位初始化避免全屏齐步走）。</summary>
+        public float StepAccumulator;
+
+        /// <summary>当前细胞闪烁亮度倍率（默认 <c>1.0</c>）。</summary>
+        public float CurrentFlicker;
+
+        // 记录首次执行离散缩阶前的基准缩放，避免反复累乘坍缩
+        internal Vector2 BaseScale;
+
+        public ParticleCellularStep(CellularStepRule rule, float cellSize = 2f, byte stepInterval = 2, float stayChance = 0.20f,
+            bool enableDiscreteStepFade = true, byte initialDir = 0, uint rngState = 1u, float initialAccumulator = 0f)
+        {
+            Rule = rule;
+            CellSize = cellSize > 0.25f ? cellSize : 2f;
+            StepInterval = stepInterval > 0 ? stepInterval : (byte)1;
+            StayChance = System.Math.Clamp(stayChance, 0f, 1f);
+            EnableDiscreteStepFade = enableDiscreteStepFade;
+            LastDir = (byte)(initialDir & 3);
+            RngState = rngState != 0u ? rngState : 0x9E3779B9u;
+            StepAccumulator = initialAccumulator >= 0f ? initialAccumulator : 0f;
+            CurrentFlicker = 1f;
+            BaseScale = Vector2.Zero;
         }
     }
 }

@@ -508,33 +508,42 @@ namespace Apotheosis.DebugTool.Panels
             // 3. 渲染与颜色
             if (ImGui.CollapsingHeader("渲染与颜色 (Render & Color)"))
             {
-                if (e.PreservedMaterialHandle.IsValid)
-                    dirty |= ImGui.Checkbox("保持原静态材质（取消后可替换下方贴图与混合模式）", ref e.UsePreservedMaterial);
-
-                if (!e.UsePreservedMaterial)
+                if (e.HasPreservedRenderModule)
                 {
-                    dirty |= ImGui.Combo("内置贴图", ref e.TexturePresetIndex, DebugParticleTextureCatalog.PresetLabels, DebugParticleTextureCatalog.PresetLabels.Length);
-                    dirty |= ImGui.InputText("自定义贴图路径 (可选)", ref e.CustomTexturePath, 128);
-                    dirty |= ImGui.Checkbox("Additive 加法混合（取消为 AlphaBlend）", ref e.AdditiveBlend);
+                    ImGui.PushStyleColor(ImGuiCol.Text, CyberpunkTheme.TextMuted);
+                    ImGui.TextWrapped($"当前预设由保留的自定义 Shader 渲染模块接管（{e.GetPreservedRenderModuleSummary()}），不走默认 Quad 贴图与配色配置。");
+                    ImGui.PopStyleColor();
                 }
-
-                if (ImGui.Combo("渲染层级", ref e.RenderTargetIndex, TargetNames, TargetNames.Length))
+                else
                 {
-                    e.PreservedCustomTarget = null;
-                    dirty = true;
-                }
+                    if (e.PreservedMaterialHandle.IsValid)
+                        dirty |= ImGui.Checkbox("保持原静态材质（取消后可替换下方贴图与混合模式）", ref e.UsePreservedMaterial);
 
-                Vector2 sz = new(e.BaseSize.X, e.BaseSize.Y);
-                if (ImGui.DragFloat2("基础尺寸 (px)", ref sz, 0.5f, 1f, 512f))
-                {
-                    e.BaseSize = new XnaVec2(MathF.Max(1f, sz.X), MathF.Max(1f, sz.Y));
-                    dirty = true;
-                }
+                    if (!e.UsePreservedMaterial)
+                    {
+                        dirty |= ImGui.Combo("内置贴图", ref e.TexturePresetIndex, DebugParticleTextureCatalog.PresetLabels, DebugParticleTextureCatalog.PresetLabels.Length);
+                        dirty |= ImGui.InputText("自定义贴图路径 (可选)", ref e.CustomTexturePath, 128);
+                        dirty |= ImGui.Checkbox("Additive 加法混合（取消为 AlphaBlend）", ref e.AdditiveBlend);
+                    }
 
-                dirty |= ImGui.ColorEdit4("起始 HDR 颜色 A", ref e.StartColorMin, ImGuiColorEditFlags.Float | ImGuiColorEditFlags.Hdr);
-                dirty |= ImGui.Checkbox("起始颜色在 A/B 间随机插值", ref e.UseRandomStartColor);
-                if (e.UseRandomStartColor)
-                    dirty |= ImGui.ColorEdit4("起始 HDR 颜色 B", ref e.StartColorMax, ImGuiColorEditFlags.Float | ImGuiColorEditFlags.Hdr);
+                    if (ImGui.Combo("渲染层级", ref e.RenderTargetIndex, TargetNames, TargetNames.Length))
+                    {
+                        e.PreservedCustomTarget = null;
+                        dirty = true;
+                    }
+
+                    Vector2 sz = new(e.BaseSize.X, e.BaseSize.Y);
+                    if (ImGui.DragFloat2("基础尺寸 (px)", ref sz, 0.5f, 1f, 512f))
+                    {
+                        e.BaseSize = new XnaVec2(MathF.Max(1f, sz.X), MathF.Max(1f, sz.Y));
+                        dirty = true;
+                    }
+
+                    dirty |= ImGui.ColorEdit4("起始 HDR 颜色 A", ref e.StartColorMin, ImGuiColorEditFlags.Float | ImGuiColorEditFlags.Hdr);
+                    dirty |= ImGui.Checkbox("起始颜色在 A/B 间随机插值", ref e.UseRandomStartColor);
+                    if (e.UseRandomStartColor)
+                        dirty |= ImGui.ColorEdit4("起始 HDR 颜色 B", ref e.StartColorMax, ImGuiColorEditFlags.Float | ImGuiColorEditFlags.Hdr);
+                }
             }
 
             // 4. 行为模块栈

@@ -110,4 +110,63 @@ namespace Apotheosis.Runtime.Particles.Components
 
         public EndGlitchRenderData(float seed) => Seed = seed;
     }
+
+    /// <summary>相位折跃空间切口粒子 Shader（<c>PhaseWarpParticle.fx / InstancedTech</c>）专属渲染组件。</summary>
+    public struct PhaseWarpRenderData : IComponent
+    {
+        /// <summary>每粒子固定随机种子（<c>[0, 1)</c>，映射至 <c>InstCustom.x</c>）。</summary>
+        public float Seed;
+
+        /// <summary>外侧放射线 FBM 流动与收缩模式方向（<c>+1</c> 为起点向内吸扯闭合，<c>-1</c> 为落点撑开后向外流动缝合，映射至 <c>InstCustom.z</c>）。</summary>
+        public float FlowDir;
+
+        public PhaseWarpRenderData(float seed, float flowDir)
+        {
+            Seed = seed;
+            FlowDir = flowDir >= 0f ? 1f : -1f;
+        }
+    }
+
+    /// <summary>A 界通用几何珠光微粒形态位掩码（对应 <c>ARealmGeomAtlas.png</c> 的 2×2 图集格位）。</summary>
+    [System.Flags]
+    public enum ARealmGeomShapeMask : byte
+    {
+        /// <summary>左上格 <c>(0,0)</c>：软边圆。</summary>
+        Circle = 1 << 0,
+
+        /// <summary>右上格 <c>(1,0)</c>：圆角正方（旋转 45° 即兼作菱形）。</summary>
+        Square = 1 << 1,
+
+        /// <summary>左下格 <c>(0,1)</c>：居中等边三角形。</summary>
+        Triangle = 1 << 2,
+
+        /// <summary>右下格 <c>(1,1)</c>：内凹四角星芒。</summary>
+        Star4 = 1 << 3,
+
+        /// <summary>折跃默认混合形态（圆 + 方/菱形 + 三角）。</summary>
+        DefaultWarpMix = Circle | Square | Triangle,
+
+        /// <summary>全部 4 种几何形态。</summary>
+        All = Circle | Square | Triangle | Star4,
+    }
+
+    /// <summary>A 界通用几何珠光微粒 Shader（<c>ARealmPearlParticle.fx / InstancedTech</c>）专属渲染组件。</summary>
+    public struct ARealmPearlRenderData : IComponent
+    {
+        /// <summary>每粒子固定随机种子（<c>[0, 1)</c>，映射至 <c>InstCustom.x</c>）。</summary>
+        public float Seed;
+
+        /// <summary>2×2 几何图集索引（<c>0</c>=圆、<c>1</c>=方、<c>2</c>=三角、<c>3</c>=四角星，映射至 <c>InstCustom.y</c>）。</summary>
+        public byte ShapeIndex;
+
+        /// <summary>亮度/细胞闪烁倍率（默认 <c>1.0</c>，映射至 <c>InstCustom.w</c>）。</summary>
+        public float Brightness;
+
+        public ARealmPearlRenderData(float seed, byte shapeIndex, float brightness = 1f)
+        {
+            Seed = seed;
+            ShapeIndex = (byte)(shapeIndex & 3);
+            Brightness = brightness >= 0f ? brightness : 1f;
+        }
+    }
 }

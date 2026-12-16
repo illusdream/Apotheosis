@@ -368,7 +368,12 @@ namespace Apotheosis.DebugTool.Panels.Particles
         private void SyncEmitterLocked(DebugEmitterEntry entry, bool materialEpochChanged)
         {
             if (materialEpochChanged)
+            {
+                // 材质代际切换时同步刷新未本地改动的静态预设（使自定义渲染模块持有的 MaterialHandle 随新代际更新）
+                if (entry.IsStaticPreset && entry.StaticEmitter is not null && entry.HasPreservedRenderModule && !entry.HasLocalEdits)
+                    StaticParticleDecompiler.PopulateFromEmitter(entry, entry.StaticEmitter.EffectiveBlueprint);
                 entry.NeedsRebuild = true;
+            }
 
             bool mainDead = !ParticleManager.IsInstanceAlive(entry.MainInstanceHandle);
             bool bloomMismatch = entry.EmitToBloomMask
@@ -458,7 +463,11 @@ namespace Apotheosis.DebugTool.Panels.Particles
             MaterialHandle mat = MaterialHandle.Invalid;
             XnaVec4? uvRect = null;
 
-            if (entry.UsePreservedMaterial && entry.PreservedMaterialHandle.IsValid)
+            if (entry.HasPreservedRenderModule)
+            {
+                // 保留的自定义 Shader 渲染模块（如 Fog / EndGlitch / PhaseWarp）自带材质，无需解析 DefaultBatch 贴图
+            }
+            else if (entry.UsePreservedMaterial && entry.PreservedMaterialHandle.IsValid)
             {
                 mat = entry.PreservedMaterialHandle;
             }

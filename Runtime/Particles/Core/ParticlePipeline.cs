@@ -25,6 +25,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 new ParticleForceFieldSystem(),
                 new ParticleDragSystem(),
                 new ParticleMotionIntegrateSystem(),
+                new ParticleCellularStepSystem(),
                 new ParticleTileCollisionSystem(),
                 new ParticleColorOverLifeSystem(),
                 new ParticleScaleOverLifeSystem(),
@@ -37,6 +38,8 @@ namespace Apotheosis.Runtime.Particles.Core
                 new BasicQuadRenderSystem(),
                 new FogRenderSystem(),
                 new EndGlitchRenderSystem(),
+                new PhaseWarpRenderSystem(),
+                new ARealmPearlRenderSystem(),
             };
         }
 
