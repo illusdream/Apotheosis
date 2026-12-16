@@ -2,6 +2,7 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using Apotheosis.Content.Particles;
 using Apotheosis.Runtime.Projectiles.Modifiers;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -116,9 +117,12 @@ namespace Apotheosis.Content.Sigils.Effects
             projectile.Center = chosenPos;
             float speed = projectile.velocity.Length();
             Vector2 toCenter = center - chosenPos;
-            if (speed > 0f && toCenter.LengthSquared() > 0f)
+            bool hasDirection = toCenter.LengthSquared() > 0f;
+            if (speed > 0f && hasDirection)
                 projectile.velocity = Vector2.Normalize(toCenter) * speed;
 
+            Vector2 shootDir = hasDirection ? toCenter : projectile.velocity;
+            PhaseWarpEmitter.SpawnArrival(chosenPos, shootDir);
             projectile.netUpdate = true;
         }
 
