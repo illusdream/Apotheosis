@@ -16,14 +16,44 @@ namespace Apotheosis.Runtime.Animation.Timeline
         /// <summary>是否跳过该轨道的采样与写入。</summary>
         public bool Muted { get; set; }
         internal abstract float ComputeDuration();
-        internal abstract ITimelineTrackRuntime CreateRuntime(object target);
+        internal abstract ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback);
     }
 
-    internal interface ITimelineTrackRuntime
+    internal interface ITimelineTrackRuntime { }
+
+    internal interface ITimelinePropertyRuntime : ITimelineTrackRuntime
     {
         void CaptureInitial();
         void Evaluate(float time);
         void RestoreInitial();
+    }
+
+    internal interface ITimelineEventRuntime : ITimelineTrackRuntime
+    {
+        void Advance(in TimelineSegment segment);
+    }
+
+    internal interface ITimelineWindowRuntime : ITimelineTrackRuntime
+    {
+        void Advance(in TimelineSegment segment);
+        void ExitAll(float time, float duration);
+    }
+
+    // 单调子段始终包含终点，起点只在首帧或循环换圈时计入。
+    internal readonly struct TimelineSegment(float from, float to, bool reverse, bool includeStart, float duration)
+    {
+        public readonly float From = from;
+        public readonly float To = to;
+        public readonly bool Reverse = reverse;
+        public readonly bool IncludeStart = includeStart;
+        public readonly float Duration = duration;
+
+        public bool Contains(float time)
+        {
+            if (!IncludeStart && time == From)
+                return false;
+            return Reverse ? time <= From && time >= To : time >= From && time <= To;
+        }
     }
 
     /// <summary>声明一个独立绑定的对象槽位及其轨道。</summary>
@@ -62,6 +92,11 @@ namespace Apotheosis.Runtime.Animation.Timeline
         /// <inheritdoc/>
         public override Type TargetType => typeof(TTarget);
         internal ObjectTrack(TimelineAsset asset, string slotId) : base(asset, slotId) { }
+
+        /// <summary>添加瞬时事件轨道。</summary>
+        public EventTrack<TTarget> AddEventTrack(string name = "Events") => AddTrack(new EventTrack<TTarget>(name));
+        /// <summary>添加持续窗口轨道。</summary>
+        public WindowTrack<TTarget> AddWindowTrack(string name = "Windows") => AddTrack(new WindowTrack<TTarget>(name));
 
         /// <summary>添加使用指定累加器混合片段的属性轨道。</summary>
         public PropertyTrack<TTarget, TValue, TAccumulator> AddPropertyTrack<TValue, TAccumulator>(IValueWriter<TTarget, TValue> writer, string? name = null)
@@ -110,9 +145,9 @@ namespace Apotheosis.Runtime.Animation.Timeline
             return end;
         }
 
-        internal override ITimelineTrackRuntime CreateRuntime(object target) => new Runtime(this, (TTarget)target);
+        internal override ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback) => new Runtime(this, (TTarget)target);
 
-        private sealed class Runtime(PropertyTrack<TTarget, TValue, TAccumulator> track, TTarget target) : ITimelineTrackRuntime
+        private sealed class Runtime(PropertyTrack<TTarget, TValue, TAccumulator> track, TTarget target) : ITimelinePropertyRuntime
         {
             private readonly TTarget _target = target;
             private readonly IValueWriter<TTarget, TValue> _writer = track.Writer;

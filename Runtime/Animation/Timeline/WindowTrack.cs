@@ -1,0 +1,122 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+
+namespace Apotheosis.Runtime.Animation.Timeline
+{
+    /// <summary>窗口回调的时间、局部进度和时间轴总时长。</summary>
+    public readonly struct TimelineWindowContext(float time, float startTime, float endTime, float duration)
+    {
+        public float Time { get; } = time;
+        public float StartTime { get; } = startTime;
+        public float EndTime { get; } = endTime;
+        public float LocalTime => Time - StartTime;
+        public float Progress => EndTime > StartTime ? Math.Clamp(LocalTime / (EndTime - StartTime), 0f, 1f) : 0f;
+        public float Duration { get; } = duration;
+    }
+
+    /// <summary>可复用的时间轴窗口节点。</summary>
+    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) where TTarget : class
+    {
+        public float StartTime { get; } = startTime;
+        public float EndTime { get; } = endTime >= startTime ? endTime : throw new ArgumentOutOfRangeException(nameof(endTime));
+        public virtual void OnEnter(TTarget target, in TimelineWindowContext context) { }
+        public virtual void OnTick(TTarget target, in TimelineWindowContext context) { }
+        public virtual void OnExit(TTarget target, in TimelineWindowContext context) { }
+    }
+
+    /// <summary>在指定时间区间内触发进入、更新和退出回调。</summary>
+    public sealed class WindowTrack<TTarget>(string name = "Windows") : TimelineTrack(name) where TTarget : class
+    {
+        private readonly List<TimelineWindow<TTarget>> _windows = new();
+
+        /// <summary>按添加顺序排列的窗口。</summary>
+        public IReadOnlyList<TimelineWindow<TTarget>> Windows => _windows;
+        /// <summary>轨道中的窗口数量。</summary>
+        public int Count => _windows.Count;
+
+        /// <summary>添加窗口节点并返回当前轨道。</summary>
+        public WindowTrack<TTarget> Add(TimelineWindow<TTarget> window)
+        {
+            ArgumentNullException.ThrowIfNull(window);
+            _windows.Add(window);
+            return this;
+        }
+
+        internal override float ComputeDuration()
+        {
+            float end = 0f;
+            foreach (TimelineWindow<TTarget> window in _windows)
+                end = Math.Max(end, window.EndTime);
+            return end;
+        }
+
+        internal override ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback) => new Runtime(this, (TTarget)target, playback);
+
+        private sealed class Runtime(WindowTrack<TTarget> track, TTarget target, TimelineRuntime playback) : ITimelineWindowRuntime
+        {
+            // 激活状态只属于本次绑定，回调前先更新，避免重入时重复退出。
+            private readonly bool[] _active = new bool[track.Count];
+
+            public void Advance(in TimelineSegment segment)
+            {
+                uint version = playback.PlaybackVersion;
+                for (int i = 0; i < _active.Length && !track.Muted && version == playback.PlaybackVersion; i++)
+                {
+                    TimelineWindow<TTarget> window = track._windows[i];
+                    bool wasActive = _active[i];
+                    bool inside = segment.To >= window.StartTime && segment.To <= window.EndTime;
+                    bool startsInside = segment.From >= window.StartTime && segment.From <= window.EndTime;
+                    if (!wasActive)
+                    {
+                        // 单步越过整个窗口时也要成对触发进入与退出，但不补发更新。
+                        float boundary = segment.Reverse ? window.EndTime : window.StartTime;
+                        bool crossed = segment.Contains(boundary);
+                        bool fromInside = segment.IncludeStart && startsInside;
+                        if (!inside && !crossed && !fromInside)
+                            continue;
+                        _active[i] = true;
+                        float enterTime = crossed ? boundary : segment.To;
+                        if (fromInside)
+                            enterTime = segment.From;
+                        TimelineWindowContext enter = new(enterTime, window.StartTime, window.EndTime, segment.Duration);
+                        window.OnEnter(target, in enter);
+                        if (track.Muted || version != playback.PlaybackVersion)
+                            break;
+                    }
+
+                    if (!inside)
+                    {
+                        float exitTime = segment.Reverse ? window.StartTime : window.EndTime;
+                        // 静默定位已跳出窗口时，在本段起点补退出。
+                        if (wasActive && !startsInside)
+                            exitTime = segment.From;
+                        Exit(i, exitTime, segment.Duration);
+                        continue;
+                    }
+                    TimelineWindowContext tick = new(segment.To, window.StartTime, window.EndTime, segment.Duration);
+                    window.OnTick(target, in tick);
+                }
+                if (track.Muted)
+                    ExitAll(segment.To, segment.Duration);
+            }
+
+            private void Exit(int index, float time, float duration)
+            {
+                _active[index] = false;
+                TimelineWindow<TTarget> window = track._windows[index];
+                TimelineWindowContext context = new(time, window.StartTime, window.EndTime, duration);
+                window.OnExit(target, in context);
+            }
+
+            public void ExitAll(float time, float duration)
+            {
+                for (int i = 0; i < _active.Length; i++)
+                {
+                    if (_active[i])
+                        Exit(i, time, duration);
+                }
+            }
+        }
+    }
+}
