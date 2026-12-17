@@ -194,6 +194,8 @@ namespace Apotheosis.Runtime.Animation
 
         /// <summary>按索引升序排列的动画层。</summary>
         public IReadOnlyList<AnimationLayer> Layers => _layers;
+        /// <summary>按列表顺序执行的后处理器。</summary>
+        public List<AnimationModifier> Modifiers { get; } = new();
 
         /// <summary>获取指定层，不存在时按默认混合方式创建。</summary>
         public AnimationLayer GetLayer(int index, ClipBlendMode defaultBlendMode = ClipBlendMode.Override)
@@ -280,7 +282,7 @@ namespace Apotheosis.Runtime.Animation
                 layer.Stop();
             foreach (AnimationSlot slot in _slots.Values)
             {
-                slot.PendingInertialDuration = 0f;
+                slot.ClearDrive();
                 slot.ResetInertia();
             }
         }
@@ -299,6 +301,13 @@ namespace Apotheosis.Runtime.Animation
             {
                 foreach (AnimationLayer layer in _layers)
                     layer.Advance(deltaTime, _completed);
+
+                // 完成回调中新挂载的后处理器从下一帧开始淡变。
+                foreach (AnimationModifier modifier in Modifiers)
+                {
+                    if (modifier is not null)
+                        modifier.AdvanceFade(deltaTime);
+                }
 
                 // 已淡出的状态不再归层管理，Stop 仍须取消其待派发回调。
                 uint stopVersion = _stopVersion;
@@ -350,7 +359,7 @@ namespace Apotheosis.Runtime.Animation
         /// <summary>读取指定属性的混合结果。</summary>
         public TValue GetValue<TValue>(string propertyId) => _slots[propertyId].As<TValue>(propertyId).Current;
 
-        /// <summary>从各属性基值开始，按层混合当前采样结果。</summary>
+        /// <summary>从各属性基值开始，按层混合并执行后处理。</summary>
         public void Evaluate()
         {
             if (_evaluating)
@@ -390,6 +399,14 @@ namespace Apotheosis.Runtime.Animation
                 // 整层退出时也要处理本帧无人写入的槽。
                 foreach (AnimationSlot slot in _slots.Values)
                     slot.ResolveInertia(_pendingDelta);
+
+                // 所有槽记录完惯性历史后再修正当前值，避免把后处理偏移计入速度。
+                AnimationModifierContext context = new(this, _pendingDelta);
+                foreach (AnimationModifier modifier in Modifiers)
+                {
+                    if (modifier is { Enabled: true, Weight: > 0f })
+                        modifier.Apply(in context);
+                }
             }
             finally
             {
@@ -398,6 +415,24 @@ namespace Apotheosis.Runtime.Animation
                 _touchedSlots.Clear();
                 _evaluating = false;
             }
+        }
+
+        internal void SetCurrent<TValue>(string propertyId, TValue value) => GetOrCreateSlot<TValue>(propertyId).SetCurrent(value);
+
+        internal void BlendOverrideCurrent<TValue>(string propertyId, TValue value, float weight)
+        {
+            if (!(weight > 0f) || !float.IsFinite(weight))
+                return;
+
+            GetOrCreateSlot<TValue>(propertyId).BlendOverride(value, weight);
+        }
+
+        internal void BlendAdditiveCurrent<TValue>(string propertyId, TValue delta, float weight)
+        {
+            if (!(weight > 0f) || !float.IsFinite(weight))
+                return;
+
+            GetOrCreateSlot<TValue>(propertyId).BlendAdditive(delta, weight);
         }
 
         void IAnimationSink.Write<TValue>(string propertyId, TValue value)
@@ -417,7 +452,7 @@ namespace Apotheosis.Runtime.Animation
             slot.Accumulate(value, _activeStateWeight, _activeLayerWeight, _activeBlendMode);
         }
 
-        private AnimationSlot<TValue> GetOrCreateSlot<TValue>(string propertyId)
+        internal AnimationSlot<TValue> GetOrCreateSlot<TValue>(string propertyId)
         {
             if (!_slots.TryGetValue(propertyId, out AnimationSlot? slot))
             {
@@ -427,6 +462,17 @@ namespace Apotheosis.Runtime.Animation
             }
             return slot.As<TValue>(propertyId);
         }
+
+        internal AnimationSlot<TValue> GetOrCreateSlot<TValue, TAccumulator>(string propertyId) where TAccumulator : struct, IValueAccumulator<TValue>
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(propertyId);
+            if (_slots.TryGetValue(propertyId, out AnimationSlot? existing))
+                return existing as AnimationSlot<TValue, TAccumulator> ?? throw new InvalidOperationException($"Property '{propertyId}' already has a different value type or accumulator.");
+
+            AnimationSlot<TValue, TAccumulator> slot = new(default!);
+            _slots.Add(propertyId, slot);
+            return slot;
+        }
     }
 
     // 字典只保存槽引用，写入时恢复强类型，属性值不经过 object。
@@ -434,6 +480,15 @@ namespace Apotheosis.Runtime.Animation
     {
         internal float PendingInertialDuration;
         internal bool Touched { get; private protected set; }
+        // Touched 只覆盖当前层，ShouldApply 保留整帧的写回意图。
+        internal bool ShouldApply { get; private protected set; }
+
+        // 停止或更换目标后，旧帧不能再触发写回或发起惯性过渡。
+        internal void ClearDrive()
+        {
+            ShouldApply = false;
+            PendingInertialDuration = 0f;
+        }
 
         internal abstract void ResetFrame();
         internal abstract void ResetInertia(bool seedHistory = false);
@@ -466,7 +521,7 @@ namespace Apotheosis.Runtime.Animation
         private readonly InertialHistory<TValue>? _history = InertialHistory<TValue>.Create();
 
         internal TValue BaseValue { get; set; } = baseValue;
-        internal TValue Current { get; private protected set; } = baseValue;
+        internal TValue Current { get; set; } = baseValue;
 
         internal override void ResetInertia(bool seedHistory) => _history?.Reset(BaseValue, seedHistory);
 
@@ -479,7 +534,11 @@ namespace Apotheosis.Runtime.Animation
         internal override void ResolveInertia(float dt)
         {
             if (_history is not null)
-                Current = _history.Resolve(Current, dt, PendingInertialDuration);
+            {
+                if (_history.Resolve(Current, dt, PendingInertialDuration, out TValue result))
+                    ShouldApply = true;
+                Current = result;
+            }
             PendingInertialDuration = 0f;
         }
 
@@ -487,9 +546,18 @@ namespace Apotheosis.Runtime.Animation
         {
             Current = BaseValue;
             Touched = false;
+            ShouldApply = false;
+        }
+
+        internal void SetCurrent(TValue value)
+        {
+            Current = value;
+            ShouldApply = true;
         }
 
         internal abstract void Accumulate(TValue value, float stateWeight, float layerWeight, ClipBlendMode blendMode);
+        internal abstract void BlendOverride(TValue value, float weight);
+        internal abstract void BlendAdditive(TValue delta, float weight);
     }
 
     internal sealed class AnimationSlot<TValue, TAccumulator>(TValue baseValue) : AnimationSlot<TValue>(baseValue) where TAccumulator : struct, IValueAccumulator<TValue>
@@ -500,6 +568,7 @@ namespace Apotheosis.Runtime.Animation
         {
             _accumulator.Reset();
             Touched = true;
+            ShouldApply = true;
         }
 
         internal override void Accumulate(TValue value, float stateWeight, float layerWeight, ClipBlendMode blendMode)
@@ -513,16 +582,35 @@ namespace Apotheosis.Runtime.Animation
         internal override void EndLayer(float layerWeight, ClipBlendMode blendMode)
         {
             TValue layerResult = _accumulator.Resolve(Current);
+            // 层内先归一化，再插值整层，避免多个重叠状态突破层权重。
             if (blendMode == ClipBlendMode.Override && layerWeight < 1f)
-            {
-                // 层内先归一化，再插值整层，避免多个重叠状态突破层权重。
-                _accumulator.Reset();
-                _accumulator.AccumulateOverride(Current, 1f - layerWeight);
-                _accumulator.AccumulateOverride(layerResult, layerWeight);
-                layerResult = _accumulator.Resolve(Current);
-            }
-            Current = layerResult;
+                BlendOverride(layerResult, layerWeight);
+            else
+                Current = layerResult;
             Touched = false;
+        }
+
+        internal override void BlendOverride(TValue value, float weight)
+        {
+            ShouldApply = true;
+            if (weight >= 1f)
+            {
+                Current = value;
+                return;
+            }
+
+            _accumulator.Reset();
+            _accumulator.AccumulateOverride(Current, 1f - weight);
+            _accumulator.AccumulateOverride(value, weight);
+            Current = _accumulator.Resolve(Current);
+        }
+
+        internal override void BlendAdditive(TValue delta, float weight)
+        {
+            ShouldApply = true;
+            _accumulator.Reset();
+            _accumulator.AccumulateAdditive(delta, weight);
+            Current = _accumulator.Resolve(Current);
         }
     }
 }

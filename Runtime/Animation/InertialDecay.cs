@@ -63,6 +63,8 @@ namespace Apotheosis.Runtime.Animation
         private InertialScalar _decay;
         private float _velocity;
 
+        public readonly bool IsActive => _decay.IsActive;
+
         public float Apply(float current, float last, float dt, float duration, bool angular = false)
         {
             if (duration > 0f)
@@ -102,7 +104,7 @@ namespace Apotheosis.Runtime.Animation
 
         public abstract void Reset(TValue baseValue, bool seedHistory);
         public abstract void ClearDecay();
-        public abstract TValue Resolve(TValue current, float dt, float duration);
+        public abstract bool Resolve(TValue current, float dt, float duration, out TValue result);
     }
 
     internal sealed class InertialHistory<TValue, TDecay> : InertialHistory<TValue> where TDecay : struct, IInertialDecay<TValue>
@@ -120,7 +122,7 @@ namespace Apotheosis.Runtime.Animation
 
         public override void ClearDecay() => _decay = default;
 
-        public override TValue Resolve(TValue current, float dt, float duration)
+        public override bool Resolve(TValue current, float dt, float duration, out TValue result)
         {
             if (_hasHistory)
             {
@@ -131,12 +133,15 @@ namespace Apotheosis.Runtime.Animation
             }
             _lastOutput = current;
             _hasHistory = true;
-            return current;
+            result = current;
+            // 无图层采样时，归零帧由写回通道还原基值并立即释放。
+            return _decay.IsActive;
         }
     }
 
     internal interface IInertialDecay<TValue>
     {
+        bool IsActive { get; }
         TValue Apply(TValue current, TValue last, float dt, float duration);
         void Record(TValue current, TValue last, float dt);
     }
@@ -145,6 +150,7 @@ namespace Apotheosis.Runtime.Animation
     {
         private InertialChannel _value;
 
+        public readonly bool IsActive => _value.IsActive;
         public float Apply(float current, float last, float dt, float duration) => _value.Apply(current, last, dt, duration);
         public void Record(float current, float last, float dt) => _value.Record(current - last, dt);
     }
@@ -153,6 +159,7 @@ namespace Apotheosis.Runtime.Animation
     {
         private InertialChannel _angle;
 
+        public readonly bool IsActive => _angle.IsActive;
         public Angle Apply(Angle current, Angle last, float dt, float duration) => Angle.FromRadians(_angle.Apply(current.Radians, last.Radians, dt, duration, angular: true));
         public void Record(Angle current, Angle last, float dt) => _angle.Record(Angle.ShortestDeltaRadians(last.Radians, current.Radians), dt);
     }
@@ -161,6 +168,7 @@ namespace Apotheosis.Runtime.Animation
     {
         private InertialChannel _x, _y;
 
+        public readonly bool IsActive => _x.IsActive || _y.IsActive;
         public Vector2 Apply(Vector2 current, Vector2 last, float dt, float duration) => new(_x.Apply(current.X, last.X, dt, duration), _y.Apply(current.Y, last.Y, dt, duration));
 
         public void Record(Vector2 current, Vector2 last, float dt)
@@ -174,6 +182,7 @@ namespace Apotheosis.Runtime.Animation
     {
         private InertialChannel _x, _y, _z;
 
+        public readonly bool IsActive => _x.IsActive || _y.IsActive || _z.IsActive;
         public Vector3 Apply(Vector3 current, Vector3 last, float dt, float duration)
             => new(_x.Apply(current.X, last.X, dt, duration), _y.Apply(current.Y, last.Y, dt, duration), _z.Apply(current.Z, last.Z, dt, duration));
 
@@ -189,6 +198,7 @@ namespace Apotheosis.Runtime.Animation
     {
         private InertialChannel _r, _g, _b, _a;
 
+        public readonly bool IsActive => _r.IsActive || _g.IsActive || _b.IsActive || _a.IsActive;
         public Color Apply(Color current, Color last, float dt, float duration)
             => new(BlendMath.ClampToByte(_r.Apply(current.R, last.R, dt, duration)), BlendMath.ClampToByte(_g.Apply(current.G, last.G, dt, duration)),
                 BlendMath.ClampToByte(_b.Apply(current.B, last.B, dt, duration)), BlendMath.ClampToByte(_a.Apply(current.A, last.A, dt, duration)));

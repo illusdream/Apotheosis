@@ -4,6 +4,13 @@ using System;
 
 namespace Apotheosis.Runtime.Foundation.Binding
 {
+    /// <summary>无反射访问属性绑定的编译期强类型读写接口。</summary>
+    public interface IPropertyBindingVisitor
+    {
+        /// <summary>访问绑定提供的读取器和写入器。</summary>
+        void Visit<TTarget, TValue>(IValueReader<TTarget, TValue>? reader, IValueWriter<TTarget, TValue>? writer);
+    }
+
     /// <summary>描述属性绑定的标识、目标类型和值类型。</summary>
     public interface IPropertyBinding
     {
@@ -15,6 +22,9 @@ namespace Apotheosis.Runtime.Foundation.Binding
 
         /// <summary>绑定属性的值类型。</summary>
         Type ValueType { get; }
+
+        /// <summary>向访问者提供强类型读写接口。</summary>
+        void Accept(IPropertyBindingVisitor visitor);
     }
 
     /// <summary>读取强类型属性值。</summary>

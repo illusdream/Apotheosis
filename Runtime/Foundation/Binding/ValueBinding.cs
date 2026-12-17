@@ -23,6 +23,13 @@ namespace Apotheosis.Runtime.Foundation.Binding
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public TValue Get(TTarget target) => _getter(target);
+
+        /// <inheritdoc/>
+        public void Accept(IPropertyBindingVisitor visitor)
+        {
+            ArgumentNullException.ThrowIfNull(visitor);
+            visitor.Visit<TTarget, TValue>(this, null);
+        }
     }
 
     /// <summary>基于委托的只写属性绑定。</summary>
@@ -43,6 +50,13 @@ namespace Apotheosis.Runtime.Foundation.Binding
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(TTarget target, TValue value) => _setter(target, value);
+
+        /// <inheritdoc/>
+        public void Accept(IPropertyBindingVisitor visitor)
+        {
+            ArgumentNullException.ThrowIfNull(visitor);
+            visitor.Visit<TTarget, TValue>(null, this);
+        }
     }
 
     /// <summary>基于委托的读写属性绑定。</summary>
@@ -69,6 +83,13 @@ namespace Apotheosis.Runtime.Foundation.Binding
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(TTarget target, TValue value) => _setter(target, value);
+
+        /// <inheritdoc/>
+        public void Accept(IPropertyBindingVisitor visitor)
+        {
+            ArgumentNullException.ThrowIfNull(visitor);
+            visitor.Visit<TTarget, TValue>(this, this);
+        }
     }
 
     /// <summary>手动创建无反射属性绑定的静态入口。</summary>
