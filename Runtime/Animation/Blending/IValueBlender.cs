@@ -5,6 +5,15 @@ using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Blending
 {
+    /// <summary>片段混合模式。</summary>
+    public enum ClipBlendMode : byte
+    {
+        /// <summary>按权重覆盖基础值。</summary>
+        Override = 0,
+        /// <summary>将加权增量叠加到基础值。</summary>
+        Additive = 1,
+    }
+
     /// <summary>无状态类型混合数学策略接口。</summary>
     public interface IValueBlender<TValue>
     {

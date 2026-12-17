@@ -8,7 +8,7 @@ using Apotheosis.Runtime.Utils;
 namespace Apotheosis.Runtime.Animation.Curves
 {
     /// <summary>泛型动画曲线：维护时间戳有序不变式，支持 O(log N) 二分查表与零 GC 求值。</summary>
-    public sealed class AnimationCurve<T>
+    public sealed class AnimationCurve<T> : IAnimationSource<T>
     {
         private Keyframe<T>[] _keys;
         private int _count;
