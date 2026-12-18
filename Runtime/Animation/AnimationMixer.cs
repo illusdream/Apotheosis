@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Animation.Curves;
 using Apotheosis.Runtime.Foundation.Mathematics;
@@ -196,6 +197,8 @@ namespace Apotheosis.Runtime.Animation
         public IReadOnlyList<AnimationLayer> Layers => _layers;
         /// <summary>按列表顺序执行的后处理器。</summary>
         public List<AnimationModifier> Modifiers { get; } = new();
+        /// <summary>正交于各图层遮罩的全局属性遮罩，两者同时允许时属性才生效。</summary>
+        public AnimationMask? GlobalMask { get; set; }
 
         /// <summary>获取指定层，不存在时按默认混合方式创建。</summary>
         public AnimationLayer GetLayer(int index, ClipBlendMode defaultBlendMode = ClipBlendMode.Override)
@@ -239,7 +242,7 @@ namespace Apotheosis.Runtime.Animation
 
             foreach ((string propertyId, AnimationSlot slot) in _slots)
             {
-                if (mask is null || mask.Allows(propertyId))
+                if (IsGloballyAllowed(propertyId) && (mask is null || mask.Allows(propertyId)))
                     slot.PendingInertialDuration = MathF.Max(slot.PendingInertialDuration, duration);
             }
         }
@@ -359,6 +362,9 @@ namespace Apotheosis.Runtime.Animation
         /// <summary>读取指定属性的混合结果。</summary>
         public TValue GetValue<TValue>(string propertyId) => _slots[propertyId].As<TValue>(propertyId).Current;
 
+        /// <summary>返回指定属性槽在本帧是否被动画、惯性或修饰器驱动。</summary>
+        public bool IsSlotDriven(string propertyId) => _slots.TryGetValue(propertyId, out AnimationSlot? slot) && slot.ShouldApply;
+
         /// <summary>从各属性基值开始，按层混合并执行后处理。</summary>
         public void Evaluate()
         {
@@ -396,9 +402,19 @@ namespace Apotheosis.Runtime.Animation
                     _touchedSlots.Clear();
                 }
 
-                // 整层退出时也要处理本帧无人写入的槽。
-                foreach (AnimationSlot slot in _slots.Values)
-                    slot.ResolveInertia(_pendingDelta);
+                // 整层退出时也要处理本帧无人写入的槽；被全局遮罩屏蔽的槽清空待触发时长并将惯性历史重置为基值，避免解除遮罩后从陈旧姿态起跳。
+                foreach ((string propertyId, AnimationSlot slot) in _slots)
+                {
+                    if (!IsGloballyAllowed(propertyId))
+                    {
+                        slot.PendingInertialDuration = 0f;
+                        slot.ResetInertia(seedHistory: true);
+                    }
+                    else
+                    {
+                        slot.ResolveInertia(_pendingDelta);
+                    }
+                }
 
                 // 所有槽记录完惯性历史后再修正当前值，避免把后处理偏移计入速度。
                 AnimationModifierContext context = new(this, _pendingDelta);
@@ -417,11 +433,20 @@ namespace Apotheosis.Runtime.Animation
             }
         }
 
-        internal void SetCurrent<TValue>(string propertyId, TValue value) => GetOrCreateSlot<TValue>(propertyId).SetCurrent(value);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsGloballyAllowed(string propertyId) => GlobalMask is null || GlobalMask.Allows(propertyId);
+
+        internal void SetCurrent<TValue>(string propertyId, TValue value)
+        {
+            if (!IsGloballyAllowed(propertyId))
+                return;
+
+            GetOrCreateSlot<TValue>(propertyId).SetCurrent(value);
+        }
 
         internal void BlendOverrideCurrent<TValue>(string propertyId, TValue value, float weight)
         {
-            if (!(weight > 0f) || !float.IsFinite(weight))
+            if (!IsGloballyAllowed(propertyId) || !(weight > 0f) || !float.IsFinite(weight))
                 return;
 
             GetOrCreateSlot<TValue>(propertyId).BlendOverride(value, weight);
@@ -429,7 +454,7 @@ namespace Apotheosis.Runtime.Animation
 
         internal void BlendAdditiveCurrent<TValue>(string propertyId, TValue delta, float weight)
         {
-            if (!(weight > 0f) || !float.IsFinite(weight))
+            if (!IsGloballyAllowed(propertyId) || !(weight > 0f) || !float.IsFinite(weight))
                 return;
 
             GetOrCreateSlot<TValue>(propertyId).BlendAdditive(delta, weight);
@@ -440,7 +465,7 @@ namespace Apotheosis.Runtime.Animation
             if (!_evaluating)
                 throw new InvalidOperationException("Animation samples can only be written during evaluation.");
 
-            if (_activeMask is not null && !_activeMask.Allows(propertyId))
+            if (!IsGloballyAllowed(propertyId) || (_activeMask is not null && !_activeMask.Allows(propertyId)))
                 return;
 
             AnimationSlot<TValue> slot = GetOrCreateSlot<TValue>(propertyId);
