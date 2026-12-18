@@ -112,6 +112,9 @@ namespace Apotheosis.Runtime.Animation.Timeline
         /// <summary>添加三维向量属性轨道。</summary>
         public PropertyTrack<TTarget, Vector3, Vector3Accumulator> AddVector3Track(IValueWriter<TTarget, Vector3> writer, string? name = null)
             => AddPropertyTrack<Vector3, Vector3Accumulator>(writer, name);
+        /// <summary>添加四元数旋转属性轨道。</summary>
+        public PropertyTrack<TTarget, Quaternion, QuaternionAccumulator> AddQuaternionTrack(IValueWriter<TTarget, Quaternion> writer, string? name = null)
+            => AddPropertyTrack<Quaternion, QuaternionAccumulator>(writer, name);
         /// <summary>添加颜色属性轨道。</summary>
         public PropertyTrack<TTarget, Color, ColorAccumulator> AddColorTrack(IValueWriter<TTarget, Color> writer, string? name = null) => AddPropertyTrack<Color, ColorAccumulator>(writer, name);
         /// <summary>添加离散值属性轨道。</summary>

@@ -3,6 +3,7 @@
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Foundation.Mathematics;
+using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Curves
@@ -104,6 +105,34 @@ namespace Apotheosis.Runtime.Animation.Curves
         }
     }
 
+    /// <summary>四元数旋转曲线段落求值器。</summary>
+    public sealed class QuaternionCurveEvaluator : ICurveSegmentEvaluator<Quaternion>
+    {
+        public static readonly QuaternionCurveEvaluator Instance = new();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Quaternion EvaluateEase(Quaternion from, Quaternion to, float easedT) => QuaternionBlender.Instance.Lerp(from, to, easedT);
+
+        public Quaternion EvaluateHermite(Quaternion v0, Quaternion outTangent0, Quaternion v1, Quaternion inTangent1, float dt, float u)
+        {
+            v0 = MathUtils.NormalizeSafe(v0);
+            v1 = MathUtils.NormalizeSafe(v1);
+            if (Quaternion.Dot(v0, v1) < 0f)
+            {
+                v1 = -v1;
+                inTangent1 = -inTangent1;
+            }
+
+            float u2 = u * u;
+            float u3 = u2 * u;
+            float h00 = 2f * u3 - 3f * u2 + 1f;
+            float h10 = (u3 - 2f * u2 + u) * dt;
+            float h01 = -2f * u3 + 3f * u2;
+            float h11 = (u3 - u2) * dt;
+            return MathUtils.NormalizeSafe(v0 * h00 + outTangent0 * h10 + v1 * h01 + inTangent1 * h11);
+        }
+    }
+
     /// <summary>XNA <see cref="Color"/> 曲线段落求值器（安全截断至 [0, 255]）。</summary>
     public sealed class ColorCurveEvaluator : ICurveSegmentEvaluator<Color>
     {
@@ -156,6 +185,8 @@ namespace Apotheosis.Runtime.Animation.Curves
                 return (ICurveSegmentEvaluator<T>)(object)Vector2CurveEvaluator.Instance;
             if (typeof(T) == typeof(Vector3))
                 return (ICurveSegmentEvaluator<T>)(object)Vector3CurveEvaluator.Instance;
+            if (typeof(T) == typeof(Quaternion))
+                return (ICurveSegmentEvaluator<T>)(object)QuaternionCurveEvaluator.Instance;
             if (typeof(T) == typeof(Color))
                 return (ICurveSegmentEvaluator<T>)(object)ColorCurveEvaluator.Instance;
 

@@ -1,7 +1,9 @@
 #nullable enable
 
+using System;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Mathematics;
+using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Blending
@@ -90,6 +92,46 @@ namespace Apotheosis.Runtime.Animation.Blending
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Vector3 Scale(Vector3 value, float scale) => value * scale;
+    }
+
+    /// <summary>四元数最短弧插值与局部旋转混合策略。</summary>
+    public sealed class QuaternionBlender : IValueBlender<Quaternion>
+    {
+        public static readonly QuaternionBlender Instance = new();
+
+        public Quaternion Zero => Quaternion.Identity;
+
+        public Quaternion Lerp(Quaternion from, Quaternion to, float t)
+        {
+            from = MathUtils.NormalizeSafe(from);
+            to = MathUtils.NormalizeSafe(to);
+            float dot = Quaternion.Dot(from, to);
+            if (dot < 0f)
+            {
+                to = -to;
+                dot = -dot;
+            }
+
+            // 近平行时改用归一化线性插值，避免除以接近零的正弦。
+            if (dot > 0.9999f)
+                return MathUtils.NormalizeSafe(from + (to - from) * t);
+
+            float theta = MathF.Acos(Math.Clamp(dot, -1f, 1f));
+            float sinTheta = MathF.Sin(theta);
+            float wa = MathF.Sin((1f - t) * theta) / sinTheta;
+            float wb = MathF.Sin(t * theta) / sinTheta;
+            return MathUtils.NormalizeSafe(from * wa + to * wb);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Quaternion Add(Quaternion baseValue, Quaternion delta) => MathUtils.NormalizeSafe(MathUtils.NormalizeSafe(baseValue) * MathUtils.NormalizeSafe(delta));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Quaternion Subtract(Quaternion from, Quaternion to) => MathUtils.ShortestDelta(from, to);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Quaternion Scale(Quaternion value, float scale)
+            => !float.IsFinite(scale) || scale == 0f ? Quaternion.Identity : MathUtils.FromRotationVector(MathUtils.ToRotationVector(value) * scale);
     }
 
     /// <summary>XNA <see cref="Color"/> RGBA 浮点混合与安全截断策略。</summary>

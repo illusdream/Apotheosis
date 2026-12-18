@@ -74,6 +74,9 @@ namespace Apotheosis.Runtime.Animation.Blending
         /// <summary>创建三维向量属性混合器。</summary>
         public static ValueMixer<TTarget, Vector3, Vector3Accumulator> CreateVector3<TTarget>(IValueWriter<TTarget, Vector3> writer) => new(writer);
 
+        /// <summary>创建四元数旋转属性混合器。</summary>
+        public static ValueMixer<TTarget, Quaternion, QuaternionAccumulator> CreateQuaternion<TTarget>(IValueWriter<TTarget, Quaternion> writer) => new(writer);
+
         /// <summary>创建颜色属性混合器。</summary>
         public static ValueMixer<TTarget, Color, ColorAccumulator> CreateColor<TTarget>(IValueWriter<TTarget, Color> writer) => new(writer);
 

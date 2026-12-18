@@ -3,6 +3,7 @@
 using System;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Foundation.Mathematics;
+using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation
@@ -97,6 +98,8 @@ namespace Apotheosis.Runtime.Animation
                 return new InertialHistory<Vector2, Vector2Decay>() as InertialHistory<TValue>;
             if (typeof(TValue) == typeof(Vector3))
                 return new InertialHistory<Vector3, Vector3Decay>() as InertialHistory<TValue>;
+            if (typeof(TValue) == typeof(Quaternion))
+                return new InertialHistory<Quaternion, QuaternionDecay>() as InertialHistory<TValue>;
             if (typeof(TValue) == typeof(Color))
                 return new InertialHistory<Color, ColorDecay>() as InertialHistory<TValue>;
             return null;
@@ -191,6 +194,68 @@ namespace Apotheosis.Runtime.Animation
             _x.Record(current.X - last.X, dt);
             _y.Record(current.Y - last.Y, dt);
             _z.Record(current.Z - last.Z, dt);
+        }
+    }
+
+    internal struct QuaternionDecay : IInertialDecay<Quaternion>
+    {
+        private InertialScalar _x, _y, _z;
+        private Vector3 _velocity;
+
+        public readonly bool IsActive => _x.IsActive || _y.IsActive || _z.IsActive;
+
+        public Quaternion Apply(Quaternion current, Quaternion last, float dt, float duration)
+        {
+            current = MathUtils.NormalizeSafe(current);
+            last = MathUtils.NormalizeSafe(last);
+            if (duration > 0f)
+            {
+                // 按局部角速度外推旧姿态，再在新姿态的切空间衰减偏差。
+                Quaternion oldAtNow = MathUtils.NormalizeSafe(last * MathUtils.FromRotationVector(_velocity * dt));
+                Vector3 offset = MathUtils.ToRotationVector(MathUtils.ShortestDelta(current, oldAtNow));
+                Vector3 rDot = RotationVectorDerivative(offset, _velocity);
+                _x.Start(offset.X, rDot.X, duration);
+                _y.Start(offset.Y, rDot.Y, duration);
+                _z.Start(offset.Z, rDot.Z, duration);
+            }
+            else if (IsActive && dt > 0f)
+            {
+                _x.Advance(dt);
+                _y.Advance(dt);
+                _z.Advance(dt);
+            }
+
+            if (!IsActive)
+                return current;
+
+            Vector3 residual = new(_x.Evaluate(), _y.Evaluate(), _z.Evaluate());
+            return MathUtils.NormalizeSafe(current * MathUtils.FromRotationVector(residual));
+        }
+
+        private static Vector3 RotationVectorDerivative(Vector3 offset, Vector3 velocity)
+        {
+            // 局部增量右乘，用 SO(3) 右雅可比的逆将角速度转为旋转向量导数。
+            float thetaSq = offset.LengthSquared();
+            float coefficient;
+            if (thetaSq < 0.01f)
+            {
+                // 小角度时展开系数，避免 1 - (θ/2) cot(θ/2) 相消。
+                coefficient = 1f / 12f + thetaSq / 720f;
+            }
+            else
+            {
+                float half = 0.5f * MathF.Sqrt(thetaSq);
+                coefficient = (1f - half / MathF.Tan(half)) / thetaSq;
+            }
+
+            Vector3 cross = Vector3.Cross(offset, velocity);
+            return velocity + cross * 0.5f + Vector3.Cross(offset, cross) * coefficient;
+        }
+
+        public void Record(Quaternion current, Quaternion last, float dt)
+        {
+            Vector3 delta = MathUtils.ToRotationVector(MathUtils.ShortestDelta(last, current));
+            _velocity = delta / dt;
         }
     }
 

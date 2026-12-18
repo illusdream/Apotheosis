@@ -3,6 +3,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Mathematics;
+using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Blending
@@ -246,6 +247,71 @@ namespace Apotheosis.Runtime.Animation.Blending
             }
 
             return new Vector3(baseValue.X + _additiveSum.X, baseValue.Y + _additiveSum.Y, baseValue.Z + _additiveSum.Z);
+        }
+    }
+
+    /// <summary>四元数覆盖混合与局部旋转增量累加器。</summary>
+    public struct QuaternionAccumulator : IValueAccumulator<Quaternion>
+    {
+        private Vector4 _overrideSum;
+        private Quaternion _reference;
+        private float _overrideWeight;
+        private Vector3 _additiveSum;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Reset()
+        {
+            _overrideSum = Vector4.Zero;
+            _reference = default;
+            _overrideWeight = 0f;
+            _additiveSum = Vector3.Zero;
+        }
+
+        public void AccumulateOverride(Quaternion value, float weight)
+        {
+            if (!BlendMath.IsValidPositiveWeight(weight) || !MathUtils.IsFinite(value))
+                return;
+
+            // 以首个有效样本为半球基准，避免等价的 q 与 -q 互相抵消。
+            Quaternion q = MathUtils.NormalizeSafe(value);
+            if (_overrideWeight == 0f)
+                _reference = q;
+            else if (Quaternion.Dot(q, _reference) < 0f)
+                q = -q;
+
+            _overrideSum += new Vector4(q.X, q.Y, q.Z, q.W) * weight;
+            _overrideWeight += weight;
+        }
+
+        public void AccumulateAdditive(Quaternion delta, float weight)
+        {
+            if (!BlendMath.IsValidPositiveWeight(weight) || !MathUtils.IsFinite(delta))
+                return;
+
+            // 先在切空间求和，避免逐路相乘引入旋转顺序依赖。
+            _additiveSum += MathUtils.ToRotationVector(delta) * weight;
+        }
+
+        public readonly Quaternion Resolve(Quaternion defaultValue)
+        {
+            Quaternion baseQ = MathUtils.NormalizeSafe(defaultValue);
+            Quaternion result = baseQ;
+            if (_overrideWeight > 0f)
+            {
+                Vector4 sum = _overrideSum;
+                if (_overrideWeight < 1f)
+                {
+                    Quaternion aligned = Quaternion.Dot(baseQ, _reference) < 0f ? -baseQ : baseQ;
+                    sum += new Vector4(aligned.X, aligned.Y, aligned.Z, aligned.W) * (1f - _overrideWeight);
+                }
+
+                if (sum.LengthSquared() >= BlendMath.AngleCancelThresholdSq)
+                    result = MathUtils.NormalizeSafe(new Quaternion(sum.X, sum.Y, sum.Z, sum.W));
+            }
+
+            if (_additiveSum.LengthSquared() > 1e-12f)
+                result = MathUtils.NormalizeSafe(result * MathUtils.FromRotationVector(_additiveSum));
+            return result;
         }
     }
 
