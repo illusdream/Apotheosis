@@ -45,12 +45,16 @@ namespace Apotheosis.Runtime.Animation
         public AnimationState Play(AnimationClip clip, float fadeIn = 0f, float fadeOut = 0f, EaseType ease = EaseType.Linear, TransitionMode transition = TransitionMode.CrossFade)
         {
             ArgumentNullException.ThrowIfNull(clip);
-            return Play(clip, fadeIn, clip.Duration, clip.WrapMode, fadeOut, ease, transition);
+            return PlayCore(clip, fadeIn, clip.Duration, clip.WrapMode, fadeOut, ease, transition, hasCustomDuration: false, hasCustomWrapMode: false);
         }
 
         /// <summary>按指定方式和时长切换输入。</summary>
         public AnimationState Play(IAnimationInput input, float fadeIn = 0f, float duration = float.PositiveInfinity, WrapMode wrapMode = WrapMode.Clamp,
             float fadeOut = 0f, EaseType ease = EaseType.Linear, TransitionMode transition = TransitionMode.CrossFade)
+            => PlayCore(input, fadeIn, duration, wrapMode, fadeOut, ease, transition, hasCustomDuration: true, hasCustomWrapMode: true);
+
+        private AnimationState PlayCore(IAnimationInput input, float fadeIn, float duration, WrapMode wrapMode, float fadeOut, EaseType ease, TransitionMode transition,
+            bool hasCustomDuration, bool hasCustomWrapMode)
         {
             ArgumentNullException.ThrowIfNull(input);
             if (!(duration >= 0f))
@@ -96,7 +100,7 @@ namespace Apotheosis.Runtime.Animation
                 match = new AnimationState(input, Index);
                 _states.Add(match);
             }
-            match.Play(duration, wrapMode, fadeIn, fadeOut, ease);
+            match.Play(duration, wrapMode, fadeIn, fadeOut, ease, hasCustomDuration, hasCustomWrapMode);
             return match;
         }
 
@@ -231,6 +235,30 @@ namespace Apotheosis.Runtime.Animation
         /// <summary>在指定层播放关键帧曲线。</summary>
         public AnimationState Play<TValue>(string propertyId, AnimationCurve<TValue> curve, float fadeIn = 0f, int layer = 0, float fadeOut = 0f, EaseType ease = EaseType.Linear,
             TransitionMode transition = TransitionMode.CrossFade) => GetLayer(layer).Play(propertyId, curve, fadeIn, fadeOut, ease, transition);
+
+        /// <summary>原地替换所有匹配活跃状态的动画输入并返回替换数量。</summary>
+        public int ReplaceInput(IAnimationInput oldInput, IAnimationInput newInput)
+        {
+            ArgumentNullException.ThrowIfNull(oldInput);
+            ArgumentNullException.ThrowIfNull(newInput);
+
+            int replaced = 0;
+            for (int i = 0; i < _layers.Count; i++)
+            {
+                IReadOnlyList<AnimationState> states = _layers[i].States;
+                for (int j = 0; j < states.Count; j++)
+                {
+                    AnimationState state = states[j];
+                    if (!state.Retired && ReferenceEquals(state.Input, oldInput))
+                    {
+                        state.ReplaceInput(newInput);
+                        replaced++;
+                    }
+                }
+            }
+
+            return replaced;
+        }
 
         /// <summary>请求在下一次求值时对最终输出做惯性过渡。</summary>
         public void RequestInertialize(float duration) => RequestInertialize(duration, null);

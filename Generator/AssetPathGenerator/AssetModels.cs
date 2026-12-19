@@ -5,12 +5,23 @@ using System.Collections.Immutable;
 
 namespace Apotheosis.Generator.AssetPathGenerator;
 
+/// <summary>可生成强类型引用的 Mod 资源分类。</summary>
 internal enum AssetKind
 {
+    /// <summary>贴图资源。</summary>
     Texture = 0,
+    /// <summary>着色器资源。</summary>
     Effect = 1,
+    /// <summary>字体资源。</summary>
     Font = 2,
+    /// <summary>音效资源。</summary>
     Sound = 3,
+    /// <summary>动画片段 JSON 资源。</summary>
+    Animation = 4,
+    /// <summary>骨架 JSON 资源。</summary>
+    Skeleton = 5,
+    /// <summary>时间轴 JSON 资源。</summary>
+    Timeline = 6,
 }
 
 internal sealed class GeneratorOptions : IEquatable<GeneratorOptions>

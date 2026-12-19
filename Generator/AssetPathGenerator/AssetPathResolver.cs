@@ -113,6 +113,9 @@ internal static class AssetPathResolver
             ".ogg" => 0,
             ".wav" => 1,
             ".mp3" => 2,
+            ".anim" => 0,
+            ".skel" => 0,
+            ".timeline" => 0,
             _ => 99,
         };
     }
@@ -125,8 +128,18 @@ internal static class AssetPathResolver
             AssetKind.Effect => "Effect",
             AssetKind.Font => "Font",
             AssetKind.Sound => "Sound",
+            AssetKind.Animation => "Anim",
+            AssetKind.Skeleton => "Skel",
+            AssetKind.Timeline => "Timeline",
             _ => "Asset",
         };
+    }
+
+    public static bool UsesRelativeFilePath(AssetKind kind)
+    {
+        return kind == AssetKind.Animation
+            || kind == AssetKind.Skeleton
+            || kind == AssetKind.Timeline;
     }
 
     /// <summary>
@@ -209,6 +222,15 @@ internal static class AssetPathResolver
             case ".wav":
             case ".mp3":
                 return AssetKind.Sound;
+
+            case ".anim":
+                return AssetKind.Animation;
+
+            case ".skel":
+                return AssetKind.Skeleton;
+
+            case ".timeline":
+                return AssetKind.Timeline;
 
             case ".xnb":
                 for (int i = dirSegments.Length - 1; i >= 0; i--)

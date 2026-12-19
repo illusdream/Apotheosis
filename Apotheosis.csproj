@@ -35,8 +35,8 @@
 	<!-- Remove manual AdditionalFiles globs from tMLMod.targets inside Generator/, Generated/ and Tools/,
 	     and feed supported asset files (only .xnb for shaders) + shader metadata to Roslyn source generators. -->
 	<ItemGroup>
-		<AdditionalFiles Remove="**/*.png;**/*.rawimg;**/*.fxc;**/*.xnb;**/*.ogg;**/*.wav;**/*.mp3" />
-		<AdditionalFiles Include="**/*.png;**/*.rawimg;**/*.xnb;**/*.ogg;**/*.wav;**/*.mp3"
+		<AdditionalFiles Remove="**/*.png;**/*.rawimg;**/*.fxc;**/*.xnb;**/*.ogg;**/*.wav;**/*.mp3;**/*.anim;**/*.skel;**/*.timeline" />
+		<AdditionalFiles Include="**/*.png;**/*.rawimg;**/*.xnb;**/*.ogg;**/*.wav;**/*.mp3;**/*.anim;**/*.skel;**/*.timeline"
 		                 Exclude="Generator/**;Generated/**;Tools/**;bin/**;obj/**;.idea/**;.git/**" />
 		<AdditionalFiles Include="$(ShaderMetaOutputDir)\**\*.shader.meta.json"
 		                 Condition="Exists('$(ShaderMetaOutputDir)')"

@@ -56,9 +56,12 @@ namespace Apotheosis.Runtime.Animation
         private bool _started;
         private bool _manualExit;
         private bool _holdingEnd;
+        private WrapMode _wrapMode;
+        private bool _hasCustomDuration;
+        private bool _hasCustomWrapMode;
 
         /// <summary>当前播放的动画输入。</summary>
-        public IAnimationInput Input { get; }
+        public IAnimationInput Input { get; private set; }
         /// <summary>当前播放状态。</summary>
         public AnimationPlayState State { get; private set; } = AnimationPlayState.Playing;
         /// <summary>所属层索引。</summary>
@@ -70,7 +73,15 @@ namespace Apotheosis.Runtime.Animation
         /// <summary>播放倍率，负值表示倒放。</summary>
         public float Speed { get; set; } = 1f;
         /// <summary>时间包裹模式。</summary>
-        public WrapMode WrapMode { get; set; }
+        public WrapMode WrapMode
+        {
+            get => _wrapMode;
+            set
+            {
+                _wrapMode = value;
+                _hasCustomWrapMode = true;
+            }
+        }
         /// <summary>当前混合权重。</summary>
         public float Weight
         {
@@ -96,7 +107,34 @@ namespace Apotheosis.Runtime.Animation
             LayerIndex = layerIndex;
         }
 
-        internal void Play(float duration, WrapMode wrapMode, float fadeIn, float fadeOut, EaseType ease)
+        internal void ReplaceInput(IAnimationInput newInput)
+        {
+            ArgumentNullException.ThrowIfNull(newInput);
+            Input = newInput;
+
+            if (newInput is AnimationClip clip)
+            {
+                if (!_hasCustomDuration)
+                    Duration = clip.Duration;
+                if (!_hasCustomWrapMode)
+                    _wrapMode = clip.WrapMode;
+            }
+
+            // Clamp 模式若热重载缩短了时长则钳制游标；若热重载改成长时长或循环则恢复已到达端点的活跃态。
+            if (_started && _wrapMode == WrapMode.Clamp && !float.IsPositiveInfinity(Duration))
+                _cursor = Math.Clamp(_cursor, 0d, Duration);
+
+            if (!Retired && !_holdingEnd && State == AnimationPlayState.Completed)
+            {
+                bool canContinue = _wrapMode != WrapMode.Clamp
+                    || float.IsPositiveInfinity(Duration)
+                    || (_started && ((Speed > 0f && _cursor < Duration) || (Speed < 0f && _cursor > 0d)));
+                if (canContinue)
+                    State = AnimationPlayState.Playing;
+            }
+        }
+
+        internal void Play(float duration, WrapMode wrapMode, float fadeIn, float fadeOut, EaseType ease, bool hasCustomDuration = true, bool hasCustomWrapMode = true)
         {
             // 切回仍在播放的输入时保留连续相位，已到端点的输入则重新起播。
             if (State == AnimationPlayState.Completed || _holdingEnd)
@@ -106,7 +144,9 @@ namespace Apotheosis.Runtime.Animation
             }
             State = AnimationPlayState.Playing;
             Duration = duration;
-            WrapMode = wrapMode;
+            _wrapMode = wrapMode;
+            _hasCustomDuration = hasCustomDuration;
+            _hasCustomWrapMode = hasCustomWrapMode;
             BlendOutDuration = fadeOut;
             BlendOutEase = ease;
             StartFade(1f, fadeIn, ease);

@@ -429,8 +429,11 @@ internal static class AssetCodeEmitter
     {
         string propName = AssetPathResolver.EscapeIfKeyword(propCore);
         string pathConstName = AssetPathResolver.EscapeIfKeyword(pathConstCore);
-        string escapedPathLiteral = EscapeStringLiteral(asset.ModAssetPath);
-        string xmlSafePath = EscapeXml(asset.ModAssetPath);
+        string rawPath = AssetPathResolver.UsesRelativeFilePath(asset.Kind)
+            ? asset.RelativeFilePath
+            : asset.ModAssetPath;
+        string escapedPathLiteral = EscapeStringLiteral(rawPath);
+        string xmlSafePath = EscapeXml(rawPath);
 
         sb.Append(indent).Append("/// <summary>资源路径：<c>").Append(xmlSafePath).AppendLine("</c></summary>");
         sb.Append(indent).Append("public const string ").Append(pathConstName)

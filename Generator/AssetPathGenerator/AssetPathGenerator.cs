@@ -74,6 +74,9 @@ public sealed class AssetPathGenerator : IIncrementalGenerator
             var customEmitters = new Dictionary<AssetKind, IAssetKindEmitter>
             {
                 [AssetKind.Effect] = new ShaderAssetKindEmitter(shaderTypeByPath),
+                [AssetKind.Animation] = JsonAssetKindEmitter.Instance,
+                [AssetKind.Skeleton] = JsonAssetKindEmitter.Instance,
+                [AssetKind.Timeline] = JsonAssetKindEmitter.Instance,
             };
 
             string assetsSource = AssetCodeEmitter.Emit(

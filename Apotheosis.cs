@@ -1,20 +1,33 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+#nullable enable
+
+using Apotheosis.Runtime.Animation;
+using Apotheosis.Runtime.Animation.Serialization;
+using Apotheosis.Runtime.Animation.Skeleton;
+using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Foundation.Serialization.Hosting;
 using Terraria.ModLoader;
 
 namespace Apotheosis
 {
-	// Please read https://github.com/tModLoader/tModLoader/wiki/Basic-tModLoader-Modding-Guide#mod-skeleton-contents for more information about the various files in a mod.
-	public partial class Apotheosis : Mod
-	{
-		public Apotheosis()
-		{
-			ConfigureDebugTool();
-		}
+    /// <summary>Apotheosis 模组主入口。</summary>
+    public partial class Apotheosis : Mod
+    {
+        public Apotheosis()
+        {
+            ConfigureDebugTool();
+        }
 
-		partial void ConfigureDebugTool();
-	}
+        /// <summary>双端集中注册内置 JSON 资产解析器。</summary>
+        public override void Load()
+        {
+            base.Load();
+
+            // 双端无条件注册动画域 JSON 资产解析器，供启动期预加载与按需读取复用。
+            JsonAssetManager.RegisterJsonModel<AnimationClip>(".anim");
+            JsonAssetManager.RegisterLoader<SkeletonAsset>(".skel", static bytes => JsonSerialization.FromUtf8Bytes<SkeletonData>(bytes).ToAsset());
+            JsonAssetManager.RegisterJsonModel<TimelineData>(".timeline");
+        }
+
+        partial void ConfigureDebugTool();
+    }
 }
