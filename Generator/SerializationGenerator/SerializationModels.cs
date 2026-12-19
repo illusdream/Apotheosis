@@ -43,6 +43,7 @@ internal enum CustomWriteKind
     StaticValue,
     StaticValueWithCodec,
     Instance,
+    InstanceWithCodec,
 }
 
 internal enum CustomReadKind

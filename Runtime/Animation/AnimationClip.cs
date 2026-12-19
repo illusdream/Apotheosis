@@ -3,15 +3,19 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using Apotheosis.Runtime.Animation.Curves;
 using Apotheosis.Runtime.Foundation.Binding;
+using Apotheosis.Runtime.Foundation.Serialization;
 
 namespace Apotheosis.Runtime.Animation
 {
     /// <summary>描述动画轨道的属性标识和值类型。</summary>
-    public abstract class AnimationTrack(string propertyId)
+    [JsonPolymorphic(typeof(AnimationTrack<>), TypeProperty = "type")]
+    public abstract partial class AnimationTrack(string propertyId)
     {
         /// <summary>片段内唯一的属性标识。</summary>
+        [JsonField("property")]
         public string PropertyId { get; } = ValidatePropertyId(propertyId);
 
         /// <summary>轨道输出的值类型。</summary>
@@ -28,12 +32,14 @@ namespace Apotheosis.Runtime.Animation
     }
 
     /// <summary>从关键帧曲线采样单个属性的动画值。</summary>
-    public sealed class AnimationTrack<TValue>(string propertyId, AnimationCurve<TValue> curve) : AnimationTrack(propertyId)
+    [JsonModel]
+    public sealed partial class AnimationTrack<TValue>(string propertyId, AnimationCurve<TValue> curve) : AnimationTrack(propertyId)
     {
         /// <inheritdoc/>
         public override Type ValueType => typeof(TValue);
 
         /// <summary>轨道的关键帧曲线。</summary>
+        [JsonField("curve")]
         public AnimationCurve<TValue> Curve { get; } = curve ?? throw new ArgumentNullException(nameof(curve));
 
         /// <summary>求出指定时刻的属性值。</summary>
@@ -44,18 +50,23 @@ namespace Apotheosis.Runtime.Animation
     }
 
     /// <summary>按属性标识组织动画轨道的片段。</summary>
-    public sealed class AnimationClip(string name = "") : IAnimationInput
+    [JsonModel(Version = 1)]
+    public sealed partial class AnimationClip(string name = "") : IAnimationInput
     {
+        [JsonField("tracks")]
         private readonly List<AnimationTrack> _tracks = new();
         private float? _duration;
 
         /// <summary>片段名称。</summary>
+        [JsonField("name")]
         public string Name { get; set; } = name;
 
         /// <summary>片段的时间包裹模式。</summary>
+        [JsonField("wrap")]
         public WrapMode WrapMode { get; set; } = WrapMode.Clamp;
 
         /// <summary>片段时长，默认取所有轨道的最晚结束时间。</summary>
+        [JsonField("duration")]
         public float Duration
         {
             get
@@ -79,6 +90,30 @@ namespace Apotheosis.Runtime.Animation
 
         /// <summary>按添加顺序排列的轨道。</summary>
         public IReadOnlyList<AnimationTrack> Tracks => _tracks;
+
+        [JsonConstructor]
+        private AnimationClip(string? name, float duration, WrapMode wrapMode, List<AnimationTrack>? tracks)
+            : this(name ?? string.Empty)
+        {
+            if (!float.IsFinite(duration) || duration < 0f)
+                throw new InvalidDataException($"Invalid animation clip duration: {duration}.");
+
+            Duration = duration;
+            WrapMode = wrapMode;
+
+            if (tracks is null)
+                return;
+
+            for (int i = 0; i < tracks.Count; i++)
+            {
+                AnimationTrack? track = tracks[i];
+                if (track is null)
+                    throw new InvalidDataException($"Animation clip '{Name}' contains a null track at index {i}.");
+                if (TryGetTrack(track.PropertyId, out _))
+                    throw new InvalidDataException($"Animation clip '{Name}' contains duplicate track for property '{track.PropertyId}'.");
+                _tracks.Add(track);
+            }
+        }
 
         /// <inheritdoc/>
         public void Evaluate(float time, IAnimationSink sink)

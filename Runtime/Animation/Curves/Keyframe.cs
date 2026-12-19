@@ -2,7 +2,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Utils;
+using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Curves
 {
@@ -29,27 +33,40 @@ namespace Apotheosis.Runtime.Animation.Curves
     }
 
     /// <summary>泛型动画曲线关键帧数据。</summary>
-    public readonly struct Keyframe<T> : IEquatable<Keyframe<T>>
+    [JsonModel]
+    public readonly partial struct Keyframe<T> : IEquatable<Keyframe<T>>
     {
         /// <summary>关键帧所在时间戳（有限浮点数）。</summary>
+        [JsonField("t")]
         public float Time { get; }
 
         /// <summary>关键帧取值。</summary>
+        [JsonField("v")]
         public T Value { get; }
 
         /// <summary>从此关键帧过渡到下一关键帧的插值模式。</summary>
+        [JsonField("mode")]
         public CurveInterpolation Interpolation { get; }
 
         /// <summary><see cref="CurveInterpolation.Ease"/> 模式下的缓动曲线类型。</summary>
+        [JsonField("ease", WriteIf = nameof(IsEase))]
         public EaseType Ease { get; }
 
         /// <summary><see cref="CurveInterpolation.Hermite"/> 模式下的入切线斜率。</summary>
+        [JsonField("in", WriteIf = nameof(ShouldWriteInTangent), CustomRead = nameof(ReadTangent))]
         public T InTangent { get; }
 
         /// <summary><see cref="CurveInterpolation.Hermite"/> 模式下的出切线斜率。</summary>
+        [JsonField("out", WriteIf = nameof(IsHermite), CustomRead = nameof(ReadTangent))]
         public T OutTangent { get; }
 
+        private bool IsEase => Interpolation == CurveInterpolation.Ease;
+        private bool IsHermite => Interpolation == CurveInterpolation.Hermite;
+        // 混合插值段（如 Hermite -> Ease）尾帧仍需读取入切线，非默认值时一并写出。
+        private bool ShouldWriteInTangent => Interpolation == CurveInterpolation.Hermite || !EqualityComparer<T>.Default.Equals(InTangent, default!);
+
         /// <summary>构造关键帧。</summary>
+        [JsonConstructor]
         public Keyframe(float time, T value, CurveInterpolation interpolation = CurveInterpolation.Ease, EaseType ease = EaseType.Linear, T inTangent = default!, T outTangent = default!)
         {
             if (!float.IsFinite(time))
@@ -91,5 +108,16 @@ namespace Apotheosis.Runtime.Animation.Curves
 
         public static bool operator ==(Keyframe<T> left, Keyframe<T> right) => left.Equals(right);
         public static bool operator !=(Keyframe<T> left, Keyframe<T> right) => !left.Equals(right);
+
+        private static T ReadTangent(ref Utf8JsonReader reader, IValueCodec<T> codec)
+        {
+            // 四元数导数切线可能为零或非单位长度，必须绕过归一化读取。
+            if (typeof(T) == typeof(Quaternion))
+            {
+                Quaternion raw = JsonPrimitives.ReadQuaternionRaw(ref reader);
+                return Unsafe.As<Quaternion, T>(ref raw);
+            }
+            return codec.Read(ref reader);
+        }
     }
 }

@@ -2,29 +2,36 @@
 
 using System;
 using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Utils;
 
 namespace Apotheosis.Runtime.Animation.Blending
 {
     /// <summary>片段头尾缓入/缓出权重包络与交叉淡化计算工具。</summary>
-    public readonly struct BlendEnvelope : IEquatable<BlendEnvelope>
+    [JsonModel]
+    public readonly partial struct BlendEnvelope : IEquatable<BlendEnvelope>
     {
         /// <summary>无缓入缓出的硬切换包络。</summary>
         public static BlendEnvelope None => default;
 
         /// <summary>片段头部缓入时长。</summary>
+        [JsonField("easeIn")]
         public float EaseInDuration { get; }
 
         /// <summary>片段尾部缓出时长。</summary>
+        [JsonField("easeOut")]
         public float EaseOutDuration { get; }
 
         /// <summary>缓入阶段使用的缓动曲线。</summary>
+        [JsonField("easeInType")]
         public EaseType EaseInType { get; }
 
         /// <summary>缓出阶段使用的缓动曲线。</summary>
+        [JsonField("easeOutType")]
         public EaseType EaseOutType { get; }
 
         /// <summary>构造片段权重包络。</summary>
+        [JsonConstructor]
         public BlendEnvelope(float easeInDuration = 0f, float easeOutDuration = 0f, EaseType easeInType = EaseType.Linear, EaseType easeOutType = EaseType.Linear)
         {
             EaseInDuration = easeInDuration > 0f && float.IsFinite(easeInDuration) ? easeInDuration : 0f;

@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using Apotheosis.Runtime.Foundation.Serialization;
 
 namespace Apotheosis.Runtime.Animation.Timeline
 {
@@ -15,11 +16,36 @@ namespace Apotheosis.Runtime.Animation.Timeline
         public float Duration { get; } = duration;
     }
 
-    /// <summary>可复用的时间轴窗口节点。</summary>
-    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) where TTarget : class
+    /// <summary>可序列化的时间轴窗口非泛型基类。</summary>
+    [JsonPolymorphic]
+    public abstract partial class TimelineWindow(float startTime, float endTime)
     {
-        public float StartTime { get; } = startTime;
-        public float EndTime { get; } = endTime >= startTime ? endTime : throw new ArgumentOutOfRangeException(nameof(endTime));
+        /// <summary>窗口起始时间戳。</summary>
+        [JsonField("start")]
+        public float StartTime { get; } = ValidateStartTime(startTime);
+
+        /// <summary>窗口结束时间戳。</summary>
+        [JsonField("end")]
+        public float EndTime { get; } = ValidateEndTime(startTime, endTime);
+
+        private static float ValidateStartTime(float startTime)
+        {
+            if (!float.IsFinite(startTime))
+                throw new ArgumentOutOfRangeException(nameof(startTime), startTime, "Window start time must be finite.");
+            return startTime;
+        }
+
+        private static float ValidateEndTime(float startTime, float endTime)
+        {
+            if (!float.IsFinite(endTime) || endTime < startTime)
+                throw new ArgumentOutOfRangeException(nameof(endTime), endTime, "Window end time must be finite and greater than or equal to start time.");
+            return endTime;
+        }
+    }
+
+    /// <summary>可复用的时间轴窗口节点。</summary>
+    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) : TimelineWindow(startTime, endTime) where TTarget : class
+    {
         public virtual void OnEnter(TTarget target, in TimelineWindowContext context) { }
         public virtual void OnTick(TTarget target, in TimelineWindowContext context) { }
         public virtual void OnExit(TTarget target, in TimelineWindowContext context) { }

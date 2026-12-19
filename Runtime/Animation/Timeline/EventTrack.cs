@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using Apotheosis.Runtime.Foundation.Serialization;
 
 namespace Apotheosis.Runtime.Animation.Timeline
 {
@@ -11,10 +12,25 @@ namespace Apotheosis.Runtime.Animation.Timeline
         public float Duration { get; } = duration;
     }
 
-    /// <summary>可复用的时间轴事件节点。</summary>
-    public abstract class TimelineEvent<TTarget>(float time) where TTarget : class
+    /// <summary>可序列化的时间轴事件非泛型基类。</summary>
+    [JsonPolymorphic]
+    public abstract partial class TimelineEvent(float time)
     {
-        public float Time { get; } = time;
+        /// <summary>事件触发时间戳。</summary>
+        [JsonField("t")]
+        public float Time { get; } = ValidateTime(time);
+
+        private static float ValidateTime(float time)
+        {
+            if (!float.IsFinite(time))
+                throw new ArgumentOutOfRangeException(nameof(time), time, "Event time must be finite.");
+            return time;
+        }
+    }
+
+    /// <summary>可复用的时间轴事件节点。</summary>
+    public abstract class TimelineEvent<TTarget>(float time) : TimelineEvent(time) where TTarget : class
+    {
         public abstract void Execute(TTarget target, in TimelineEventContext context);
     }
 

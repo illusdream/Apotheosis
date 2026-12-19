@@ -152,9 +152,9 @@ internal sealed class SerializationCodeEmitter
 
     private void EmitAbstractPolymorphicBase(SerializationTypeModel model)
     {
-        string writeMod = model.HasPolymorphicAncestor ? "public abstract override" : "public abstract";
+        string writeMod = model.HasPolymorphicAncestor ? "public override" : "public virtual";
         string readMod = model.HidesBaseReadJson ? "public new static" : "public static";
-        Line($"{writeMod} void WriteJson({WriterType} writer);");
+        Line($"{writeMod} void WriteJson({WriterType} writer) => throw new {NotSupportedExceptionType}($\"Type '{{GetType().FullName}}' must be annotated with [JsonModel] and [JsonDerived] to be serialized.\");");
         Line();
         Open($"{readMod} {model.TargetFullName} ReadJson(ref {ReaderType} reader)");
         Line($"{JsonNs}.JsonPrimitives.EnsureStartToken(ref reader);");
@@ -167,11 +167,11 @@ internal sealed class SerializationCodeEmitter
 
     private void EmitGenericPolymorphicBase(SerializationTypeModel model)
     {
-        string writeMod = model.HasPolymorphicAncestor ? "public abstract override" : "public abstract";
+        string writeMod = model.HasPolymorphicAncestor ? "public override" : "public virtual";
         string readMod = model.HidesBaseReadJson ? "public new static" : "public static";
         string derivedPattern = model.GenericDerivedOpenFullName!;
 
-        Line($"{writeMod} void WriteJson({WriterType} writer);");
+        Line($"{writeMod} void WriteJson({WriterType} writer) => throw new {NotSupportedExceptionType}($\"Type '{{GetType().FullName}}' must be annotated with [JsonModel] and [JsonDerived] to be serialized.\");");
         Line();
         Open($"{readMod} {model.TargetFullName} ReadJson(ref {ReaderType} reader)");
         Line($"{JsonNs}.JsonPrimitives.EnsureStartToken(ref reader);");
@@ -300,6 +300,11 @@ internal sealed class SerializationCodeEmitter
         if (field.CustomWriteKind == CustomWriteKind.Instance)
         {
             Line($"this.@{field.CustomWriteName}(writer);");
+            return;
+        }
+        if (field.CustomWriteKind == CustomWriteKind.InstanceWithCodec)
+        {
+            Line($"this.@{field.CustomWriteName}(writer, {codecParamName});");
             return;
         }
 

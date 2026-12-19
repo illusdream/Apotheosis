@@ -923,6 +923,19 @@ public sealed class SerializationGenerator : IIncrementalGenerator
                 entry.CustomWriteName = method.Name;
                 return;
             }
+
+            if (!method.IsStatic && method.Parameters.Length == 2
+                && method.Parameters[0].RefKind == RefKind.None
+                && method.Parameters[1].RefKind == RefKind.None
+                && IsUtf8JsonWriter(method.Parameters[0].Type)
+                && IsValueCodecOf(method.Parameters[1].Type, singleTypeParam, compilation))
+            {
+                entry.CustomWriteKind = CustomWriteKind.InstanceWithCodec;
+                entry.CustomWriteOwner = method.ContainingType.ToDisplayString(FullFormat);
+                entry.CustomWriteName = method.Name;
+                entry.NeedsCodec = true;
+                return;
+            }
         }
 
         issues.Add(new SerializationIssue(SerializationDiagnostics.InvalidHookMethod, targetType.Name,
@@ -1184,7 +1197,7 @@ public sealed class SerializationGenerator : IIncrementalGenerator
         {
             bool isNullableValue = param.Type is INamedTypeSymbol named
                 && named.OriginalDefinition.SpecialType == SpecialType.System_Nullable_T;
-            return param.Type.IsReferenceType || isNullableValue ? "null" : "default";
+            return param.Type.IsReferenceType || isNullableValue ? "null" : "default!";
         }
 
         if (param.Type.TypeKind == TypeKind.Enum)

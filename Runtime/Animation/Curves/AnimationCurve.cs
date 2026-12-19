@@ -3,21 +3,27 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
+using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Utils;
 
 namespace Apotheosis.Runtime.Animation.Curves
 {
     /// <summary>泛型动画曲线：维护时间戳有序不变式，支持 O(log N) 二分查表与零 GC 求值。</summary>
-    public sealed class AnimationCurve<T> : IAnimationSource<T>
+    [JsonModel]
+    public sealed partial class AnimationCurve<T> : IAnimationSource<T>
     {
+        [JsonField("keys", CustomWrite = nameof(WriteKeys))]
         private Keyframe<T>[] _keys;
         private int _count;
         private readonly ICurveSegmentEvaluator<T> _evaluator;
 
         /// <summary>早于首帧时间时的包裹模式。</summary>
+        [JsonField("preWrap")]
         public WrapMode PreWrapMode { get; set; }
 
         /// <summary>晚于尾帧时间时的包裹模式。</summary>
+        [JsonField("postWrap")]
         public WrapMode PostWrapMode { get; set; }
 
         /// <summary>当前关键帧数量。</summary>
@@ -245,6 +251,21 @@ namespace Apotheosis.Runtime.Animation.Curves
                 default:
                     return time < firstTime ? firstTime : lastTime;
             }
+        }
+
+        [JsonConstructor]
+        private AnimationCurve(WrapMode preWrapMode, WrapMode postWrapMode, Keyframe<T>[]? keys)
+            : this(keys ?? Array.Empty<Keyframe<T>>(), preWrapMode, postWrapMode)
+        {
+        }
+
+        private void WriteKeys(Utf8JsonWriter writer, IValueCodec<T> codec)
+        {
+            // 仅写出有效区间 [0, _count)，避免扩容后的尾随默认槽位泄漏到 JSON。
+            writer.WriteStartArray();
+            for (int i = 0; i < _count; i++)
+                _keys[i].WriteJson(writer, codec);
+            writer.WriteEndArray();
         }
 
         private void EnsureCapacity(int required)
