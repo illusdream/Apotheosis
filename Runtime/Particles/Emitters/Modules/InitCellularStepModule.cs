@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Friflo.Engine.ECS;
@@ -18,12 +19,15 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public CellularStepRule Rule { get; }
 
         /// <summary>单步晶格边长（像素，默认 <c>2.0</c>）。</summary>
+        [DebugMin(0.5f)]
         public float CellSize { get; }
 
         /// <summary>步进帧间隔（以 60Hz 计，默认 <c>2</c> 帧）。</summary>
+        [DebugMin(1)]
         public byte StepInterval { get; }
 
         /// <summary>每次步进保持原地不动的概率（<c>0..1</c>，默认 <c>0.20</c>）。</summary>
+        [DebugRange(0f, 1f)]
         public float StayChance { get; }
 
         /// <summary>是否启用离散 3 档缩阶与轻度细胞闪烁。</summary>

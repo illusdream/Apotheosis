@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -23,9 +24,11 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public MaterialHandle Material { get; }
 
         /// <summary>未缩放时的基准切口像素宽高（默认长轴 84 × 短轴 28，对齐 <c>Projectile_974</c> 水平切口长轴）。</summary>
+        [DebugMin(0f)]
         public Vector2 BaseSize { get; }
 
         /// <summary>起始染色与透明度。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4 StartColor { get; }
 
         /// <summary>外侧放射线 FBM 流动与收缩模式方向（<c>+1</c> 为起点向内吸扯闭合，<c>-1</c> 为落点撑开后向外流动缝合）。</summary>

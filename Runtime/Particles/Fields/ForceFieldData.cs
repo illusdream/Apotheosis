@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Core;
 using Microsoft.Xna.Framework;
 
@@ -70,18 +71,22 @@ namespace Apotheosis.Runtime.Particles.Fields
         public float Strength;
 
         /// <summary>球形/圆形作用半径（像素；<see cref="Shape"/> 为 <see cref="ForceFieldShape.Sphere"/> 且 <c>&lt;= 0</c> 时表示无限范围）。</summary>
+        [DebugMin(0f)]
         public float Radius;
 
         /// <summary>点力场与旋涡中心的最小钳位距离（像素，防止粒子贴近奇异点时速度暴冲）。</summary>
+        [DebugMin(0f)]
         public float MinDistance;
 
         /// <summary>旋涡场附加向心拉力强度（像素/秒²；正值向心收束，负值离心甩出）。</summary>
         public float InwardStrength;
 
         /// <summary>湍流空间频率（弧度/像素，默认约 <c>0.015..0.03</c>）。</summary>
+        [DebugMin(0f)]
         public float Frequency;
 
         /// <summary>矩形/长方体半尺寸（<c>X=半宽, Y=半高, Z=半深</c>；<c>Z &lt;= 0</c> 时沿 Z 轴无限延伸，适配 2D 游戏）。</summary>
+        [DebugMin(0f)]
         public Vector3 BoxHalfExtents;
 
         /// <summary>矩形范围绕 <c>+Z</c> 轴的 2D 旋转弧度（默认 <c>0</c> 为轴对齐矩形）。</summary>

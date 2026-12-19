@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Friflo.Engine.ECS;
@@ -14,6 +15,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticleLife>();
 
         /// <summary>存活时长范围（秒）。</summary>
+        [DebugMin(0f)]
         public FloatRange Lifetime { get; }
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Core;

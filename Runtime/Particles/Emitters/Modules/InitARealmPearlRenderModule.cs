@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -25,15 +26,18 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public MaterialHandle Material { get; }
 
         /// <summary>未缩放时的基准像素宽高（默认 <c>10×10</c>）。</summary>
+        [DebugMin(0f)]
         public Vector2 BaseSize { get; }
 
         /// <summary>允许随机抽取的 2×2 图集形态位掩码。</summary>
         public ARealmGeomShapeMask ShapeMask { get; }
 
         /// <summary>抽到方形时旋转 45° 充当菱形的概率（<c>0..1</c>，默认 <c>0.50</c>）。</summary>
+        [DebugRange(0f, 1f)]
         public float SquareDiamondChance { get; }
 
         /// <summary>起始染色与透明度。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4 StartColor { get; }
 
         /// <summary>同目标内的子图层编号。</summary>

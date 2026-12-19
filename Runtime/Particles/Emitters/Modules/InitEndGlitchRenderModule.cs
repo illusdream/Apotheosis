@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -23,12 +24,15 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public MaterialHandle Material { get; }
 
         /// <summary>未缩放时的基准像素宽高。</summary>
+        [DebugMin(0f)]
         public Vector2 BaseSize { get; }
 
         /// <summary>起始颜色（主要使用 <c>W</c> 通道作为基础透明度，可直接配合 <see cref="InitColorOverLifeModule"/>）。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4 StartColor { get; }
 
         /// <summary>可选起始颜色上界（非空时每个粒子在两色间随机插值）。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4? StartColorMax { get; }
 
         /// <summary>同目标内的子图层编号。</summary>

@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Utils;
@@ -17,9 +18,11 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticleColorOverLife>();
 
         /// <summary>可选固定起始色覆盖（为 <c>null</c> 时自动继承每个粒子当前的 <see cref="ParticleRenderBase.Color"/>）。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4? StartColorOverride { get; }
 
         /// <summary>生命末期 HDR 目标颜色。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4 EndColor { get; }
 
         /// <summary>颜色插值缓动曲线。</summary>

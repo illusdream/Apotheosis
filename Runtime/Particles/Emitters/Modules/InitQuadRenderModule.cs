@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Rendering.Geometry;
@@ -24,12 +25,15 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public MaterialHandle Material { get; }
 
         /// <summary>未缩放时的基准像素宽高。</summary>
+        [DebugMin(0f)]
         public Vector2 BaseSize { get; }
 
         /// <summary>起始 HDR 颜色（固定色或随机下界）。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4 StartColor { get; }
 
         /// <summary>可选起始 HDR 颜色上界（非空时每个粒子在两色间随机插值）。</summary>
+        [DebugField(IsHdrColor = true)]
         public Vector4? StartColorMax { get; }
 
         /// <summary>归一化图集 UV 矩形。</summary>

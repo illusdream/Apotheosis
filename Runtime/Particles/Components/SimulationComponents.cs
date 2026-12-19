@@ -1,5 +1,6 @@
 #nullable enable
 
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Core;
 using Apotheosis.Runtime.Utils;
 using Friflo.Engine.ECS;
@@ -342,6 +343,7 @@ namespace Apotheosis.Runtime.Particles.Components
         public float FrameRate;
 
         /// <summary>固定帧率模式下的帧间隔累积计时器（秒）。</summary>
+        [DebugField(Hidden = true)]
         public float FrameTimer;
 
         // 标记首帧是否已将当前帧格写入 QuadAtlasRenderData.UvRect，避免配合 FillQuadRender 时首帧显示整张大图

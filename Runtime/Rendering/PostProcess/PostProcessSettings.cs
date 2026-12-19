@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using Apotheosis.Runtime.Foundation;
 using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Rendering.PostProcess
@@ -11,12 +12,17 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
         private int _mipCount = 5;
 
         public bool Enabled { get; set; } = true;
+        [DebugMin(0f)]
         public float Intensity { get; set; } = 1.0f;
+        [DebugMin(0.01f), DebugMax(0.99f)]
         public float Scatter { get; set; } = 0.68f;
+        [DebugMin(0.1f)]
         public float ClampMax { get; set; } = 16.0f;
+        [DebugField(UseRgbColor = true)]
         public Color Tint { get; set; } = Color.White;
 
         /// <summary>金字塔降采样级数（自动钳位至 2..6）。</summary>
+        [DebugRange(2, 6)]
         public int MipCount
         {
             get => _mipCount;
@@ -43,7 +49,9 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
     {
         public bool Enabled { get; set; } = true;
         public float Strength { get; set; } = 0.05f;
+        [DebugMin(0f)]
         public float MaxOffset { get; set; } = 0.15f;
+        [DebugMin(0f)]
         public float ChromaticAberration { get; set; } = 0.35f;
 
         /// <summary>当前配置是否会产生可见扭曲偏移。</summary>
@@ -63,10 +71,15 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
     public sealed class ColorAdjustmentsSettings
     {
         public bool Enabled { get; set; } = true;
+        [DebugField(Format = "%.2f EV")]
         public float PostExposure { get; set; }
+        [DebugField(Format = "%.1f")]
         public float Contrast { get; set; }
+        [DebugField(UseRgbColor = true)]
         public Color ColorFilter { get; set; } = Color.White;
+        [DebugField(Format = "%.1f deg")]
         public float HueShift { get; set; }
+        [DebugField(Format = "%.1f")]
         public float Saturation { get; set; }
 
         /// <summary>当前是否处于非默认调色状态（全默认时零开销跳过）。</summary>
@@ -95,8 +108,11 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
         public static readonly Color NeutralGray = new(128, 128, 128, 255);
 
         public bool Enabled { get; set; } = true;
+        [DebugField(UseRgbColor = true)]
         public Color Shadows { get; set; } = NeutralGray;
+        [DebugField(UseRgbColor = true)]
         public Color Highlights { get; set; } = NeutralGray;
+        [DebugField(Format = "%.2f"), DebugMin(-1f), DebugMax(1f)]
         public float Balance { get; set; }
 
         /// <summary>当前是否处于非中性分离色调状态（暗亮 RGB 均为中性灰 128 时零开销跳过）。</summary>

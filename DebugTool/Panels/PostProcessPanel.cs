@@ -2,14 +2,14 @@
 #nullable enable
 
 using System;
+using System.Numerics;
 using Apotheosis.DebugTool.Core;
+using Apotheosis.DebugTool.Inspector;
 using Apotheosis.DebugTool.Theme;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.PostProcess;
 using Hexa.NET.ImGui;
 using Terraria.ModLoader;
-using SysVec3 = System.Numerics.Vector3;
-using XnaColor = Microsoft.Xna.Framework.Color;
 
 namespace Apotheosis.DebugTool.Panels
 {
@@ -17,6 +17,8 @@ namespace Apotheosis.DebugTool.Panels
     [NoJIT]
     internal sealed class PostProcessPanel : IDebugPanel
     {
+        private static readonly Func<string, bool> HideEnabledFilter = static name => name != nameof(BloomSettings.Enabled);
+
         public string Id => "post_process";
         public string DisplayName => "后处理";
         public int Order => 15;
@@ -50,98 +52,73 @@ namespace Apotheosis.DebugTool.Panels
                 pp.ResetAllSettings();
 
             // 1. Selective Pyramid Bloom
-            CyberpunkWidgets.SectionHeader("1_SELECTIVE_BLOOM", pp.Bloom.Enabled ? "ON" : "OFF");
-            bool bloomEnabled = pp.Bloom.Enabled;
-            if (ImGui.Checkbox("启用 Bloom##BloomEn", ref bloomEnabled)) pp.Bloom.Enabled = bloomEnabled;
-            ImGui.SameLine();
-            if (ImGui.SmallButton("重置##BloomRst")) pp.Bloom.Reset();
-
-            float bloomIntensity = pp.Bloom.Intensity;
-            if (ImGui.SliderFloat("强度 (Intensity)", ref bloomIntensity, 0f, 4f, "%.2f")) pp.Bloom.Intensity = bloomIntensity;
-
-            float bloomScatter = pp.Bloom.Scatter;
-            if (ImGui.SliderFloat("扩散 (Scatter)", ref bloomScatter, 0.05f, 0.98f, "%.2f")) pp.Bloom.Scatter = bloomScatter;
-
-            int mipCount = pp.Bloom.MipCount;
-            if (ImGui.SliderInt("金字塔级数 (Mips)", ref mipCount, 2, 6)) pp.Bloom.MipCount = mipCount;
-
-            float clampMax = pp.Bloom.ClampMax;
-            if (ImGui.SliderFloat("HDR 钳位上限", ref clampMax, 1f, 32f, "%.1f")) pp.Bloom.ClampMax = clampMax;
-
-            SysVec3 bloomTint = ToVec3(pp.Bloom.Tint);
-            if (ImGui.ColorEdit3("光晕染色 (Tint)", ref bloomTint)) pp.Bloom.Tint = ToXnaColor(bloomTint);
+            (string bloomBadge, Vector4 bloomBadgeColor) = ResolveBadge(pp.Bloom.Enabled, pp.Bloom.IsEffective, stats.BloomExecuted, "IDLE", CyberpunkTheme.AcidYellow);
+            if (DrawSettingsGroup("1_SELECTIVE_BLOOM", "bloom", pp.Bloom, pp.Bloom.Enabled, "启用 Bloom", bloomBadge, bloomBadgeColor, pp.Bloom.Reset, out bool nextBloomEnabled))
+                pp.Bloom.Enabled = nextBloomEnabled;
 
             // 2. Distortion
-            string distortionStatus = "UNSUPPORTED";
-            if (pp.IsDistortionSupported)
-                distortionStatus = pp.Distortion.Enabled ? "ON" : "OFF";
-            CyberpunkWidgets.SectionHeader("2_DISTORTION_FP16", distortionStatus);
-            if (!pp.IsDistortionSupported)
+            (string distortBadge, Vector4 distortBadgeColor) = ResolveBadge(pp.Distortion.Enabled, pp.Distortion.IsEffective, stats.DistortionExecuted,
+                "IDLE", CyberpunkTheme.AcidYellow, pp.IsDistortionSupported);
+            if (DrawSettingsGroup("2_DISTORTION_FP16", "distortion", pp.Distortion, pp.Distortion.Enabled, "启用扭曲", distortBadge, distortBadgeColor, pp.Distortion.Reset, out bool nextDistortEnabled,
+                !pp.IsDistortionSupported ? "当前显卡不支持有符号浮点 RT，扭曲通道已自动禁用。" : null))
+                pp.Distortion.Enabled = nextDistortEnabled;
+
+            // 3. Color Adjustments
+            (string colorBadge, Vector4 colorBadgeColor) = ResolveBadge(pp.ColorAdjustments.Enabled, pp.ColorAdjustments.IsActive, stats.ColorAdjustmentsExecuted, "NEUTRAL", CyberpunkTheme.TextMuted);
+            if (DrawSettingsGroup("3_COLOR_ADJUSTMENTS", "color_adj", pp.ColorAdjustments, pp.ColorAdjustments.Enabled, "启用颜色调整", colorBadge, colorBadgeColor, pp.ColorAdjustments.Reset,
+                out bool nextColorEnabled))
+                pp.ColorAdjustments.Enabled = nextColorEnabled;
+
+            // 4. Split Toning
+            (string splitBadge, Vector4 splitBadgeColor) = ResolveBadge(pp.SplitToning.Enabled, pp.SplitToning.IsActive, stats.SplitToningExecuted, "NEUTRAL", CyberpunkTheme.TextMuted);
+            if (DrawSettingsGroup("4_SPLIT_TONING", "split_toning", pp.SplitToning, pp.SplitToning.Enabled, "启用分离色调", splitBadge, splitBadgeColor, pp.SplitToning.Reset, out bool nextSplitEnabled))
+                pp.SplitToning.Enabled = nextSplitEnabled;
+        }
+
+        private static (string Text, Vector4 Color) ResolveBadge(bool enabled, bool isConfiguredActive, bool executedLastFrame, string standbyLabel, Vector4 standbyColor, bool supported = true)
+        {
+            if (!supported)
+                return ("UNSUPPORTED", CyberpunkTheme.NeonMagenta);
+            if (!enabled)
+                return ("OFF", CyberpunkTheme.TextMuted);
+            if (executedLastFrame)
+                return ("ACTIVE", CyberpunkTheme.NeonGreen);
+            if (isConfiguredActive)
+                return ("IDLE", CyberpunkTheme.AcidYellow);
+            return (standbyLabel, standbyColor);
+        }
+
+        private static bool DrawSettingsGroup(string header, string groupId, object settings, bool enabled, string enableLabel,
+            string badgeText, Vector4 badgeColor, Action onReset, out bool nextEnabled, string? warningText = null)
+        {
+            CyberpunkWidgets.SectionHeader(header, badgeText);
+            if (!string.IsNullOrEmpty(warningText))
             {
                 ImGui.PushStyleColor(ImGuiCol.Text, CyberpunkTheme.TextMuted);
-                ImGui.TextUnformatted("当前显卡不支持有符号浮点 RT，扭曲通道已自动禁用。");
+                ImGui.TextUnformatted(warningText);
                 ImGui.PopStyleColor();
             }
 
-            bool distortEnabled = pp.Distortion.Enabled;
-            if (ImGui.Checkbox("启用扭曲##DistEn", ref distortEnabled)) pp.Distortion.Enabled = distortEnabled;
-            ImGui.SameLine();
-            if (ImGui.SmallButton("重置##DistRst")) pp.Distortion.Reset();
+            nextEnabled = enabled;
+            bool enabledChanged = ImGui.Checkbox($"{enableLabel}##{groupId}_en", ref nextEnabled);
+            ImGui.SameLine(0f, 8f);
+            CyberpunkWidgets.StatusBadge(badgeText, badgeColor);
+            ImGui.SameLine(0f, 8f);
+            if (ImGui.SmallButton($"重置##{groupId}_rst"))
+            {
+                onReset();
+                // 重置后避免外层用旧的勾选状态覆盖 Reset 写回的默认 Enabled。
+                enabledChanged = false;
+            }
 
-            float distStrength = pp.Distortion.Strength;
-            if (ImGui.SliderFloat("扭曲强度 (Strength)", ref distStrength, -0.25f, 0.25f, "%.3f")) pp.Distortion.Strength = distStrength;
+            if (ImGuiInspector.BeginPropertyTable($"##{groupId}_tbl"))
+            {
+                ImGuiInspector.DrawObject(settings, HideEnabledFilter, idPrefix: groupId);
+                ImGuiInspector.EndPropertyTable();
+            }
 
-            float distMax = pp.Distortion.MaxOffset;
-            if (ImGui.SliderFloat("最大偏移钳位", ref distMax, 0f, 0.35f, "%.3f")) pp.Distortion.MaxOffset = distMax;
-
-            float distChroma = pp.Distortion.ChromaticAberration;
-            if (ImGui.SliderFloat("局部色散 (Chromatic)", ref distChroma, 0f, 2f, "%.2f")) pp.Distortion.ChromaticAberration = distChroma;
-
-            // 3. Color Adjustments
-            CyberpunkWidgets.SectionHeader("3_COLOR_ADJUSTMENTS", pp.ColorAdjustments.IsActive ? "ACTIVE" : "NEUTRAL");
-            bool colorEnabled = pp.ColorAdjustments.Enabled;
-            if (ImGui.Checkbox("启用颜色调整##ColEn", ref colorEnabled)) pp.ColorAdjustments.Enabled = colorEnabled;
-            ImGui.SameLine();
-            if (ImGui.SmallButton("重置##ColRst")) pp.ColorAdjustments.Reset();
-
-            float exposure = pp.ColorAdjustments.PostExposure;
-            if (ImGui.SliderFloat("曝光 (Exposure EV)", ref exposure, -4f, 4f, "%.2f")) pp.ColorAdjustments.PostExposure = exposure;
-
-            float contrast = pp.ColorAdjustments.Contrast;
-            if (ImGui.SliderFloat("对比度 (Contrast)", ref contrast, -100f, 100f, "%.0f")) pp.ColorAdjustments.Contrast = contrast;
-
-            float saturation = pp.ColorAdjustments.Saturation;
-            if (ImGui.SliderFloat("饱和度 (Saturation)", ref saturation, -100f, 100f, "%.0f")) pp.ColorAdjustments.Saturation = saturation;
-
-            float hueShift = pp.ColorAdjustments.HueShift;
-            if (ImGui.SliderFloat("色相偏移 (Hue)", ref hueShift, -180f, 180f, "%.0f")) pp.ColorAdjustments.HueShift = hueShift;
-
-            SysVec3 colorFilter = ToVec3(pp.ColorAdjustments.ColorFilter);
-            if (ImGui.ColorEdit3("滤镜染色 (Filter)", ref colorFilter)) pp.ColorAdjustments.ColorFilter = ToXnaColor(colorFilter);
-
-            // 4. Split Toning
-            CyberpunkWidgets.SectionHeader("4_SPLIT_TONING", pp.SplitToning.IsActive ? "ACTIVE" : "NEUTRAL");
-            bool splitEnabled = pp.SplitToning.Enabled;
-            if (ImGui.Checkbox("启用分离色调##SplitEn", ref splitEnabled)) pp.SplitToning.Enabled = splitEnabled;
-            ImGui.SameLine();
-            if (ImGui.SmallButton("重置##SplitRst")) pp.SplitToning.Reset();
-
-            SysVec3 shadows = ToVec3(pp.SplitToning.Shadows);
-            if (ImGui.ColorEdit3("暗部色调 (Shadows)", ref shadows)) pp.SplitToning.Shadows = ToXnaColor(shadows);
-
-            SysVec3 highlights = ToVec3(pp.SplitToning.Highlights);
-            if (ImGui.ColorEdit3("亮部色调 (Highlights)", ref highlights)) pp.SplitToning.Highlights = ToXnaColor(highlights);
-
-            float balance = pp.SplitToning.Balance;
-            if (ImGui.SliderFloat("暗亮平衡 (Balance)", ref balance, -1f, 1f, "%.2f")) pp.SplitToning.Balance = balance;
+            return enabledChanged;
         }
-
-        private static SysVec3 ToVec3(XnaColor c) => new(c.R / 255f, c.G / 255f, c.B / 255f);
-
-        private static XnaColor ToXnaColor(SysVec3 v)
-            => new((byte)Math.Clamp((int)MathF.Round(v.X * 255f), 0, 255),
-                   (byte)Math.Clamp((int)MathF.Round(v.Y * 255f), 0, 255),
-                   (byte)Math.Clamp((int)MathF.Round(v.Z * 255f), 0, 255), 255);
     }
 }
 #endif
