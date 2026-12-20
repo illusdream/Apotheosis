@@ -138,6 +138,14 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             ValueBinding.Create<VanillaPlayerRig, int>(PropBodyFrame, static r => r._bodyFrame, static (r, v) => r._bodyFrame = v);
         private static readonly ValueBinding<VanillaPlayerRig, int> DirectionBinding =
             ValueBinding.Create<VanillaPlayerRig, int>(PropDirection, static r => r._direction, static (r, v) => r._direction = v);
+        private static readonly IPropertyBinding[] AllDiscreteBindings =
+        [
+            FrontArmStretchBinding,
+            BackArmStretchBinding,
+            LegFrameBinding,
+            BodyFrameBinding,
+            DirectionBinding,
+        ];
 
         private Player.CompositeArmStretchAmount _frontArmStretch = Player.CompositeArmStretchAmount.Full;
         private Player.CompositeArmStretchAmount _backArmStretch = Player.CompositeArmStretchAmount.Full;
@@ -213,7 +221,11 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
 #pragma warning disable CA2255
         [ModuleInitializer]
 #pragma warning restore CA2255
-        internal static void RegisterCodecsOnModuleInit() => EnsureCodecsRegistered();
+        internal static void RegisterCodecsOnModuleInit()
+        {
+            EnsureCodecsRegistered();
+            PropertyBindingRegistry.RegisterType(typeof(VanillaPlayerRig), AllDiscreteBindings);
+        }
 
         /// <summary>将骨架通道与离散控制通道绑定到指定动画运行时。</summary>
         public void BindTo(AnimationRuntime runtime, string? propertyPrefix = null)

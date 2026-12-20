@@ -11,6 +11,70 @@ namespace Apotheosis.Runtime.Foundation.Binding
     {
         private static readonly Dictionary<Type, OrderedDictionary<string, IPropertyBinding>> ByType = new();
 
+        [ThreadStatic]
+        private static BindingCapabilityVisitor? _capabilityVisitor;
+
+        /// <summary>返回当前已注册的全部宿主类型快照。</summary>
+        public static Type[] GetRegisteredTypes()
+        {
+            if (ByType.Count == 0)
+                return Array.Empty<Type>();
+
+            Type[] types = new Type[ByType.Count];
+            ByType.Keys.CopyTo(types, 0);
+            return types;
+        }
+
+        /// <summary>沿继承链收集目标类型的全部绑定，同标识以最派生类优先去重并保持注册顺序。</summary>
+        public static IReadOnlyList<IPropertyBinding> GetAllBindings(Type targetType)
+        {
+            ArgumentNullException.ThrowIfNull(targetType);
+
+            List<IPropertyBinding>? results = null;
+            HashSet<string>? seen = null;
+            for (Type? current = targetType; current is not null; current = current.BaseType)
+            {
+                if (!ByType.TryGetValue(current, out OrderedDictionary<string, IPropertyBinding>? entries) || entries.Count == 0)
+                    continue;
+
+                if (results is null)
+                {
+                    results = new List<IPropertyBinding>(entries.Count);
+                    foreach (IPropertyBinding binding in entries.Values)
+                        results.Add(binding);
+                    continue;
+                }
+
+                // 跨多层继承合并时才分配去重集合，单层类型路径避免多余开销。
+                if (seen is null)
+                {
+                    seen = new HashSet<string>(results.Count + entries.Count, StringComparer.Ordinal);
+                    for (int i = 0; i < results.Count; i++)
+                        seen.Add(results[i].PropertyId);
+                }
+
+                foreach (IPropertyBinding binding in entries.Values)
+                {
+                    if (seen.Add(binding.PropertyId))
+                        results.Add(binding);
+                }
+            }
+
+            return results is null ? Array.Empty<IPropertyBinding>() : results;
+        }
+
+        /// <summary>无反射探测指定属性绑定的可读与可写能力。</summary>
+        public static void GetBindingCapabilities(IPropertyBinding binding, out bool canRead, out bool canWrite)
+        {
+            ArgumentNullException.ThrowIfNull(binding);
+
+            BindingCapabilityVisitor visitor = _capabilityVisitor ??= new BindingCapabilityVisitor();
+            visitor.Reset();
+            binding.Accept(visitor);
+            canRead = visitor.CanRead;
+            canWrite = visitor.CanWrite;
+        }
+
         /// <summary>合并同一类型的绑定，重复标识由后注册的绑定原位覆盖。</summary>
         public static void RegisterType(Type targetType, IReadOnlyList<IPropertyBinding> bindings)
         {
@@ -81,6 +145,24 @@ namespace Apotheosis.Runtime.Foundation.Binding
             TryGetBinding(typeof(TTarget), propertyId, out IPropertyBinding? entry);
             writer = entry as IValueWriter<TTarget, TValue>;
             return writer is not null;
+        }
+
+        private sealed class BindingCapabilityVisitor : IPropertyBindingVisitor
+        {
+            public bool CanRead;
+            public bool CanWrite;
+
+            public void Reset()
+            {
+                CanRead = false;
+                CanWrite = false;
+            }
+
+            public void Visit<TTarget, TValue>(IValueReader<TTarget, TValue>? reader, IValueWriter<TTarget, TValue>? writer)
+            {
+                CanRead |= reader is not null;
+                CanWrite |= writer is not null;
+            }
         }
     }
 }

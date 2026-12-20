@@ -27,17 +27,28 @@ namespace Apotheosis.Runtime.Foundation.Serialization
     /// <summary>多态基类反序列化委托。</summary>
     public delegate TBase JsonPolymorphicReadDelegate<out TBase>(ref Utf8JsonReader reader);
 
+    /// <summary>多态注册表中的单个派生类型元数据条目。</summary>
+    public readonly record struct JsonPolymorphicEntry(string TypeId, Type DerivedType);
+
     /// <summary>按多态基类维护的线程安全派生读取器注册表。</summary>
     public static class JsonPolymorphicRegistry<TBase> where TBase : class
     {
         private static readonly object SyncLock = new();
         private static readonly Dictionary<string, JsonPolymorphicReadDelegate<TBase>> Readers = new(StringComparer.Ordinal);
+        private static readonly OrderedDictionary<string, JsonPolymorphicEntry> Entries = new(StringComparer.Ordinal);
 
         /// <summary>注册指定类型标识对应的派生读取器。</summary>
         public static void Register(string typeId, JsonPolymorphicReadDelegate<TBase> reader)
+            => Register(typeId, typeof(TBase), reader);
+
+        /// <summary>注册指定类型标识对应的派生类型与反序列化读取器。</summary>
+        public static void Register(string typeId, Type derivedType, JsonPolymorphicReadDelegate<TBase> reader)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(typeId);
+            ArgumentNullException.ThrowIfNull(derivedType);
             ArgumentNullException.ThrowIfNull(reader);
+            if (!typeof(TBase).IsAssignableFrom(derivedType))
+                throw new ArgumentException($"Derived type '{derivedType.FullName}' is not assignable to '{typeof(TBase).FullName}'.", nameof(derivedType));
 
             lock (SyncLock)
             {
@@ -49,6 +60,9 @@ namespace Apotheosis.Runtime.Foundation.Serialization
                 }
 
                 Readers[typeId] = reader;
+                // 若已有更精确的派生类型且本次来自旧版 2 参重载重复注册，保留原有精确派生类型。
+                if (!Entries.TryGetValue(typeId, out JsonPolymorphicEntry existingEntry) || derivedType != typeof(TBase) || existingEntry.DerivedType == typeof(TBase))
+                    Entries[typeId] = new JsonPolymorphicEntry(typeId, derivedType);
             }
         }
 
@@ -58,6 +72,20 @@ namespace Apotheosis.Runtime.Foundation.Serialization
             ArgumentNullException.ThrowIfNull(typeId);
             lock (SyncLock)
                 return Readers.TryGetValue(typeId, out reader);
+        }
+
+        /// <summary>返回当前已注册的全部多态派生条目快照。</summary>
+        public static JsonPolymorphicEntry[] GetRegisteredEntries()
+        {
+            lock (SyncLock)
+            {
+                if (Entries.Count == 0)
+                    return Array.Empty<JsonPolymorphicEntry>();
+
+                JsonPolymorphicEntry[] snapshot = new JsonPolymorphicEntry[Entries.Count];
+                Entries.Values.CopyTo(snapshot, 0);
+                return snapshot;
+            }
         }
     }
 

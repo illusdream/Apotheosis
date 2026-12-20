@@ -71,6 +71,7 @@ internal sealed class SerializationCodeEmitter
             {
                 string reg = $"{JsonNs}.JsonPolymorphicRegistry<{baseRef.FullName}>.Register("
                     + $"{SymbolDisplay.FormatLiteral(model.DerivedTypeId!, true)}, "
+                    + $"typeof({model.TargetFullName}), "
                     + $"static (ref {ReaderType} reader) => {model.TargetFullName}.ReadJson(ref reader));";
                 selfRegs.Add(reg);
             }
@@ -127,6 +128,7 @@ internal sealed class SerializationCodeEmitter
                 {
                     emitter.Line($"{JsonNs}.JsonPolymorphicRegistry<{baseRef.FullName}>.Register("
                         + $"{SymbolDisplay.FormatLiteral(entry.DerivedTypeId, true)}, "
+                        + $"typeof({entry.TargetFullName}), "
                         + $"static (ref {ReaderType} reader) => {entry.TargetFullName}.ReadJson(ref reader));");
                 }
             }
