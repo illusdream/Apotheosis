@@ -5,9 +5,11 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using Apotheosis.DebugTool.Gizmos;
 using Apotheosis.DebugTool.Handles;
 using Apotheosis.DebugTool.Layout;
+using Apotheosis.DebugTool.LiveLink;
 using Apotheosis.DebugTool.Renderer;
 using Apotheosis.DebugTool.Theme;
 using Apotheosis.Runtime.Foundation.Diagnostics;
@@ -34,6 +36,7 @@ namespace Apotheosis.DebugTool.Core
         private static bool _gpuInitialized;
         private static bool _initFailed;
         private static bool _weShowedSystemCursor;
+        private static bool _liveLinkEnabled;
         private static int _mainThreadId;
 
         private static nint _imGuiContextHandle;
@@ -48,6 +51,7 @@ namespace Apotheosis.DebugTool.Core
 
         public static DebugThemeSettings Settings { get; } = new();
         public static GizmoSettings GizmoSettings { get; } = new();
+        public static LiveLinkServer LiveLink { get; } = new();
         public static bool IsVisible { get; set; }
         public static bool IsGizmoOverlayActive => GizmoSettings.Enabled && !Main.gameMenu && !Main.mapFullscreen && !Main.inFancyUI;
         public static FnaImGuiRenderer? Renderer => _renderer;
@@ -77,6 +81,7 @@ namespace Apotheosis.DebugTool.Core
             _handleContext = new DebugHandleContext();
             DebugGizmos.AttachSink(_gizmoBuffer);
             _frameTimer = Stopwatch.StartNew();
+            Volatile.Write(ref _liveLinkEnabled, false);
 
             if (!_hooksInstalled)
             {
@@ -87,6 +92,11 @@ namespace Apotheosis.DebugTool.Core
                 InstallCursorVisibilityHooks();
                 _hooksInstalled = true;
             }
+
+            // 所有主线程钩子成功安装后再解除封锁并启动 Live Link，避免初始化失败残留后台线程。
+            LiveLink.Unseal();
+            Volatile.Write(ref _liveLinkEnabled, true);
+            LiveLink.Start();
         }
 
         public static void OnPostUpdateInput()
@@ -99,6 +109,7 @@ namespace Apotheosis.DebugTool.Core
 
         public static void OnWorldUnload()
         {
+            LiveLink.NotifyWorldUnload();
             _gizmoBuffer?.ClearWorldTransient();
             _handleContext?.Reset();
             _input?.SetExternalMouseCapture(false);
@@ -120,6 +131,28 @@ namespace Apotheosis.DebugTool.Core
         public static void Shutdown()
         {
             IsVisible = false;
+            Volatile.Write(ref _liveLinkEnabled, false);
+            LiveLink.SealAndStop();
+
+            void CleanupLiveLinkOnMainThread()
+            {
+                try
+                {
+                    LiveLink.CleanupSessionOnMainThread();
+                    LiveLinkTargets.Clear();
+                }
+                catch (Exception ex)
+                {
+                    _logger?.Warn($"[Apotheosis.DebugTool] LiveLink cleanup warning: {ex.Message}");
+                }
+            }
+
+            if (_mainThreadId != 0 && Environment.CurrentManagedThreadId == _mainThreadId)
+                CleanupLiveLinkOnMainThread();
+            else if (Main.instance is not null)
+                Main.QueueMainThreadAction(CleanupLiveLinkOnMainThread);
+            else
+                CleanupLiveLinkOnMainThread();
 
             if (_gizmoBuffer is not null)
             {
@@ -187,9 +220,14 @@ namespace Apotheosis.DebugTool.Core
 
         private static void Hook_DoUpdate(On_Main.orig_DoUpdate orig, Main self, ref GameTime gameTime)
         {
+            _mainThreadId = Environment.CurrentManagedThreadId;
+
             float dt = (float)gameTime.ElapsedGameTime.TotalSeconds;
             if (dt <= 0f || dt > 0.25f)
                 dt = 1f / 60f;
+
+            if (Volatile.Read(ref _liveLinkEnabled))
+                LiveLink.PumpMainThread(dt);
 
             if (!_initFailed && _input is not null)
             {
