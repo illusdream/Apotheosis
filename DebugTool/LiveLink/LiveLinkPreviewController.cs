@@ -30,6 +30,8 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>时间轴预览模式标识。</summary>
         public const string ModeTimeline = "timeline";
 
+        private const int MaxLoopRangeCrossingsPerTick = 1024;
+
         private AnimationRuntime? _animRuntime;
         private AnimationLayer? _savedAnimLayer;
         private ClipBlendMode _savedAnimBlendMode;
@@ -44,6 +46,13 @@ namespace Apotheosis.DebugTool.LiveLink
         private TimelineRuntime? _timelineRuntime;
         private List<AnimationRuntime>? _timelineAnimRuntimes;
         private readonly HashSet<string> _timelineTargetIds = new(StringComparer.Ordinal);
+        private float _timelineDuration;
+        private double _timelineLoopTime;
+
+        private float _speed = 1f;
+        private bool _hasLoopRange;
+        private float _loopStart;
+        private float _loopEnd;
 
         /// <summary>当前是否存在活跃预览会话。</summary>
         public bool IsPreviewing => ActiveMode != ModeNone;
@@ -60,6 +69,18 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>当前预览是否处于自动播放状态。</summary>
         public bool IsPlaying { get; private set; }
 
+        /// <summary>当前预览播放倍率。</summary>
+        public float Speed => _speed;
+
+        /// <summary>当前是否启用自定义区间循环。</summary>
+        public bool HasLoopRange => _hasLoopRange;
+
+        /// <summary>自定义区间循环起始时间（秒）。</summary>
+        public float LoopStart => _loopStart;
+
+        /// <summary>自定义区间循环结束时间（秒）。</summary>
+        public float LoopEnd => _loopEnd;
+
         /// <summary>最近一次预览异常摘要。</summary>
         public string? LastError { get; private set; }
 
@@ -68,13 +89,17 @@ namespace Apotheosis.DebugTool.LiveLink
             => !string.IsNullOrWhiteSpace(targetId) && ActiveMode == ModeTimeline && _timelineRuntime is not null && _timelineTargetIds.Contains(targetId);
 
         /// <summary>在指定动画运行时的高优先级预览层上启动实时 <c>.anim</c> 预览。</summary>
-        public void StartAnimPreview(string targetId, AnimationRuntime runtime, string animJson, float time, bool playing, int layerIndex = DefaultPreviewLayer)
+        public void StartAnimPreview(string targetId, AnimationRuntime runtime, string animJson, float time, bool playing,
+            int layerIndex = DefaultPreviewLayer, float speed = 1f, float? loopStart = null, float? loopEnd = null)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(targetId);
             ArgumentNullException.ThrowIfNull(runtime);
             ArgumentException.ThrowIfNullOrWhiteSpace(animJson);
             if (!float.IsFinite(time))
                 throw new InvalidDataException($"Invalid preview time: {time}.");
+
+            ValidateSpeed(speed);
+            bool hasLoopRange = ValidateLoopRange(loopStart, loopEnd, out float validLoopStart, out float validLoopEnd);
 
             // 先完成反序列化校验，再停止旧预览，避免损坏载荷中断已有会话。
             AnimationClip clip = JsonSerialization.FromJson<AnimationClip>(animJson);
@@ -86,9 +111,19 @@ namespace Apotheosis.DebugTool.LiveLink
             {
                 float duration = clip.Duration;
                 WrapMode wrapMode = clip.WrapMode;
-                float foldedTime = FoldAnimTime(time, duration, wrapMode);
+                bool isPlaying = duration > 0f && playing;
                 // 零时长单帧静态 Pose 需给予正长度采样窗口，避免 BlendEnvelope 因时长 <= 0 返回零权重。
                 float sampleWindowDuration = duration > 0f ? duration : 1f;
+
+                _animDuration = duration;
+                _animWrapMode = wrapMode;
+                _speed = speed;
+                _hasLoopRange = hasLoopRange;
+                _loopStart = validLoopStart;
+                _loopEnd = validLoopEnd;
+                IsPlaying = isPlaying;
+
+                ResolveAnimPreviewTimes(time, out float sampleTime, out float displayTime, out double rawTime);
 
                 TimelineAnimationClip previewClip = new(clip)
                 {
@@ -98,7 +133,7 @@ namespace Apotheosis.DebugTool.LiveLink
                 };
                 TimelineAnimationInput input = new([previewClip])
                 {
-                    Cursor = foldedTime,
+                    Cursor = sampleTime,
                 };
 
                 AnimationLayer layer = runtime.Mixer.GetLayer(layerIndex);
@@ -113,15 +148,12 @@ namespace Apotheosis.DebugTool.LiveLink
 
                 _animRuntime = runtime;
                 _animInput = input;
-                _animDuration = duration;
-                _animWrapMode = wrapMode;
-                _animRawTime = ResolveRawAnimTime(time, duration, wrapMode, foldedTime);
+                _animRawTime = rawTime;
                 _animState = layer.Play(input, fadeIn: 0f, duration: float.PositiveInfinity, wrapMode: WrapMode.Clamp, fadeOut: 0f, ease: EaseType.Linear, transition: TransitionMode.CrossFade);
 
                 ActiveMode = ModeAnim;
                 ActiveTargetId = targetId;
-                CurrentTime = foldedTime;
-                IsPlaying = duration > 0f && playing;
+                CurrentTime = displayTime;
 
                 // 立即求值写回，确保暂停拖帧与无头环境也能即时反映目标属性变化。
                 runtime.Evaluate();
@@ -136,12 +168,15 @@ namespace Apotheosis.DebugTool.LiveLink
 
         /// <summary>编译并启动实时 <c>.timeline</c> 预览，支持内联未落盘 <c>.anim</c> 与多目标同步驱动。</summary>
         public void StartTimelinePreview(string timelineJson, Dictionary<string, string>? slotTargetMap, Dictionary<string, string>? inlineAnimJsons,
-            float time, bool playing, Func<string, LiveLinkTargetResolution?> targetResolver)
+            float time, bool playing, Func<string, LiveLinkTargetResolution?> targetResolver, float speed = 1f, float? loopStart = null, float? loopEnd = null)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(timelineJson);
             ArgumentNullException.ThrowIfNull(targetResolver);
             if (!float.IsFinite(time))
                 throw new InvalidDataException($"Invalid preview time: {time}.");
+
+            ValidateSpeed(speed);
+            bool hasLoopRange = ValidateLoopRange(loopStart, loopEnd, out float validLoopStart, out float validLoopEnd);
 
             TimelineData data = JsonSerialization.FromJson<TimelineData>(timelineJson);
             TimelineCompiler compiler = new();
@@ -204,17 +239,17 @@ namespace Apotheosis.DebugTool.LiveLink
                 foreach (string targetId in boundTargetIds)
                     _timelineTargetIds.Add(targetId);
 
+                _timelineDuration = asset.Duration;
+                _speed = speed;
+                _hasLoopRange = hasLoopRange;
+                _loopStart = validLoopStart;
+                _loopEnd = validLoopEnd;
+
                 ActiveMode = ModeTimeline;
                 ActiveTargetId = !string.IsNullOrWhiteSpace(data.Name) ? data.Name : string.Join(", ", resolvedBySlot.Keys);
-                IsPlaying = playing;
+                IsPlaying = (hasLoopRange || _timelineDuration > 0f) && playing;
 
-                if (playing)
-                    runtime.Play(time);
-                else
-                    runtime.EvaluateAt(time);
-
-                CurrentTime = runtime.Time;
-                EvaluateTimelineAnimRuntimes();
+                ApplyTimelineState(runtime, time);
             }
             catch (Exception ex)
             {
@@ -224,45 +259,61 @@ namespace Apotheosis.DebugTool.LiveLink
             }
         }
 
-        /// <summary>热更新当前预览播放头时间与可选播放状态，无需重发载荷。</summary>
-        public void SetPreviewTime(float time, bool? playing = null)
+        /// <summary>热更新当前预览播放头时间、可选播放状态、播放倍率与自定义区间循环，无需重发载荷。</summary>
+        public void SetPreviewTime(float time, bool? playing = null, float? speed = null, bool? loopRangeEnabled = null, float loopStart = 0f, float loopEnd = 0f)
         {
             if (!IsPreviewing)
                 throw new InvalidOperationException("No active LiveLink preview session.");
             if (!float.IsFinite(time))
                 throw new InvalidDataException($"Invalid preview time: {time}.");
 
+            if (speed.HasValue)
+                ValidateSpeed(speed.Value);
+
+            float validLoopStart = 0f;
+            float validLoopEnd = 0f;
+            if (loopRangeEnabled == true)
+                ValidateLoopRange(loopStart, loopEnd, out validLoopStart, out validLoopEnd);
+
             try
             {
-                if (playing.HasValue)
-                    IsPlaying = ActiveMode == ModeAnim && _animDuration <= 0f ? false : playing.Value;
+                if (speed.HasValue)
+                    _speed = speed.Value;
+
+                if (loopRangeEnabled.HasValue)
+                {
+                    if (loopRangeEnabled.Value)
+                    {
+                        _hasLoopRange = true;
+                        _loopStart = validLoopStart;
+                        _loopEnd = validLoopEnd;
+                    }
+                    else
+                    {
+                        _hasLoopRange = false;
+                        _loopStart = 0f;
+                        _loopEnd = 0f;
+                    }
+                }
+
+                bool targetPlaying = playing ?? IsPlaying;
+                if (ActiveMode == ModeAnim)
+                    IsPlaying = _animDuration > 0f && targetPlaying;
+                else if (ActiveMode == ModeTimeline)
+                    IsPlaying = (_hasLoopRange || _timelineDuration > 0f) && targetPlaying;
 
                 if (ActiveMode == ModeAnim && _animInput is not null && _animRuntime is not null)
                 {
-                    float foldedTime = FoldAnimTime(time, _animDuration, _animWrapMode);
-                    _animRawTime = ResolveRawAnimTime(time, _animDuration, _animWrapMode, foldedTime);
-                    _animInput.Cursor = foldedTime;
-                    CurrentTime = foldedTime;
+                    ResolveAnimPreviewTimes(time, out float sampleTime, out float displayTime, out double rawTime);
+                    _animRawTime = rawTime;
+                    _animInput.Cursor = sampleTime;
+                    CurrentTime = displayTime;
                     _animRuntime.Evaluate();
                     return;
                 }
 
                 if (ActiveMode == ModeTimeline && _timelineRuntime is not null)
-                {
-                    if (IsPlaying)
-                    {
-                        _timelineRuntime.Play(time);
-                    }
-                    else
-                    {
-                        if (_timelineRuntime.State == TimelinePlayState.Playing)
-                            _timelineRuntime.Pause();
-                        _timelineRuntime.EvaluateAt(time);
-                    }
-
-                    CurrentTime = _timelineRuntime.Time;
-                    EvaluateTimelineAnimRuntimes();
-                }
+                    ApplyTimelineState(_timelineRuntime, time);
             }
             catch (Exception ex)
             {
@@ -280,6 +331,8 @@ namespace Apotheosis.DebugTool.LiveLink
 
             try
             {
+                double scaledDt = (double)deltaSeconds * _speed;
+
                 if (ActiveMode == ModeAnim && _animInput is not null && _animRuntime is not null)
                 {
                     if (_animDuration <= 0f)
@@ -288,14 +341,28 @@ namespace Apotheosis.DebugTool.LiveLink
                         return;
                     }
 
-                    _animRawTime += deltaSeconds;
-                    float foldedTime = FoldAnimTime(_animRawTime, _animDuration, _animWrapMode);
-                    _animInput.Cursor = foldedTime;
-                    CurrentTime = foldedTime;
-                    if (_animWrapMode == WrapMode.Clamp && _animRawTime >= _animDuration)
+                    if (_hasLoopRange)
                     {
-                        _animRawTime = _animDuration;
-                        IsPlaying = false;
+                        if (scaledDt <= 0d)
+                            return;
+
+                        double next = FoldLoopRange(_animRawTime + scaledDt, _loopStart, _loopEnd);
+                        float rangeTime = ToLoopRangeFloat(next, _loopStart, _loopEnd);
+                        _animRawTime = (float)next >= _loopEnd ? _loopStart : next;
+                        _animInput.Cursor = FoldAnimTime(rangeTime, _animDuration, _animWrapMode);
+                        CurrentTime = rangeTime;
+                    }
+                    else
+                    {
+                        _animRawTime += scaledDt;
+                        float foldedTime = FoldAnimTime(_animRawTime, _animDuration, _animWrapMode);
+                        _animInput.Cursor = foldedTime;
+                        CurrentTime = foldedTime;
+                        if (_animWrapMode == WrapMode.Clamp && _animRawTime >= _animDuration)
+                        {
+                            _animRawTime = _animDuration;
+                            IsPlaying = false;
+                        }
                     }
 
                     _animRuntime.Evaluate();
@@ -304,10 +371,31 @@ namespace Apotheosis.DebugTool.LiveLink
 
                 if (ActiveMode == ModeTimeline && _timelineRuntime is not null)
                 {
-                    _timelineRuntime.Tick(deltaSeconds);
-                    CurrentTime = _timelineRuntime.Time;
-                    if (_timelineRuntime.State == TimelinePlayState.Completed)
-                        IsPlaying = false;
+                    TimelineRuntime runtime = _timelineRuntime;
+                    if (_hasLoopRange)
+                    {
+                        if (scaledDt <= 0d)
+                            return;
+
+                        AdvanceTimelineLoopRange(runtime, scaledDt);
+                    }
+                    else
+                    {
+                        if (_timelineDuration <= 0f)
+                        {
+                            IsPlaying = false;
+                            return;
+                        }
+
+                        runtime.Tick((float)scaledDt);
+                        if (!ReferenceEquals(_timelineRuntime, runtime))
+                            return;
+
+                        CurrentTime = runtime.Time;
+                        _timelineLoopTime = runtime.Time;
+                        if (runtime.State == TimelinePlayState.Completed)
+                            IsPlaying = false;
+                    }
 
                     EvaluateTimelineAnimRuntimes();
                 }
@@ -395,6 +483,12 @@ namespace Apotheosis.DebugTool.LiveLink
             finally
             {
                 _timelineTargetIds.Clear();
+                _timelineDuration = 0f;
+                _timelineLoopTime = 0d;
+                _speed = 1f;
+                _hasLoopRange = false;
+                _loopStart = 0f;
+                _loopEnd = 0f;
                 ActiveMode = ModeNone;
                 ActiveTargetId = null;
                 CurrentTime = 0f;
@@ -415,6 +509,207 @@ namespace Apotheosis.DebugTool.LiveLink
 
             for (int i = 0; i < _timelineAnimRuntimes.Count; i++)
                 _timelineAnimRuntimes[i].Evaluate();
+        }
+
+        private static void ValidateSpeed(float speed)
+        {
+            if (!float.IsFinite(speed) || speed <= 0f)
+                throw new InvalidDataException("Property 'speed' must be a finite positive number.");
+        }
+
+        private static bool ValidateLoopRange(float? loopStart, float? loopEnd, out float normalizedStart, out float normalizedEnd)
+        {
+            normalizedStart = 0f;
+            normalizedEnd = 0f;
+            if (!loopStart.HasValue && !loopEnd.HasValue)
+                return false;
+
+            if (!loopStart.HasValue || !loopEnd.HasValue
+                || !float.IsFinite(loopStart.Value) || !float.IsFinite(loopEnd.Value)
+                || loopStart.Value < 0f || loopEnd.Value <= loopStart.Value)
+            {
+                throw new InvalidDataException("Properties 'loopStart' and 'loopEnd' must both be finite numbers with 0 <= loopStart < loopEnd.");
+            }
+
+            normalizedStart = NormalizeZero(loopStart.Value);
+            normalizedEnd = loopEnd.Value;
+            return true;
+        }
+
+        private static float NormalizeZero(float value) => value == 0f ? 0f : value;
+
+        private static float ResolveAnimDisplayTime(float time, float duration, float foldedTime, bool hasLoopRange, float loopStart, float loopEnd)
+            => hasLoopRange && duration > 0f && time >= loopStart && time < loopEnd ? NormalizeZero(time) : foldedTime;
+
+        private void ResolveAnimPreviewTimes(float time, out float sampleTime, out float displayTime, out double rawTime)
+        {
+            if (IsPlaying && _hasLoopRange)
+            {
+                // 播放态启用自定义区间时立即将越界时间正向取模折入 [loopStart, loopEnd) 再采样。
+                double folded = FoldLoopRange(time, _loopStart, _loopEnd);
+                displayTime = ToLoopRangeFloat(folded, _loopStart, _loopEnd);
+                rawTime = displayTime;
+                sampleTime = FoldAnimTime(displayTime, _animDuration, _animWrapMode);
+                return;
+            }
+
+            // 暂停态 Scrub 保留精确求值到请求时刻，不强行折回自定义循环区间内。
+            sampleTime = FoldAnimTime(time, _animDuration, _animWrapMode);
+            displayTime = ResolveAnimDisplayTime(time, _animDuration, sampleTime, _hasLoopRange, _loopStart, _loopEnd);
+            rawTime = _hasLoopRange ? displayTime : ResolveRawAnimTime(time, _animDuration, _animWrapMode, sampleTime);
+        }
+
+        private void ApplyTimelineState(TimelineRuntime runtime, float time)
+        {
+            if (IsPlaying)
+            {
+                if (_hasLoopRange)
+                {
+                    // 播放态启用自定义区间时立即正向取模折入 [loopStart, loopEnd)，并经 Play 闭合残留窗口与置位首帧事件包含标记。
+                    double folded = FoldLoopRange(time, _loopStart, _loopEnd);
+                    float rangeTime = ToLoopRangeFloat(folded, _loopStart, _loopEnd);
+                    runtime.Play(rangeTime);
+                    if (!IsTimelinePlaying(runtime))
+                        return;
+
+                    CurrentTime = rangeTime;
+                    _timelineLoopTime = rangeTime;
+                }
+                else
+                {
+                    runtime.Play(time);
+                    if (!IsTimelinePlaying(runtime))
+                        return;
+
+                    CurrentTime = runtime.Time;
+                    _timelineLoopTime = runtime.Time;
+                }
+            }
+            else
+            {
+                if (runtime.State == TimelinePlayState.Playing)
+                    runtime.Pause();
+                runtime.EvaluateAt(time);
+                if (!ReferenceEquals(_timelineRuntime, runtime))
+                    return;
+
+                float displayTime = _hasLoopRange && time >= _loopStart && time < _loopEnd ? NormalizeZero(time) : runtime.Time;
+                CurrentTime = displayTime;
+                _timelineLoopTime = displayTime;
+            }
+
+            EvaluateTimelineAnimRuntimes();
+        }
+
+        private bool IsTimelinePlaying(TimelineRuntime runtime)
+        {
+            if (!ReferenceEquals(_timelineRuntime, runtime))
+                return false;
+            if (runtime.State != TimelinePlayState.Playing)
+            {
+                IsPlaying = false;
+                CurrentTime = runtime.Time;
+                _timelineLoopTime = runtime.Time;
+                return false;
+            }
+
+            return true;
+        }
+
+        private void AdvanceTimelineLoopRange(TimelineRuntime runtime, double scaledDt)
+        {
+            double span = (double)_loopEnd - _loopStart;
+            if (span <= 0d || !double.IsFinite(_timelineLoopTime) || !double.IsFinite(scaledDt))
+                return;
+
+            double current = _timelineLoopTime;
+            if (current < _loopStart || current >= _loopEnd)
+            {
+                current = FoldLoopRange(current, _loopStart, _loopEnd);
+                float resetTime = ToLoopRangeFloat(current, _loopStart, _loopEnd);
+                _timelineLoopTime = resetTime;
+                runtime.Play(resetTime);
+                if (!IsTimelinePlaying(runtime))
+                    return;
+
+                current = resetTime;
+            }
+
+            double next = current + scaledDt;
+            if (next < _loopEnd && (float)next < _loopEnd)
+            {
+                float rangeTime = NormalizeZero((float)next);
+                _timelineLoopTime = next;
+                runtime.EvaluateAt(rangeTime, fireEvents: true);
+                if (!IsTimelinePlaying(runtime))
+                    return;
+
+                CurrentTime = rangeTime;
+                return;
+            }
+
+            double rawCrossings;
+            double wrapped;
+            if (next >= _loopEnd)
+            {
+                rawCrossings = Math.Floor((next - _loopStart) / span);
+                wrapped = FoldLoopRange(next, _loopStart, _loopEnd);
+                if ((float)wrapped >= _loopEnd)
+                {
+                    rawCrossings += 1d;
+                    wrapped = _loopStart;
+                }
+            }
+            else
+            {
+                // next 在双精度下略小于 _loopEnd 但单精度已舍入到 _loopEnd，按完成本圈并回到起点处理。
+                rawCrossings = 1d;
+                wrapped = _loopStart;
+            }
+
+            int crossings = rawCrossings > MaxLoopRangeCrossingsPerTick ? MaxLoopRangeCrossingsPerTick : (int)rawCrossings;
+            float finalTime = ToLoopRangeFloat(wrapped, _loopStart, _loopEnd);
+            _timelineLoopTime = wrapped;
+
+            for (int i = 0; i < crossings; i++)
+            {
+                // 先正向推进至区间终点以触发尾部事件与窗口更新，再经 Play(_loopStart) 闭合全部活跃窗口并无事件回到区间起点。
+                runtime.EvaluateAt(_loopEnd, fireEvents: true);
+                if (!IsTimelinePlaying(runtime))
+                    return;
+
+                runtime.Play(_loopStart);
+                if (!IsTimelinePlaying(runtime))
+                    return;
+            }
+
+            runtime.EvaluateAt(finalTime, fireEvents: true);
+            if (!IsTimelinePlaying(runtime))
+                return;
+
+            CurrentTime = finalTime;
+        }
+
+        private static double FoldLoopRange(double time, float loopStart, float loopEnd)
+        {
+            double span = (double)loopEnd - loopStart;
+            if (span <= 0d || !double.IsFinite(time))
+                return loopStart;
+
+            if (time >= loopStart && time < loopEnd)
+                return time == 0d ? 0d : time;
+
+            double wrapped = loopStart + MathUtils.Repeat(time - loopStart, span);
+            // 浮点加法在极靠近 loopEnd 时可能舍入到 loopEnd，收口到 loopStart 以严格保证 [loopStart, loopEnd)。
+            return wrapped >= loopEnd ? loopStart : wrapped;
+        }
+
+        private static float ToLoopRangeFloat(double time, float loopStart, float loopEnd)
+        {
+            float value = (float)time;
+            if (!float.IsFinite(value) || value < loopStart || value >= loopEnd)
+                return loopStart;
+            return NormalizeZero(value);
         }
 
         private static double ResolveRawAnimTime(float time, float duration, WrapMode wrapMode, float foldedTime)

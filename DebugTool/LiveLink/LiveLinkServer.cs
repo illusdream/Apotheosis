@@ -19,6 +19,8 @@ namespace Apotheosis.DebugTool.LiveLink
     public sealed class LiveLinkServer : IDisposable
     {
         private const int MaxRequestsPerFrame = 64;
+        private const string SpeedErrorMessage = "Property 'speed' must be a finite positive number.";
+        private const string LoopRangeErrorMessage = "Properties 'loopStart' and 'loopEnd' must both be finite numbers with 0 <= loopStart < loopEnd.";
 
         private readonly object _lifecycleLock = new();
         private readonly ConcurrentQueue<QueueItem> _pendingQueue = new();
@@ -531,8 +533,14 @@ namespace Apotheosis.DebugTool.LiveLink
             float time = ReadOptionalFloat(root, "time", 0f);
             bool playing = ReadOptionalBool(root, "playing", false);
             int layer = ReadOptionalInt(root, "layer", LiveLinkPreviewController.DefaultPreviewLayer);
+            if (!TryReadOptionalSpeed(root, out float? speed, out error))
+                return BuildErrorResponse(idRawJson, error!);
+            if (!TryReadOptionalLoopRange(root, out bool? loopRangeEnabled, out float loopStart, out float loopEnd, out error))
+                return BuildErrorResponse(idRawJson, error!);
 
-            Preview.StartAnimPreview(targetId, animRuntime, animJson, time, playing, layer);
+            float? effectiveLoopStart = loopRangeEnabled == true ? loopStart : null;
+            float? effectiveLoopEnd = loopRangeEnabled == true ? loopEnd : null;
+            Preview.StartAnimPreview(targetId, animRuntime, animJson, time, playing, layer, speed ?? 1f, effectiveLoopStart, effectiveLoopEnd);
             return BuildPreviewStateResponse(idRawJson);
         }
 
@@ -575,8 +583,14 @@ namespace Apotheosis.DebugTool.LiveLink
 
             float time = ReadOptionalFloat(root, "time", 0f);
             bool playing = ReadOptionalBool(root, "playing", false);
+            if (!TryReadOptionalSpeed(root, out float? speed, out error))
+                return BuildErrorResponse(idRawJson, error!);
+            if (!TryReadOptionalLoopRange(root, out bool? loopRangeEnabled, out float loopStart, out float loopEnd, out error))
+                return BuildErrorResponse(idRawJson, error!);
 
-            Preview.StartTimelinePreview(timelineJson, slotMap, inlineClips, time, playing, LiveLinkTargets.Resolve);
+            float? effectiveLoopStart = loopRangeEnabled == true ? loopStart : null;
+            float? effectiveLoopEnd = loopRangeEnabled == true ? loopEnd : null;
+            Preview.StartTimelinePreview(timelineJson, slotMap, inlineClips, time, playing, LiveLinkTargets.Resolve, speed ?? 1f, effectiveLoopStart, effectiveLoopEnd);
             return BuildPreviewStateResponse(idRawJson);
         }
 
@@ -593,7 +607,12 @@ namespace Apotheosis.DebugTool.LiveLink
                 playing = playingElem.GetBoolean();
             }
 
-            Preview.SetPreviewTime(time, playing);
+            if (!TryReadOptionalSpeed(root, out float? speed, out string? error))
+                return BuildErrorResponse(idRawJson, error!);
+            if (!TryReadOptionalLoopRange(root, out bool? loopRangeEnabled, out float loopStart, out float loopEnd, out error))
+                return BuildErrorResponse(idRawJson, error!);
+
+            Preview.SetPreviewTime(time, playing, speed, loopRangeEnabled, loopStart, loopEnd);
             return BuildPreviewStateResponse(idRawJson);
         }
 
@@ -606,6 +625,12 @@ namespace Apotheosis.DebugTool.LiveLink
                     writer.WriteString("target", Preview.ActiveTargetId);
                 writer.WriteNumber("time", Preview.CurrentTime);
                 writer.WriteBoolean("playing", Preview.IsPlaying);
+                writer.WriteNumber("speed", Preview.Speed);
+                if (Preview.HasLoopRange)
+                {
+                    writer.WriteNumber("loopStart", Preview.LoopStart);
+                    writer.WriteNumber("loopEnd", Preview.LoopEnd);
+                }
             });
         }
 
@@ -676,6 +701,62 @@ namespace Apotheosis.DebugTool.LiveLink
             if (elem.ValueKind != JsonValueKind.Number || !elem.TryGetInt32(out int value))
                 throw new InvalidDataException($"Property '{propertyName}' must be an integer.");
             return value;
+        }
+
+        private static bool TryReadOptionalSpeed(JsonElement root, out float? speed, out string? error)
+        {
+            speed = null;
+            error = null;
+            if (!root.TryGetProperty("speed", out JsonElement elem) || elem.ValueKind == JsonValueKind.Null)
+                return true;
+
+            if (elem.ValueKind != JsonValueKind.Number || !elem.TryGetSingle(out float value) || !float.IsFinite(value) || value <= 0f)
+            {
+                error = SpeedErrorMessage;
+                return false;
+            }
+
+            speed = value;
+            return true;
+        }
+
+        private static bool TryReadOptionalLoopRange(JsonElement root, out bool? loopRangeEnabled, out float loopStart, out float loopEnd, out string? error)
+        {
+            loopRangeEnabled = null;
+            loopStart = 0f;
+            loopEnd = 0f;
+            error = null;
+
+            bool hasStart = root.TryGetProperty("loopStart", out JsonElement startElem);
+            bool hasEnd = root.TryGetProperty("loopEnd", out JsonElement endElem);
+            if (!hasStart && !hasEnd)
+                return true;
+
+            if (!hasStart || !hasEnd)
+            {
+                error = LoopRangeErrorMessage;
+                return false;
+            }
+
+            if (startElem.ValueKind == JsonValueKind.Null && endElem.ValueKind == JsonValueKind.Null)
+            {
+                loopRangeEnabled = false;
+                return true;
+            }
+
+            if (startElem.ValueKind != JsonValueKind.Number || endElem.ValueKind != JsonValueKind.Number
+                || !startElem.TryGetSingle(out float start) || !endElem.TryGetSingle(out float end)
+                || !float.IsFinite(start) || !float.IsFinite(end)
+                || start < 0f || end <= start)
+            {
+                error = LoopRangeErrorMessage;
+                return false;
+            }
+
+            loopRangeEnabled = true;
+            loopStart = start == 0f ? 0f : start;
+            loopEnd = end;
+            return true;
         }
 
         private static byte[] BuildOkResponse(string? idRawJson, Action<Utf8JsonWriter> writeBody)
