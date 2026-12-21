@@ -8,8 +8,15 @@ using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Blending
 {
+    /// <summary>支持按自身覆盖权重纯自归一化结算的零 GC 结构体累加器接口。</summary>
+    public interface INormalizedAccumulator<TValue> : IValueAccumulator<TValue>
+    {
+        /// <summary>存在覆盖样本时按自身覆盖权重纯自归一化，否则以 <paramref name="defaultValue"/> 为基值叠加增量。</summary>
+        TValue ResolveNormalized(TValue defaultValue);
+    }
+
     /// <summary>标量浮点数的零 GC 结构体累加器。</summary>
-    public struct FloatAccumulator : IValueAccumulator<float>
+    public struct FloatAccumulator : INormalizedAccumulator<float>
     {
         private float _overrideSum;
         private float _overrideWeight;
@@ -55,10 +62,14 @@ namespace Apotheosis.Runtime.Animation.Blending
 
             return baseValue + _additiveSum;
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly float ResolveNormalized(float defaultValue)
+            => _overrideWeight > 0f ? _overrideSum / _overrideWeight + _additiveSum : defaultValue + _additiveSum;
     }
 
     /// <summary>基于单位向量加权累加的弧度角度零 GC 结构体累加器。</summary>
-    public struct AngleAccumulator : IValueAccumulator<Angle>
+    public struct AngleAccumulator : INormalizedAccumulator<Angle>
     {
         private float _cosSum;
         private float _sinSum;
@@ -125,10 +136,25 @@ namespace Apotheosis.Runtime.Animation.Blending
 
             return Angle.FromRadians(baseRadians + _additiveRadians);
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly Angle ResolveNormalized(Angle defaultValue)
+        {
+            if (_overrideWeight <= 0f)
+                return _additiveRadians == 0f ? defaultValue : Angle.FromRadians(defaultValue.Radians + _additiveRadians);
+
+            float avgCos = _cosSum / _overrideWeight;
+            float avgSin = _sinSum / _overrideWeight;
+            float baseRadians = (avgCos * avgCos + avgSin * avgSin) < BlendMath.AngleCancelThresholdSq
+                ? defaultValue.Radians
+                : MathF.Atan2(avgSin, avgCos);
+
+            return Angle.FromRadians(baseRadians + _additiveRadians);
+        }
     }
 
     /// <summary>XNA <see cref="Vector2"/> 的零 GC 结构体累加器。</summary>
-    public struct Vector2Accumulator : IValueAccumulator<Vector2>
+    public struct Vector2Accumulator : INormalizedAccumulator<Vector2>
     {
         private Vector2 _overrideSum;
         private float _overrideWeight;
@@ -184,10 +210,14 @@ namespace Apotheosis.Runtime.Animation.Blending
 
             return new Vector2(baseValue.X + _additiveSum.X, baseValue.Y + _additiveSum.Y);
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly Vector2 ResolveNormalized(Vector2 defaultValue)
+            => _overrideWeight > 0f ? _overrideSum / _overrideWeight + _additiveSum : defaultValue + _additiveSum;
     }
 
     /// <summary>XNA <see cref="Vector3"/> 的零 GC 结构体累加器。</summary>
-    public struct Vector3Accumulator : IValueAccumulator<Vector3>
+    public struct Vector3Accumulator : INormalizedAccumulator<Vector3>
     {
         private Vector3 _overrideSum;
         private float _overrideWeight;
@@ -248,10 +278,14 @@ namespace Apotheosis.Runtime.Animation.Blending
 
             return new Vector3(baseValue.X + _additiveSum.X, baseValue.Y + _additiveSum.Y, baseValue.Z + _additiveSum.Z);
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly Vector3 ResolveNormalized(Vector3 defaultValue)
+            => _overrideWeight > 0f ? _overrideSum / _overrideWeight + _additiveSum : defaultValue + _additiveSum;
     }
 
     /// <summary>四元数覆盖混合与局部旋转增量累加器。</summary>
-    public struct QuaternionAccumulator : IValueAccumulator<Quaternion>
+    public struct QuaternionAccumulator : INormalizedAccumulator<Quaternion>
     {
         private Vector4 _overrideSum;
         private Quaternion _reference;
@@ -313,10 +347,26 @@ namespace Apotheosis.Runtime.Animation.Blending
                 result = MathUtils.NormalizeSafe(result * MathUtils.FromRotationVector(_additiveSum));
             return result;
         }
+
+        public readonly Quaternion ResolveNormalized(Quaternion defaultValue)
+        {
+            Quaternion baseQ = MathUtils.NormalizeSafe(defaultValue);
+            Quaternion result = baseQ;
+            if (_overrideWeight > 0f)
+            {
+                Vector4 sum = _overrideSum / _overrideWeight;
+                if (sum.LengthSquared() >= BlendMath.AngleCancelThresholdSq)
+                    result = MathUtils.NormalizeSafe(new Quaternion(sum.X, sum.Y, sum.Z, sum.W));
+            }
+
+            if (_additiveSum.LengthSquared() > 1e-12f)
+                result = MathUtils.NormalizeSafe(result * MathUtils.FromRotationVector(_additiveSum));
+            return result;
+        }
     }
 
     /// <summary>XNA <see cref="Color"/> 的 RGBA 浮点加权与安全截断零 GC 结构体累加器。</summary>
-    public struct ColorAccumulator : IValueAccumulator<Color>
+    public struct ColorAccumulator : INormalizedAccumulator<Color>
     {
         private float _rSum, _gSum, _bSum, _aSum;
         private float _overrideWeight;
@@ -402,10 +452,36 @@ namespace Apotheosis.Runtime.Animation.Blending
                 BlendMath.ClampToByte(b + _bAdd),
                 BlendMath.ClampToByte(a + _aAdd));
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly Color ResolveNormalized(Color defaultValue)
+        {
+            float r, g, b, a;
+            if (_overrideWeight <= 0f)
+            {
+                r = defaultValue.R;
+                g = defaultValue.G;
+                b = defaultValue.B;
+                a = defaultValue.A;
+            }
+            else
+            {
+                r = _rSum / _overrideWeight;
+                g = _gSum / _overrideWeight;
+                b = _bSum / _overrideWeight;
+                a = _aSum / _overrideWeight;
+            }
+
+            return new Color(
+                BlendMath.ClampToByte(r + _rAdd),
+                BlendMath.ClampToByte(g + _gAdd),
+                BlendMath.ClampToByte(b + _bAdd),
+                BlendMath.ClampToByte(a + _aAdd));
+        }
     }
 
     /// <summary>离散类型（bool、int、enum 等）最高有效权重胜出的零 GC 结构体累加器。</summary>
-    public struct DiscreteAccumulator<T> : IValueAccumulator<T>
+    public struct DiscreteAccumulator<T> : INormalizedAccumulator<T>
     {
         private T _bestValue;
         private float _bestWeight;
@@ -441,5 +517,8 @@ namespace Apotheosis.Runtime.Animation.Blending
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly T Resolve(T defaultValue) => _hasValue ? _bestValue : defaultValue;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly T ResolveNormalized(T defaultValue) => _hasValue ? _bestValue : defaultValue;
     }
 }

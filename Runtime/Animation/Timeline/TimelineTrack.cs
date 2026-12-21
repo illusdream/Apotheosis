@@ -15,6 +15,8 @@ namespace Apotheosis.Runtime.Animation.Timeline
         public string Name { get; set; } = name;
         /// <summary>是否跳过该轨道的采样与写入。</summary>
         public bool Muted { get; set; }
+        /// <summary>返回轨道是否兼容指定的槽位目标类型。</summary>
+        public virtual bool IsCompatibleWith(Type targetType) => true;
         internal abstract float ComputeDuration();
         internal abstract ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback);
     }
@@ -79,8 +81,12 @@ namespace Apotheosis.Runtime.Animation.Timeline
             SlotId = slotId;
         }
 
-        internal TTrack AddTrack<TTrack>(TTrack track) where TTrack : TimelineTrack
+        /// <summary>向槽位追加轨道并返回该轨道实例。</summary>
+        public TTrack AddTrack<TTrack>(TTrack track) where TTrack : TimelineTrack
         {
+            ArgumentNullException.ThrowIfNull(track);
+            if (!track.IsCompatibleWith(TargetType))
+                throw new ArgumentException($"Track '{track.GetType().FullName}' is incompatible with slot '{SlotId}' ({TargetType.FullName}).", nameof(track));
             _tracks.Add(track);
             return track;
         }
@@ -139,6 +145,9 @@ namespace Apotheosis.Runtime.Animation.Timeline
             _clips.Add(clip);
             return this;
         }
+
+        /// <inheritdoc/>
+        public override bool IsCompatibleWith(Type targetType) => typeof(TTarget).IsAssignableFrom(targetType);
 
         internal override float ComputeDuration()
         {

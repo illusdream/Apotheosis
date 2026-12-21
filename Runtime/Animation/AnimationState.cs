@@ -273,16 +273,9 @@ namespace Apotheosis.Runtime.Animation
 
             // 在双精度域内折叠连续游标，保留跨圈余量和往返方向。
             if (WrapMode == WrapMode.Loop)
-            {
-                double remainder = _cursor % Duration;
-                return remainder < 0d ? remainder + Duration : remainder;
-            }
+                return MathUtils.Repeat(_cursor, Duration);
             if (WrapMode == WrapMode.PingPong)
-            {
-                double period = 2d * Duration;
-                double phase = Math.Abs(_cursor % period);
-                return phase <= Duration ? phase : period - phase;
-            }
+                return MathUtils.PingPong(_cursor, Duration);
             return Math.Clamp(_cursor, 0d, Duration);
         }
     }

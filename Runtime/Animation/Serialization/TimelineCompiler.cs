@@ -2,19 +2,67 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Binding;
-using Apotheosis.Runtime.Foundation.Mathematics;
-using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Serialization
 {
+    /// <summary>向多态轨道自编译过程提供槽位上下文、属性绑定解析与外部资产解析能力。</summary>
+    public readonly struct TimelineCompileContext
+    {
+        private readonly string _slotId;
+        private readonly Dictionary<string, IPropertyBinding>? _customBindings;
+        private readonly Dictionary<Type, Delegate>? _assetResolvers;
+
+        internal TimelineCompileContext(string slotId, Dictionary<string, IPropertyBinding>? customBindings, Dictionary<Type, Delegate>? assetResolvers)
+        {
+            _slotId = slotId;
+            _customBindings = customBindings;
+            _assetResolvers = assetResolvers;
+        }
+
+        /// <summary>当前正在编译的槽位唯一标识。</summary>
+        public string SlotId => _slotId ?? string.Empty;
+
+        /// <summary>解析指定槽位目标的属性绑定，优先查询自定义覆盖绑定，再回退到全局绑定注册表。</summary>
+        public bool TryResolveBinding<TTarget>(string propertyId, [NotNullWhen(true)] out IPropertyBinding? binding) where TTarget : class
+        {
+            if (string.IsNullOrWhiteSpace(propertyId))
+            {
+                binding = null;
+                return false;
+            }
+
+            if (_customBindings is not null && _customBindings.TryGetValue(propertyId, out binding))
+                return true;
+
+            return PropertyBindingRegistry.TryGetBinding(typeof(TTarget), propertyId, out binding);
+        }
+
+        /// <summary>按类型与路径解析外部资产，未注册解析器或未找到资产时返回 <see langword="false"/>。</summary>
+        public bool TryResolveAsset<TAsset>(string assetPath, [NotNullWhen(true)] out TAsset? asset) where TAsset : class
+        {
+            if (!string.IsNullOrWhiteSpace(assetPath)
+                && _assetResolvers is not null
+                && _assetResolvers.TryGetValue(typeof(TAsset), out Delegate? raw)
+                && raw is Func<string, TAsset?> resolver)
+            {
+                asset = resolver(assetPath);
+                return asset is not null;
+            }
+
+            asset = null;
+            return false;
+        }
+    }
+
     /// <summary>将反序列化后的 <see cref="TimelineData"/> 零反射编译为强类型 <see cref="TimelineAsset"/>。</summary>
     public sealed class TimelineCompiler
     {
         private readonly Dictionary<string, ISlotBinder> _binders = new(StringComparer.Ordinal);
+        private readonly Dictionary<Type, Delegate> _assetResolvers = new();
 
         /// <summary>注册指定槽位的目标类型与可选动态属性绑定覆盖。</summary>
         public TimelineCompiler BindSlot<TTarget>(string slotId, IReadOnlyList<IPropertyBinding>? customBindings = null) where TTarget : class
@@ -45,6 +93,14 @@ namespace Apotheosis.Runtime.Animation.Serialization
             return this;
         }
 
+        /// <summary>注册或覆盖指定资产类型的路径解析器，供轨道编译阶段按路径解析外部资产。</summary>
+        public TimelineCompiler SetAssetResolver<TAsset>(Func<string, TAsset?> resolver) where TAsset : class
+        {
+            ArgumentNullException.ThrowIfNull(resolver);
+            _assetResolvers[typeof(TAsset)] = resolver;
+            return this;
+        }
+
         /// <summary>校验槽位与轨道契约并编译生成时间轴蓝图；返回的 <see cref="TimelineAsset"/> 直接引用 <paramref name="data"/> 中的曲线与节点实例。</summary>
         public TimelineAsset Compile(TimelineData data)
         {
@@ -69,7 +125,7 @@ namespace Apotheosis.Runtime.Animation.Serialization
                 if (!_binders.TryGetValue(slotData.SlotId, out ISlotBinder? binder))
                     throw new InvalidDataException($"Timeline '{data.Name}' references unbound slot '{slotData.SlotId}'.");
 
-                binder.BuildSlot(asset, slotData);
+                binder.BuildSlot(asset, slotData, _assetResolvers);
             }
 
             asset.WrapMode = data.WrapMode;
@@ -79,172 +135,25 @@ namespace Apotheosis.Runtime.Animation.Serialization
 
         private interface ISlotBinder
         {
-            void BuildSlot(TimelineAsset asset, TimelineSlotData slotData);
+            void BuildSlot(TimelineAsset asset, TimelineSlotData slotData, Dictionary<Type, Delegate> assetResolvers);
         }
 
         private sealed class SlotBinder<TTarget>(Dictionary<string, IPropertyBinding>? customBindings) : ISlotBinder where TTarget : class
         {
-            public void BuildSlot(TimelineAsset asset, TimelineSlotData slotData)
+            public void BuildSlot(TimelineAsset asset, TimelineSlotData slotData, Dictionary<Type, Delegate> assetResolvers)
             {
                 if (slotData.Tracks is null)
                     throw new InvalidDataException($"Slot '{slotData.SlotId}' has null Tracks collection.");
 
                 ObjectTrack<TTarget> objectTrack = asset.AddObjectTrack<TTarget>(slotData.SlotId);
+                TimelineCompileContext context = new(slotData.SlotId, customBindings, assetResolvers);
                 for (int i = 0; i < slotData.Tracks.Count; i++)
                 {
                     TimelineTrackData? trackData = slotData.Tracks[i];
                     if (trackData is null)
                         throw new InvalidDataException($"Slot '{slotData.SlotId}' contains a null track at index {i}.");
 
-                    switch (trackData)
-                    {
-                        case TimelinePropertyTrackData propData:
-                            BuildPropertyTrack(objectTrack, slotData.SlotId, propData);
-                            break;
-                        case TimelineEventTrackData eventData:
-                            BuildEventTrack(objectTrack, slotData.SlotId, eventData);
-                            break;
-                        case TimelineWindowTrackData windowData:
-                            BuildWindowTrack(objectTrack, slotData.SlotId, windowData);
-                            break;
-                        default:
-                            throw new InvalidDataException($"Unsupported track data type '{trackData.GetType().FullName}' in slot '{slotData.SlotId}'.");
-                    }
-                }
-            }
-
-            private void BuildPropertyTrack(ObjectTrack<TTarget> objectTrack, string slotId, TimelinePropertyTrackData propData)
-            {
-                if (string.IsNullOrWhiteSpace(propData.PropertyId))
-                    throw new InvalidDataException($"Property track '{propData.Name}' in slot '{slotId}' has an empty PropertyId.");
-
-                IPropertyBinding? binding = null;
-                if (customBindings is null || !customBindings.TryGetValue(propData.PropertyId, out binding))
-                    PropertyBindingRegistry.TryGetBinding(typeof(TTarget), propData.PropertyId, out binding);
-
-                if (binding is null)
-                    throw new InvalidDataException($"No binding found for property '{propData.PropertyId}' on slot '{slotId}' ({typeof(TTarget).FullName}).");
-
-                // 经 IPropertyBindingVisitor 双分派取回强类型写入器，全程零反射。
-                PropertyTrackBuildVisitor visitor = new(objectTrack, slotId, propData);
-                binding.Accept(visitor);
-            }
-
-            private static void BuildEventTrack(ObjectTrack<TTarget> objectTrack, string slotId, TimelineEventTrackData eventData)
-            {
-                EventTrack<TTarget> track = objectTrack.AddEventTrack(eventData.Name ?? string.Empty);
-                track.Muted = eventData.Muted;
-                if (eventData.Events is null)
-                    return;
-
-                for (int i = 0; i < eventData.Events.Count; i++)
-                {
-                    TimelineEvent? evt = eventData.Events[i];
-                    if (evt is null)
-                        throw new InvalidDataException($"Event track '{eventData.Name}' in slot '{slotId}' contains a null event at index {i}.");
-                    if (evt is not TimelineEvent<TTarget> typedEvent)
-                    {
-                        throw new InvalidDataException(
-                            $"Event '{evt.GetType().FullName}' in track '{eventData.Name}' on slot '{slotId}' is incompatible with target type '{typeof(TTarget).FullName}'.");
-                    }
-
-                    track.Add(typedEvent);
-                }
-            }
-
-            private static void BuildWindowTrack(ObjectTrack<TTarget> objectTrack, string slotId, TimelineWindowTrackData windowData)
-            {
-                WindowTrack<TTarget> track = objectTrack.AddWindowTrack(windowData.Name ?? string.Empty);
-                track.Muted = windowData.Muted;
-                if (windowData.Windows is null)
-                    return;
-
-                for (int i = 0; i < windowData.Windows.Count; i++)
-                {
-                    TimelineWindow? win = windowData.Windows[i];
-                    if (win is null)
-                        throw new InvalidDataException($"Window track '{windowData.Name}' in slot '{slotId}' contains a null window at index {i}.");
-                    if (win is not TimelineWindow<TTarget> typedWindow)
-                    {
-                        throw new InvalidDataException(
-                            $"Window '{win.GetType().FullName}' in track '{windowData.Name}' on slot '{slotId}' is incompatible with target type '{typeof(TTarget).FullName}'.");
-                    }
-
-                    track.Add(typedWindow);
-                }
-            }
-
-            private sealed class PropertyTrackBuildVisitor(ObjectTrack<TTarget> objectTrack, string slotId, TimelinePropertyTrackData propData) : IPropertyBindingVisitor
-            {
-                public void Visit<TBindingTarget, TValue>(IValueReader<TBindingTarget, TValue>? reader, IValueWriter<TBindingTarget, TValue>? writer)
-                {
-                    if (writer is null)
-                        throw new InvalidDataException($"Property binding '{propData.PropertyId}' on slot '{slotId}' is read-only.");
-                    if (writer is not IValueWriter<TTarget, TValue> targetWriter)
-                    {
-                        throw new InvalidDataException(
-                            $"Property binding '{propData.PropertyId}' writer type '{writer.TargetType.FullName}' is incompatible with slot '{slotId}' ({typeof(TTarget).FullName}).");
-                    }
-                    if (propData.Clips is not TimelinePropertyClipList<TValue> clipList)
-                    {
-                        string actualType = propData.Clips is null ? "null" : propData.Clips.GetType().FullName ?? propData.Clips.GetType().Name;
-                        throw new InvalidDataException(
-                            $"Property track '{propData.PropertyId}' on slot '{slotId}' expects '{typeof(TValue).FullName}' clips, got '{actualType}'.");
-                    }
-                    if (clipList.Items is null)
-                        throw new InvalidDataException($"Property track '{propData.PropertyId}' on slot '{slotId}' has null clip Items collection.");
-
-                    string? trackName = string.IsNullOrEmpty(propData.Name) ? propData.PropertyId : propData.Name;
-                    List<PropertyClip<TValue>> items = clipList.Items;
-
-                    if (typeof(TValue) == typeof(float))
-                    {
-                        PopulateTrack(objectTrack.AddFloatTrack((IValueWriter<TTarget, float>)(object)targetWriter, trackName),
-                            (List<PropertyClip<float>>)(object)items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                    else if (typeof(TValue) == typeof(Angle))
-                    {
-                        PopulateTrack(objectTrack.AddAngleTrack((IValueWriter<TTarget, Angle>)(object)targetWriter, trackName),
-                            (List<PropertyClip<Angle>>)(object)items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                    else if (typeof(TValue) == typeof(Vector2))
-                    {
-                        PopulateTrack(objectTrack.AddVector2Track((IValueWriter<TTarget, Vector2>)(object)targetWriter, trackName),
-                            (List<PropertyClip<Vector2>>)(object)items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                    else if (typeof(TValue) == typeof(Vector3))
-                    {
-                        PopulateTrack(objectTrack.AddVector3Track((IValueWriter<TTarget, Vector3>)(object)targetWriter, trackName),
-                            (List<PropertyClip<Vector3>>)(object)items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                    else if (typeof(TValue) == typeof(Quaternion))
-                    {
-                        PopulateTrack(objectTrack.AddQuaternionTrack((IValueWriter<TTarget, Quaternion>)(object)targetWriter, trackName),
-                            (List<PropertyClip<Quaternion>>)(object)items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                    else if (typeof(TValue) == typeof(Color))
-                    {
-                        PopulateTrack(objectTrack.AddColorTrack((IValueWriter<TTarget, Color>)(object)targetWriter, trackName),
-                            (List<PropertyClip<Color>>)(object)items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                    else
-                    {
-                        PopulateTrack(objectTrack.AddDiscreteTrack(targetWriter, trackName), items, propData.Muted, slotId, propData.PropertyId);
-                    }
-                }
-
-                private static void PopulateTrack<TValue, TAccumulator>(PropertyTrack<TTarget, TValue, TAccumulator> track,
-                    List<PropertyClip<TValue>> items, bool muted, string slotId, string propertyId)
-                    where TAccumulator : struct, IValueAccumulator<TValue>
-                {
-                    track.Muted = muted;
-                    for (int i = 0; i < items.Count; i++)
-                    {
-                        PropertyClip<TValue>? clip = items[i];
-                        if (clip is null)
-                            throw new InvalidDataException($"Property track '{propertyId}' on slot '{slotId}' contains a null clip at index {i}.");
-                        track.AddClip(clip);
-                    }
+                    trackData.CompileInto(objectTrack, context);
                 }
             }
         }

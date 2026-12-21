@@ -26,6 +26,66 @@ namespace Apotheosis.Runtime.Utils
     /// <summary>通用无状态数学与缓动曲线工具。</summary>
     public static class MathUtils
     {
+        /// <summary>将输入值按长度 <paramref name="length"/> 循环折叠到区间 [0, <paramref name="length"/>)。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Repeat(float t, float length)
+        {
+            if (length <= 0f || !float.IsFinite(length) || !float.IsFinite(t))
+                return 0f;
+
+            float r = t % length;
+            if (r < 0f)
+            {
+                r += length;
+                // 极小负值加上 length 可能舍入到 length，收口到 0 以严格保证 [0, length)。
+                return r >= length ? 0f : r;
+            }
+
+            // 消除负整圈取模产生的 -0.0。
+            return r == 0f ? 0f : r;
+        }
+
+        /// <summary>将双精度输入值按长度 <paramref name="length"/> 循环折叠到区间 [0, <paramref name="length"/>)。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double Repeat(double t, double length)
+        {
+            if (length <= 0d || !double.IsFinite(length) || !double.IsFinite(t))
+                return 0d;
+
+            double r = t % length;
+            if (r < 0d)
+            {
+                r += length;
+                return r >= length ? 0d : r;
+            }
+
+            return r == 0d ? 0d : r;
+        }
+
+        /// <summary>将输入值按长度 <paramref name="length"/> 往返折叠到区间 [0, <paramref name="length"/>]。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float PingPong(float t, float length)
+        {
+            if (length <= 0f || !float.IsFinite(length) || !float.IsFinite(t))
+                return 0f;
+
+            float period = 2f * length;
+            float phase = MathF.Abs(t % period);
+            return phase <= length ? phase : period - phase;
+        }
+
+        /// <summary>将双精度输入值按长度 <paramref name="length"/> 往返折叠到区间 [0, <paramref name="length"/>]。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double PingPong(double t, double length)
+        {
+            if (length <= 0d || !double.IsFinite(length) || !double.IsFinite(t))
+                return 0d;
+
+            double period = 2d * length;
+            double phase = Math.Abs(t % period);
+            return phase <= length ? phase : period - phase;
+        }
+
         /// <summary>判断四元数的所有分量是否有限。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool IsFinite(Quaternion q) => float.IsFinite(q.X) && float.IsFinite(q.Y) && float.IsFinite(q.Z) && float.IsFinite(q.W);
