@@ -7,6 +7,7 @@ using Apotheosis.Runtime.Rendering.Commands;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Instances;
 using Apotheosis.Runtime.Rendering.Materials;
+using Apotheosis.Runtime.Rendering.Players;
 using Apotheosis.Runtime.Rendering.PostProcess;
 using Apotheosis.Runtime.Rendering.Shaders;
 using Apotheosis.Runtime.Rendering.Targets;
@@ -55,6 +56,9 @@ namespace Apotheosis.Runtime.Rendering
 
         /// <summary>后处理管线模块（选择性金字塔 Bloom、全屏 FP16 扭曲、Color Adjustments 与 Split Toning）。</summary>
         public static PostProcessModule PostProcess { get; } = new();
+
+        /// <summary>玩家 5 夹层虚拟目标与哨兵分段重放模块。</summary>
+        public static PlayerLayerRenderModule PlayerLayers { get; } = new();
 
         /// <summary>当前帧渲染上下文快照。</summary>
         public static RenderFrameContext FrameContext => FrameContextRef;
@@ -134,6 +138,7 @@ namespace Apotheosis.Runtime.Rendering
                 On_Main.DrawDust += Hook_DrawDust;
                 On_FilterManager.EndCapture_RenderTarget2D_RenderTarget2D_RenderTarget2D += Hook_FilterManager_EndCapture;
                 On_Main.DrawInterface += Hook_DrawInterface;
+                PlayerLayers.Load();
 #if DEBUG
                 _shaderHotReloader = ShaderHotReloader.TryStart(Shaders, Mod.Logger, Mod.Name);
 #endif
@@ -161,7 +166,10 @@ namespace Apotheosis.Runtime.Rendering
             lock (_lifecycleLock)
             {
                 if (!_unloading)
+                {
                     Instances.Clear();
+                    PlayerLayers.Clear();
+                }
             }
         }
 
@@ -179,6 +187,7 @@ namespace Apotheosis.Runtime.Rendering
                 On_Main.DrawDust -= Hook_DrawDust;
                 On_FilterManager.EndCapture_RenderTarget2D_RenderTarget2D_RenderTarget2D -= Hook_FilterManager_EndCapture;
                 On_Main.DrawInterface -= Hook_DrawInterface;
+                PlayerLayers.Unhook();
             }
 
             lock (_lifecycleLock)
@@ -203,6 +212,7 @@ namespace Apotheosis.Runtime.Rendering
                 // 按依赖严格逆序卸载各渲染子模块（所有 GPU Buffer/RT 均安全派发到主线程释放）
                 PostProcess.Unload();
                 Instances.Unload();
+                PlayerLayers.Unload();
                 Commands.Unload();
                 Meshes.Unload();
                 Materials.Unload();
