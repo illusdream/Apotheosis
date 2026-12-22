@@ -173,6 +173,34 @@ namespace Apotheosis.Runtime.Foundation.Serialization
             return new Vector3(x, y, z);
         }
 
+        /// <summary>写出四维向量 <c>[x, y, z, w]</c>。</summary>
+        public static void WriteVector4(Utf8JsonWriter writer, Vector4 value)
+        {
+            writer.WriteStartArray();
+            WriteSingle(writer, value.X);
+            WriteSingle(writer, value.Y);
+            WriteSingle(writer, value.Z);
+            WriteSingle(writer, value.W);
+            writer.WriteEndArray();
+        }
+
+        /// <summary>读取四维向量 <c>[x, y, z, w]</c>。</summary>
+        public static Vector4 ReadVector4(ref Utf8JsonReader reader)
+        {
+            ExpectToken(ref reader, JsonTokenType.StartArray);
+            ReadNext(ref reader);
+            float x = ReadSingle(ref reader);
+            ReadNext(ref reader);
+            float y = ReadSingle(ref reader);
+            ReadNext(ref reader);
+            float z = ReadSingle(ref reader);
+            ReadNext(ref reader);
+            float w = ReadSingle(ref reader);
+            ReadNext(ref reader);
+            ExpectToken(ref reader, JsonTokenType.EndArray);
+            return new Vector4(x, y, z, w);
+        }
+
         /// <summary>写出四元数 <c>[x, y, z, w]</c>。</summary>
         public static void WriteQuaternion(Utf8JsonWriter writer, Quaternion value)
         {

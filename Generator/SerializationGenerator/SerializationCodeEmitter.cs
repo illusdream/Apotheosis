@@ -341,6 +341,9 @@ internal sealed class SerializationCodeEmitter
             case SerializationValueKind.Vector3:
                 Line($"{JsonNs}.JsonPrimitives.WriteVector3(writer, {expr});");
                 return;
+            case SerializationValueKind.Vector4:
+                Line($"{JsonNs}.JsonPrimitives.WriteVector4(writer, {expr});");
+                return;
             case SerializationValueKind.Quaternion:
                 Line($"{JsonNs}.JsonPrimitives.WriteQuaternion(writer, {expr});");
                 return;
@@ -690,6 +693,9 @@ internal sealed class SerializationCodeEmitter
                 return;
             case SerializationValueKind.Vector3:
                 Line($"{target} = {JsonNs}.JsonPrimitives.ReadVector3(ref reader);");
+                return;
+            case SerializationValueKind.Vector4:
+                Line($"{target} = {JsonNs}.JsonPrimitives.ReadVector4(ref reader);");
                 return;
             case SerializationValueKind.Quaternion:
                 Line($"{target} = {JsonNs}.JsonPrimitives.ReadQuaternion(ref reader);");

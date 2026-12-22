@@ -15,6 +15,7 @@ internal enum SerializationValueKind
     Angle,
     Vector2,
     Vector3,
+    Vector4,
     Quaternion,
     Color,
     Transform3D,

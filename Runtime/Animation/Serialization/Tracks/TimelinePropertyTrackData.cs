@@ -82,6 +82,11 @@ namespace Apotheosis.Runtime.Animation.Serialization
                     PopulateTrack(objectTrack.AddVector3Track((IValueWriter<TTarget, Vector3>)(object)targetWriter, trackName),
                         (List<PropertyClip<Vector3>>)(object)items, propData.Muted, slotId, propData.PropertyId);
                 }
+                else if (typeof(TValue) == typeof(Vector4))
+                {
+                    PopulateTrack(objectTrack.AddVector4Track((IValueWriter<TTarget, Vector4>)(object)targetWriter, trackName),
+                        (List<PropertyClip<Vector4>>)(object)items, propData.Muted, slotId, propData.PropertyId);
+                }
                 else if (typeof(TValue) == typeof(Quaternion))
                 {
                     PopulateTrack(objectTrack.AddQuaternionTrack((IValueWriter<TTarget, Quaternion>)(object)targetWriter, trackName),

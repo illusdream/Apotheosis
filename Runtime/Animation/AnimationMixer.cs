@@ -563,6 +563,8 @@ namespace Apotheosis.Runtime.Animation
                 return new AnimationSlot<Vector2, Vector2Accumulator>(default);
             if (typeof(TValue) == typeof(Vector3))
                 return new AnimationSlot<Vector3, Vector3Accumulator>(default);
+            if (typeof(TValue) == typeof(Vector4))
+                return new AnimationSlot<Vector4, Vector4Accumulator>(default);
             if (typeof(TValue) == typeof(Quaternion))
                 return new AnimationSlot<Quaternion, QuaternionAccumulator>(Quaternion.Identity);
             if (typeof(TValue) == typeof(Color))

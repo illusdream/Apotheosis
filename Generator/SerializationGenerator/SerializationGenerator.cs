@@ -646,7 +646,7 @@ public sealed class SerializationGenerator : IIncrementalGenerator
         string nonNullFullName = nonNullType.ToDisplayString(FullFormat);
         string nonNullFullNullableName = nonNullType.ToDisplayString(FullNullableFormat);
 
-        // 11 种 JsonPrimitives 内置直通类型
+        // 12 种 JsonPrimitives 内置直通类型
         switch (nonNullType.SpecialType)
         {
             case SpecialType.System_Boolean:
@@ -669,6 +669,8 @@ public sealed class SerializationGenerator : IIncrementalGenerator
                 return new SerializationTypeSpec(SerializationValueKind.Vector2, nonNullFullName, false, false, null, null);
             case "global::Microsoft.Xna.Framework.Vector3":
                 return new SerializationTypeSpec(SerializationValueKind.Vector3, nonNullFullName, false, false, null, null);
+            case "global::Microsoft.Xna.Framework.Vector4":
+                return new SerializationTypeSpec(SerializationValueKind.Vector4, nonNullFullName, false, false, null, null);
             case "global::Microsoft.Xna.Framework.Quaternion":
                 return new SerializationTypeSpec(SerializationValueKind.Quaternion, nonNullFullName, false, false, null, null);
             case "global::Microsoft.Xna.Framework.Color":

@@ -98,6 +98,8 @@ namespace Apotheosis.Runtime.Animation
                 return new InertialHistory<Vector2, Vector2Decay>() as InertialHistory<TValue>;
             if (typeof(TValue) == typeof(Vector3))
                 return new InertialHistory<Vector3, Vector3Decay>() as InertialHistory<TValue>;
+            if (typeof(TValue) == typeof(Vector4))
+                return new InertialHistory<Vector4, Vector4Decay>() as InertialHistory<TValue>;
             if (typeof(TValue) == typeof(Quaternion))
                 return new InertialHistory<Quaternion, QuaternionDecay>() as InertialHistory<TValue>;
             if (typeof(TValue) == typeof(Color))
@@ -194,6 +196,39 @@ namespace Apotheosis.Runtime.Animation
             _x.Record(current.X - last.X, dt);
             _y.Record(current.Y - last.Y, dt);
             _z.Record(current.Z - last.Z, dt);
+        }
+    }
+
+    internal struct Vector4Decay : IInertialDecay<Vector4>
+    {
+        private InertialChannel _x, _y, _z, _w;
+
+        public readonly bool IsActive => _x.IsActive || _y.IsActive || _z.IsActive || _w.IsActive;
+
+        public Vector4 Apply(Vector4 current, Vector4 last, float dt, float duration)
+        {
+            if (!BlendMath.IsFinite(current) || !BlendMath.IsFinite(last))
+            {
+                this = default;
+                return current;
+            }
+
+            return new Vector4(
+                _x.Apply(current.X, last.X, dt, duration),
+                _y.Apply(current.Y, last.Y, dt, duration),
+                _z.Apply(current.Z, last.Z, dt, duration),
+                _w.Apply(current.W, last.W, dt, duration));
+        }
+
+        public void Record(Vector4 current, Vector4 last, float dt)
+        {
+            if (!BlendMath.IsFinite(current) || !BlendMath.IsFinite(last))
+                return;
+
+            _x.Record(current.X - last.X, dt);
+            _y.Record(current.Y - last.Y, dt);
+            _z.Record(current.Z - last.Z, dt);
+            _w.Record(current.W - last.W, dt);
         }
     }
 

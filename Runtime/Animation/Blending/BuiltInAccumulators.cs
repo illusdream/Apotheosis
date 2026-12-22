@@ -284,6 +284,77 @@ namespace Apotheosis.Runtime.Animation.Blending
             => _overrideWeight > 0f ? _overrideSum / _overrideWeight + _additiveSum : defaultValue + _additiveSum;
     }
 
+    /// <summary>XNA <see cref="Vector4"/> 的零 GC 结构体累加器。</summary>
+    public struct Vector4Accumulator : INormalizedAccumulator<Vector4>
+    {
+        private Vector4 _overrideSum;
+        private float _overrideWeight;
+        private Vector4 _additiveSum;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Reset()
+        {
+            _overrideSum = Vector4.Zero;
+            _overrideWeight = 0f;
+            _additiveSum = Vector4.Zero;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AccumulateOverride(Vector4 value, float weight)
+        {
+            if (!BlendMath.IsValidPositiveWeight(weight) || !BlendMath.IsFinite(value))
+                return;
+
+            _overrideSum.X += value.X * weight;
+            _overrideSum.Y += value.Y * weight;
+            _overrideSum.Z += value.Z * weight;
+            _overrideSum.W += value.W * weight;
+            _overrideWeight += weight;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void AccumulateAdditive(Vector4 delta, float weight)
+        {
+            if (!BlendMath.IsValidPositiveWeight(weight) || !BlendMath.IsFinite(delta))
+                return;
+
+            _additiveSum.X += delta.X * weight;
+            _additiveSum.Y += delta.Y * weight;
+            _additiveSum.Z += delta.Z * weight;
+            _additiveSum.W += delta.W * weight;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly Vector4 Resolve(Vector4 defaultValue)
+        {
+            Vector4 baseValue;
+            if (_overrideWeight <= 0f)
+            {
+                baseValue = defaultValue;
+            }
+            else if (_overrideWeight < 1f)
+            {
+                float rem = 1f - _overrideWeight;
+                baseValue = new Vector4(
+                    _overrideSum.X + defaultValue.X * rem,
+                    _overrideSum.Y + defaultValue.Y * rem,
+                    _overrideSum.Z + defaultValue.Z * rem,
+                    _overrideSum.W + defaultValue.W * rem);
+            }
+            else
+            {
+                float invWeight = 1f / _overrideWeight;
+                baseValue = new Vector4(_overrideSum.X * invWeight, _overrideSum.Y * invWeight, _overrideSum.Z * invWeight, _overrideSum.W * invWeight);
+            }
+
+            return new Vector4(baseValue.X + _additiveSum.X, baseValue.Y + _additiveSum.Y, baseValue.Z + _additiveSum.Z, baseValue.W + _additiveSum.W);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly Vector4 ResolveNormalized(Vector4 defaultValue)
+            => _overrideWeight > 0f ? _overrideSum / _overrideWeight + _additiveSum : defaultValue + _additiveSum;
+    }
+
     /// <summary>四元数覆盖混合与局部旋转增量累加器。</summary>
     public struct QuaternionAccumulator : INormalizedAccumulator<Quaternion>
     {

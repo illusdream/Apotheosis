@@ -80,6 +80,8 @@ namespace Apotheosis.Runtime.Animation.Blending
                     return new BlendSlot<Vector2, Vector2Accumulator>(propertyId, default);
                 if (typeof(TValue) == typeof(Vector3))
                     return new BlendSlot<Vector3, Vector3Accumulator>(propertyId, default);
+                if (typeof(TValue) == typeof(Vector4))
+                    return new BlendSlot<Vector4, Vector4Accumulator>(propertyId, default);
                 if (typeof(TValue) == typeof(Quaternion))
                     return new BlendSlot<Quaternion, QuaternionAccumulator>(propertyId, Quaternion.Identity);
                 if (typeof(TValue) == typeof(Color))

@@ -105,6 +105,31 @@ namespace Apotheosis.Runtime.Animation.Curves
         }
     }
 
+    /// <summary>XNA <see cref="Vector4"/> 曲线段落求值器。</summary>
+    public sealed class Vector4CurveEvaluator : ICurveSegmentEvaluator<Vector4>
+    {
+        public static readonly Vector4CurveEvaluator Instance = new();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vector4 EvaluateEase(Vector4 from, Vector4 to, float easedT) => Vector4Blender.Instance.Lerp(from, to, easedT);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vector4 EvaluateHermite(Vector4 v0, Vector4 outTangent0, Vector4 v1, Vector4 inTangent1, float dt, float u)
+        {
+            float u2 = u * u;
+            float u3 = u2 * u;
+            float h00 = 2f * u3 - 3f * u2 + 1f;
+            float h10 = (u3 - 2f * u2 + u) * dt;
+            float h01 = -2f * u3 + 3f * u2;
+            float h11 = (u3 - u2) * dt;
+            return new Vector4(
+                h00 * v0.X + h10 * outTangent0.X + h01 * v1.X + h11 * inTangent1.X,
+                h00 * v0.Y + h10 * outTangent0.Y + h01 * v1.Y + h11 * inTangent1.Y,
+                h00 * v0.Z + h10 * outTangent0.Z + h01 * v1.Z + h11 * inTangent1.Z,
+                h00 * v0.W + h10 * outTangent0.W + h01 * v1.W + h11 * inTangent1.W);
+        }
+    }
+
     /// <summary>四元数旋转曲线段落求值器。</summary>
     public sealed class QuaternionCurveEvaluator : ICurveSegmentEvaluator<Quaternion>
     {
@@ -185,6 +210,8 @@ namespace Apotheosis.Runtime.Animation.Curves
                 return (ICurveSegmentEvaluator<T>)(object)Vector2CurveEvaluator.Instance;
             if (typeof(T) == typeof(Vector3))
                 return (ICurveSegmentEvaluator<T>)(object)Vector3CurveEvaluator.Instance;
+            if (typeof(T) == typeof(Vector4))
+                return (ICurveSegmentEvaluator<T>)(object)Vector4CurveEvaluator.Instance;
             if (typeof(T) == typeof(Quaternion))
                 return (ICurveSegmentEvaluator<T>)(object)QuaternionCurveEvaluator.Instance;
             if (typeof(T) == typeof(Color))

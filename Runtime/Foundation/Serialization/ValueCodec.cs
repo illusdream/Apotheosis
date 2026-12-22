@@ -131,6 +131,7 @@ namespace Apotheosis.Runtime.Foundation.Serialization
             Register(new DelegateValueCodec<Angle>("angle", JsonPrimitives.WriteAngle, JsonPrimitives.ReadAngle));
             Register(new DelegateValueCodec<Vector2>("vec2", JsonPrimitives.WriteVector2, JsonPrimitives.ReadVector2));
             Register(new DelegateValueCodec<Vector3>("vec3", JsonPrimitives.WriteVector3, JsonPrimitives.ReadVector3));
+            Register(new DelegateValueCodec<Vector4>("vec4", JsonPrimitives.WriteVector4, JsonPrimitives.ReadVector4));
             Register(new DelegateValueCodec<Quaternion>("quat", JsonPrimitives.WriteQuaternion, JsonPrimitives.ReadQuaternion));
             Register(new DelegateValueCodec<Color>("color", JsonPrimitives.WriteColor, JsonPrimitives.ReadColor));
             Register(new DelegateValueCodec<Transform3D>("transform3d", static (writer, value) => JsonPrimitives.WriteTransform3D(writer, in value), JsonPrimitives.ReadTransform3D));

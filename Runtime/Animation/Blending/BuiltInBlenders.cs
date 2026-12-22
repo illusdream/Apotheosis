@@ -94,6 +94,27 @@ namespace Apotheosis.Runtime.Animation.Blending
         public Vector3 Scale(Vector3 value, float scale) => value * scale;
     }
 
+    /// <summary>XNA <see cref="Vector4"/> 线性无状态混合策略。</summary>
+    public sealed class Vector4Blender : IValueBlender<Vector4>
+    {
+        public static readonly Vector4Blender Instance = new();
+
+        public Vector4 Zero => Vector4.Zero;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vector4 Lerp(Vector4 from, Vector4 to, float t)
+            => new(from.X + (to.X - from.X) * t, from.Y + (to.Y - from.Y) * t, from.Z + (to.Z - from.Z) * t, from.W + (to.W - from.W) * t);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vector4 Add(Vector4 baseValue, Vector4 delta) => baseValue + delta;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vector4 Subtract(Vector4 from, Vector4 to) => to - from;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Vector4 Scale(Vector4 value, float scale) => value * scale;
+    }
+
     /// <summary>四元数最短弧插值与局部旋转混合策略。</summary>
     public sealed class QuaternionBlender : IValueBlender<Quaternion>
     {
