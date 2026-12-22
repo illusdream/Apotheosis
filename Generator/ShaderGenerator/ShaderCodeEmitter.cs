@@ -14,6 +14,8 @@ internal static class ShaderCodeEmitter
 {
     private const string ShaderHandleType = "global::Apotheosis.Runtime.Rendering.Shaders.ShaderHandle";
     private const string IShaderType = "global::Apotheosis.Runtime.Rendering.Shaders.IShader";
+    private const string ShaderParamInfoType = "global::Apotheosis.Runtime.Rendering.Shaders.ShaderParamInfo";
+    private const string ShaderParamKindType = "global::Apotheosis.Runtime.Rendering.Shaders.ShaderParamKind";
     private const string RenderManagerType = "global::Apotheosis.Runtime.Rendering.RenderManager";
     private const string EffectType = "global::Microsoft.Xna.Framework.Graphics.Effect";
     private const string MatrixType = "global::Microsoft.Xna.Framework.Matrix";
@@ -227,6 +229,7 @@ internal static class ShaderCodeEmitter
             info.StructNameCore,
             "AssetPath",
             "ParameterNames",
+            "Parameters",
             "Handle",
             "IsValid",
             "IsReady",
@@ -258,16 +261,28 @@ internal static class ShaderCodeEmitter
         sb.AppendLine();
         if (customParams.Count == 0)
         {
-            sb.AppendLine("        internal static readonly string[] ParameterNames = global::System.Array.Empty<string>();");
+            sb.AppendLine("        public static readonly string[] ParameterNames = global::System.Array.Empty<string>();");
+            sb.AppendLine($"        public static readonly {ShaderParamInfoType}[] Parameters = global::System.Array.Empty<{ShaderParamInfoType}>();");
         }
         else
         {
-            sb.AppendLine("        internal static readonly string[] ParameterNames = new string[]");
+            sb.AppendLine("        public static readonly string[] ParameterNames = new string[]");
             sb.AppendLine("        {");
             for (int i = 0; i < customParams.Count; i++)
             {
                 string escapedParamName = customParams[i].Param.Name.Replace("\\", "\\\\").Replace("\"", "\\\"");
                 sb.AppendLine($"            \"{escapedParamName}\",");
+            }
+            sb.AppendLine("        };");
+
+            sb.AppendLine();
+            sb.AppendLine($"        public static readonly {ShaderParamInfoType}[] Parameters = new {ShaderParamInfoType}[]");
+            sb.AppendLine("        {");
+            for (int i = 0; i < customParams.Count; i++)
+            {
+                string escapedParamName = customParams[i].Param.Name.Replace("\\", "\\\\").Replace("\"", "\\\"");
+                string kindName = customParams[i].Binding.ParamKindName;
+                sb.AppendLine($"            new {ShaderParamInfoType}({i}, \"{escapedParamName}\", {ShaderParamKindType}.{kindName}),");
             }
             sb.AppendLine("        };");
         }
@@ -395,13 +410,15 @@ internal static class ShaderCodeEmitter
     {
         public string ParameterSignature { get; }
         public string ManagedMethodName { get; }
+        public string ParamKindName { get; }
         public bool PassByIn { get; }
         public bool HasColorOverload { get; }
 
-        public ParamBinding(string parameterSignature, string managedMethodName, bool passByIn = false, bool hasColorOverload = false)
+        public ParamBinding(string parameterSignature, string managedMethodName, string paramKindName, bool passByIn = false, bool hasColorOverload = false)
         {
             ParameterSignature = parameterSignature;
             ManagedMethodName = managedMethodName;
+            ParamKindName = paramKindName;
             PassByIn = passByIn;
             HasColorOverload = hasColorOverload;
         }
@@ -439,31 +456,31 @@ internal static class ShaderCodeEmitter
         switch (paramType)
         {
             case D3dxParameterType.Bool when paramClass == D3dxParameterClass.Scalar && !isArray:
-                binding = new ParamBinding("bool value", "SetBool");
+                binding = new ParamBinding("bool value", "SetBool", "Bool");
                 return true;
 
             case D3dxParameterType.Int when paramClass == D3dxParameterClass.Scalar && !isArray:
-                binding = new ParamBinding("int value", "SetInt");
+                binding = new ParamBinding("int value", "SetInt", "Int");
                 return true;
 
             case D3dxParameterType.Float when paramClass == D3dxParameterClass.Scalar:
                 binding = isArray
-                    ? new ParamBinding("float[] value", "SetFloatArray")
-                    : new ParamBinding("float value", "SetFloat");
+                    ? new ParamBinding("float[] value", "SetFloatArray", "FloatArray")
+                    : new ParamBinding("float value", "SetFloat", "Float");
                 return true;
 
             case D3dxParameterType.Float when paramClass == D3dxParameterClass.Vector:
                 return p.Columns switch
                 {
                     2 => ReturnBinding(isArray
-                        ? new ParamBinding($"{Vector2Type}[] value", "SetVector2Array")
-                        : new ParamBinding($"{Vector2Type} value", "SetVector2"), out binding),
+                        ? new ParamBinding($"{Vector2Type}[] value", "SetVector2Array", "Vector2Array")
+                        : new ParamBinding($"{Vector2Type} value", "SetVector2", "Vector2"), out binding),
                     3 => ReturnBinding(isArray
-                        ? new ParamBinding($"{Vector3Type}[] value", "SetVector3Array")
-                        : new ParamBinding($"{Vector3Type} value", "SetVector3"), out binding),
+                        ? new ParamBinding($"{Vector3Type}[] value", "SetVector3Array", "Vector3Array")
+                        : new ParamBinding($"{Vector3Type} value", "SetVector3", "Vector3"), out binding),
                     4 => ReturnBinding(isArray
-                        ? new ParamBinding($"{Vector4Type}[] value", "SetVector4Array")
-                        : new ParamBinding($"{Vector4Type} value", "SetVector4", hasColorOverload: true), out binding),
+                        ? new ParamBinding($"{Vector4Type}[] value", "SetVector4Array", "Vector4Array")
+                        : new ParamBinding($"{Vector4Type} value", "SetVector4", "Vector4", hasColorOverload: true), out binding),
                     _ => ReturnEmpty(out binding),
                 };
 
@@ -471,12 +488,12 @@ internal static class ShaderCodeEmitter
                 when paramClass is D3dxParameterClass.MatrixRows or D3dxParameterClass.MatrixColumns
                      && p.Rows == 4 && p.Columns == 4:
                 binding = isArray
-                    ? new ParamBinding($"{MatrixType}[] value", "SetMatrixArray")
-                    : new ParamBinding($"in {MatrixType} value", "SetMatrix", passByIn: true);
+                    ? new ParamBinding($"{MatrixType}[] value", "SetMatrixArray", "MatrixArray")
+                    : new ParamBinding($"in {MatrixType} value", "SetMatrix", "Matrix", passByIn: true);
                 return true;
 
             case >= D3dxParameterType.Texture and <= D3dxParameterType.TextureCube when !isArray:
-                binding = new ParamBinding($"{TextureType}? value", "SetTexture");
+                binding = new ParamBinding($"{TextureType}? value", "SetTexture", "Texture");
                 return true;
 
             default:

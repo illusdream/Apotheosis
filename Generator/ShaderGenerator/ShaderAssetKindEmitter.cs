@@ -42,7 +42,7 @@ internal sealed class ShaderAssetKindEmitter : IAssetKindEmitter
         sb.Append(indent).AppendLine("        {");
         sb.Append(indent).Append("            cached = new ").Append(shaderStructType).Append('(')
           .Append(RenderManagerType).Append(".Shaders.GetOrLoad(").Append(pathConstName).Append(", ")
-          .Append(shaderStructType).AppendLine(".ParameterNames));");
+          .Append(shaderStructType).Append(".ParameterNames, ").Append(shaderStructType).AppendLine(".Parameters));");
         sb.Append(indent).Append("            ").Append(fieldName).AppendLine(" = cached;");
         sb.Append(indent).AppendLine("        }");
         sb.Append(indent).AppendLine("        return cached;");

@@ -93,6 +93,10 @@ namespace Apotheosis.Runtime.Rendering.Shaders
 
         /// <summary>注册或获取指定资源路径对应的受管着色器句柄（服务端返回无效句柄）。</summary>
         public ShaderHandle GetOrLoad(string assetPath, string[]? parameterNames = null)
+            => GetOrLoad(assetPath, parameterNames, parameters: null);
+
+        /// <summary>注册或获取指定资源路径对应的受管着色器句柄并附带参数元数据（服务端返回无效句柄）。</summary>
+        public ShaderHandle GetOrLoad(string assetPath, string[]? parameterNames, ShaderParamInfo[]? parameters)
         {
             if (Main.dedServ || string.IsNullOrWhiteSpace(assetPath))
                 return ShaderHandle.Invalid;
@@ -102,13 +106,16 @@ namespace Apotheosis.Runtime.Rendering.Shaders
                 if (_pathToHandle.TryGetValue(assetPath, out ShaderHandle existing)
                     && TryGet(existing, out ManagedShader? existingShader))
                 {
-                    if (parameterNames is { Length: > 0 } && existingShader.ParameterSlotCount == 0)
-                        existingShader.EnsureParameterLayout(parameterNames);
+                    if ((parameterNames is { Length: > 0 } && existingShader.ParameterSlotCount == 0)
+                        || (parameters is { Length: > 0 } && existingShader.ParameterCount == 0))
+                    {
+                        existingShader.EnsureParameterLayout(parameterNames, parameters);
+                    }
 
                     return existing;
                 }
 
-                return RegisterLocked(assetPath, parameterNames ?? Array.Empty<string>());
+                return RegisterLocked(assetPath, parameterNames ?? Array.Empty<string>(), parameters ?? Array.Empty<ShaderParamInfo>());
             }
         }
 
@@ -147,6 +154,31 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ManagedShader? GetOrNull(ShaderHandle handle)
             => TryGet(handle, out ManagedShader? shader) ? shader : null;
+
+        /// <summary>获取指定着色器句柄的自定义参数元数据只读视图。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetParameters(ShaderHandle handle, out ReadOnlySpan<ShaderParamInfo> parameters)
+        {
+            if (TryGet(handle, out ManagedShader? shader))
+            {
+                parameters = shader.Parameters;
+                return true;
+            }
+
+            parameters = default;
+            return false;
+        }
+
+        /// <summary>按名称查询指定着色器句柄的自定义参数元数据。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryGetParam(ShaderHandle handle, string name, out ShaderParamInfo info)
+        {
+            if (TryGet(handle, out ManagedShader? shader))
+                return shader.TryGetParam(name, out info);
+
+            info = default;
+            return false;
+        }
 
         /// <summary>
         /// 渲染热路径无分支直取（调用方需先确保 <paramref name="handle"/> 有效，供后续合批器 <c>RenderCommand</c> 消费）。
@@ -265,14 +297,14 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         }
 #endif
 
-        private ShaderHandle RegisterLocked(string assetPath, string[] parameterNames)
+        private ShaderHandle RegisterLocked(string assetPath, string[] parameterNames, ShaderParamInfo[] parameters)
         {
             int nextSlot = _count + 1;
             if (nextSlot > byte.MaxValue)
                 throw new InvalidOperationException($"受管着色器数量超出 ShaderHandle 8 位槽位上限 ({byte.MaxValue})。");
 
             var handle = new ShaderHandle((byte)nextSlot, _generation);
-            var managed = new ManagedShader(this, handle, assetPath, parameterNames);
+            var managed = new ManagedShader(this, handle, assetPath, parameterNames, parameters);
 
             // 先发布槽位实例再递增 _count，保证并发读线程绝不会看到未初始化的槽位
             Volatile.Write(ref _slots[nextSlot], managed);

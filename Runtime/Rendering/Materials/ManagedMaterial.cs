@@ -1,8 +1,9 @@
 #nullable enable
 
 using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Threading;
-using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Collections;
 using Apotheosis.Runtime.Rendering.Shaders;
 using Microsoft.Xna.Framework;
@@ -16,29 +17,10 @@ namespace Apotheosis.Runtime.Rendering.Materials
     {
         private static int _nextLockOrder;
 
-        [SkipEnumDoc]
-        private enum ParamKind : byte
-        {
-            None = 0,
-            Bool,
-            Int,
-            Float,
-            FloatArray,
-            Vector2,
-            Vector2Array,
-            Vector3,
-            Vector3Array,
-            Vector4,
-            Vector4Array,
-            Matrix,
-            MatrixArray,
-            Texture,
-        }
-
         private struct ParamEntry
         {
             public int Slot;
-            public ParamKind Kind;
+            public ShaderParamKind Kind;
             public int IntValue;
             public Vector4 Numeric;   // 存 Float / Vector2 / Vector3 / Vector4（零装箱）
             public Matrix MatrixValue;
@@ -113,6 +95,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             }
         }
 
+        /// <summary>从源材质复制管线状态与参数表（数组与贴图引用参数采用零堆分配浅拷贝语义）。</summary>
         internal void CopyFrom(ManagedMaterial source, MaterialHandle newHandle)
         {
             if (ReferenceEquals(source, this))
@@ -153,7 +136,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Bool;
+                entry.Kind = ShaderParamKind.Bool;
                 entry.IntValue = value ? 1 : 0;
                 entry.RefValue = null;
             }
@@ -165,7 +148,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Int;
+                entry.Kind = ShaderParamKind.Int;
                 entry.IntValue = value;
                 entry.RefValue = null;
             }
@@ -177,7 +160,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Float;
+                entry.Kind = ShaderParamKind.Float;
                 entry.Numeric = new Vector4(value, 0f, 0f, 0f);
                 entry.RefValue = null;
             }
@@ -189,7 +172,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.FloatArray;
+                entry.Kind = ShaderParamKind.FloatArray;
                 entry.RefValue = values;
             }
             return this;
@@ -200,7 +183,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Vector2;
+                entry.Kind = ShaderParamKind.Vector2;
                 entry.Numeric = new Vector4(value.X, value.Y, 0f, 0f);
                 entry.RefValue = null;
             }
@@ -212,7 +195,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Vector2Array;
+                entry.Kind = ShaderParamKind.Vector2Array;
                 entry.RefValue = values;
             }
             return this;
@@ -223,7 +206,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Vector3;
+                entry.Kind = ShaderParamKind.Vector3;
                 entry.Numeric = new Vector4(value.X, value.Y, value.Z, 0f);
                 entry.RefValue = null;
             }
@@ -235,7 +218,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Vector3Array;
+                entry.Kind = ShaderParamKind.Vector3Array;
                 entry.RefValue = values;
             }
             return this;
@@ -246,7 +229,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Vector4;
+                entry.Kind = ShaderParamKind.Vector4;
                 entry.Numeric = value;
                 entry.RefValue = null;
             }
@@ -258,7 +241,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Vector4Array;
+                entry.Kind = ShaderParamKind.Vector4Array;
                 entry.RefValue = values;
             }
             return this;
@@ -272,7 +255,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Matrix;
+                entry.Kind = ShaderParamKind.Matrix;
                 entry.MatrixValue = value;
                 entry.RefValue = null;
             }
@@ -284,7 +267,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.MatrixArray;
+                entry.Kind = ShaderParamKind.MatrixArray;
                 entry.RefValue = values;
             }
             return this;
@@ -295,26 +278,294 @@ namespace Apotheosis.Runtime.Rendering.Materials
             lock (_paramLock)
             {
                 ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
-                entry.Kind = ParamKind.Texture;
+                entry.Kind = ShaderParamKind.Texture;
                 entry.RefValue = texture;
             }
             return this;
         }
 
-#if DEBUG
-        internal Texture? TryGetDebugPrimaryTexture()
+        // ==================== 槽位化零装箱参数读取与管理（与 Set* 严格对称，线程安全） ====================
+
+        /// <summary>尝试读取指定槽位的布尔参数。</summary>
+        public bool TryGetBool(int slot, out bool value)
         {
             lock (_paramLock)
             {
-                ReadOnlySpan<ParamEntry> entries = _params.AsReadOnlySpan();
-                for (int i = 0; i < entries.Length; i++)
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Bool)
                 {
-                    if (entries[i].Kind == ParamKind.Texture && entries[i].Slot == PrimaryTextureSlot)
-                        return entries[i].RefValue as Texture;
+                    value = _params[index].IntValue != 0;
+                    return true;
                 }
             }
-            return null;
+
+            value = false;
+            return false;
         }
+
+        /// <summary>尝试读取指定槽位的整数参数。</summary>
+        public bool TryGetInt(int slot, out int value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Int)
+                {
+                    value = _params[index].IntValue;
+                    return true;
+                }
+            }
+
+            value = 0;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的单精度浮点参数。</summary>
+        public bool TryGetFloat(int slot, out float value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Float)
+                {
+                    value = _params[index].Numeric.X;
+                    return true;
+                }
+            }
+
+            value = 0f;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的单精度浮点数组参数。</summary>
+        public bool TryGetFloatArray(int slot, [NotNullWhen(true)] out float[]? values)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.FloatArray && _params[index].RefValue is float[] arr)
+                {
+                    values = arr;
+                    return true;
+                }
+            }
+
+            values = null;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的二维向量参数。</summary>
+        public bool TryGetVector2(int slot, out Vector2 value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector2)
+                {
+                    Vector4 numeric = _params[index].Numeric;
+                    value = new Vector2(numeric.X, numeric.Y);
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的二维向量数组参数。</summary>
+        public bool TryGetVector2Array(int slot, [NotNullWhen(true)] out Vector2[]? values)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector2Array && _params[index].RefValue is Vector2[] arr)
+                {
+                    values = arr;
+                    return true;
+                }
+            }
+
+            values = null;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的三维向量参数。</summary>
+        public bool TryGetVector3(int slot, out Vector3 value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector3)
+                {
+                    Vector4 numeric = _params[index].Numeric;
+                    value = new Vector3(numeric.X, numeric.Y, numeric.Z);
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的三维向量数组参数。</summary>
+        public bool TryGetVector3Array(int slot, [NotNullWhen(true)] out Vector3[]? values)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector3Array && _params[index].RefValue is Vector3[] arr)
+                {
+                    values = arr;
+                    return true;
+                }
+            }
+
+            values = null;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的四维向量参数。</summary>
+        public bool TryGetVector4(int slot, out Vector4 value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector4)
+                {
+                    value = _params[index].Numeric;
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的四维向量数组参数。</summary>
+        public bool TryGetVector4Array(int slot, [NotNullWhen(true)] out Vector4[]? values)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector4Array && _params[index].RefValue is Vector4[] arr)
+                {
+                    values = arr;
+                    return true;
+                }
+            }
+
+            values = null;
+            return false;
+        }
+
+        /// <summary>尝试以颜色形式读取指定槽位的四维向量参数。</summary>
+        public bool TryGetColor(int slot, out Color value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Vector4)
+                {
+                    value = new Color(_params[index].Numeric);
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的 4x4 矩阵参数。</summary>
+        public bool TryGetMatrix(int slot, out Matrix value)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Matrix)
+                {
+                    value = _params[index].MatrixValue;
+                    return true;
+                }
+            }
+
+            value = default;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的 4x4 矩阵数组参数。</summary>
+        public bool TryGetMatrixArray(int slot, [NotNullWhen(true)] out Matrix[]? values)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.MatrixArray && _params[index].RefValue is Matrix[] arr)
+                {
+                    values = arr;
+                    return true;
+                }
+            }
+
+            values = null;
+            return false;
+        }
+
+        /// <summary>尝试读取指定槽位的贴图参数。</summary>
+        public bool TryGetTexture(int slot, out Texture? texture)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0 && _params[index].Kind == ShaderParamKind.Texture)
+                {
+                    texture = _params[index].RefValue as Texture;
+                    return true;
+                }
+            }
+
+            texture = null;
+            return false;
+        }
+
+        /// <summary>查询指定槽位当前存储的参数类型。</summary>
+        public bool TryGetParamKind(int slot, out ShaderParamKind kind)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index >= 0)
+                {
+                    kind = _params[index].Kind;
+                    return true;
+                }
+            }
+
+            kind = ShaderParamKind.None;
+            return false;
+        }
+
+        /// <summary>移除指定参数槽位；找到并移除时返回 <c>true</c>。</summary>
+        /// <remarks>仅移除材质参数记录以停止后续写入，不会重置共享 <see cref="Effect"/> 上一次已写入的值；若需清空贴图，须显式调用 <c>SetTexture(slot, null)</c>。</remarks>
+        public bool RemoveParam(int slot)
+        {
+            lock (_paramLock)
+            {
+                int index = FindSlotLocked(slot);
+                if (index < 0)
+                    return false;
+
+                int last = _params.Count - 1;
+                if (index != last)
+                    _params[index] = _params[last];
+
+                // 收缩长度并清理尾部托管引用，防止 RefValue 滞留
+                _params.SetCount(last, clearReferences: true);
+                return true;
+            }
+        }
+
+#if DEBUG
+        internal Texture? TryGetDebugPrimaryTexture()
+            => TryGetTexture(PrimaryTextureSlot, out Texture? texture) ? texture : null;
 #endif
 
         /// <summary>将材质管线状态与参数应用到 GPU 并激活对应 Pass。</summary>
@@ -347,43 +598,43 @@ namespace Apotheosis.Runtime.Rendering.Materials
                         ref readonly ParamEntry e = ref entries[i];
                         switch (e.Kind)
                         {
-                            case ParamKind.Bool:
+                            case ShaderParamKind.Bool:
                                 shader.SetBool(e.Slot, e.IntValue != 0);
                                 break;
-                            case ParamKind.Int:
+                            case ShaderParamKind.Int:
                                 shader.SetInt(e.Slot, e.IntValue);
                                 break;
-                            case ParamKind.Float:
+                            case ShaderParamKind.Float:
                                 shader.SetFloat(e.Slot, e.Numeric.X);
                                 break;
-                            case ParamKind.FloatArray:
+                            case ShaderParamKind.FloatArray:
                                 if (e.RefValue is float[] fa) shader.SetFloatArray(e.Slot, fa);
                                 break;
-                            case ParamKind.Vector2:
+                            case ShaderParamKind.Vector2:
                                 shader.SetVector2(e.Slot, new Vector2(e.Numeric.X, e.Numeric.Y));
                                 break;
-                            case ParamKind.Vector2Array:
+                            case ShaderParamKind.Vector2Array:
                                 if (e.RefValue is Vector2[] v2a) shader.SetVector2Array(e.Slot, v2a);
                                 break;
-                            case ParamKind.Vector3:
+                            case ShaderParamKind.Vector3:
                                 shader.SetVector3(e.Slot, new Vector3(e.Numeric.X, e.Numeric.Y, e.Numeric.Z));
                                 break;
-                            case ParamKind.Vector3Array:
+                            case ShaderParamKind.Vector3Array:
                                 if (e.RefValue is Vector3[] v3a) shader.SetVector3Array(e.Slot, v3a);
                                 break;
-                            case ParamKind.Vector4:
+                            case ShaderParamKind.Vector4:
                                 shader.SetVector4(e.Slot, e.Numeric);
                                 break;
-                            case ParamKind.Vector4Array:
+                            case ShaderParamKind.Vector4Array:
                                 if (e.RefValue is Vector4[] v4a) shader.SetVector4Array(e.Slot, v4a);
                                 break;
-                            case ParamKind.Matrix:
+                            case ShaderParamKind.Matrix:
                                 shader.SetMatrix(e.Slot, in e.MatrixValue);
                                 break;
-                            case ParamKind.MatrixArray:
+                            case ShaderParamKind.MatrixArray:
                                 if (e.RefValue is Matrix[] ma) shader.SetMatrixArray(e.Slot, ma);
                                 break;
-                            case ParamKind.Texture:
+                            case ShaderParamKind.Texture:
                                 var tex = e.RefValue as Texture;
                                 if (e.Slot == PrimaryTextureSlot && tex is not null)
                                     primaryTextureBound = true;
@@ -410,14 +661,23 @@ namespace Apotheosis.Runtime.Rendering.Materials
             return shader.TryApply(in context, TechniqueIndex, PassIndex);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int FindSlotLocked(int slot)
+        {
+            ReadOnlySpan<ParamEntry> entries = _params.AsReadOnlySpan();
+            for (int i = 0; i < entries.Length; i++)
+            {
+                if (entries[i].Slot == slot)
+                    return i;
+            }
+            return -1;
+        }
+
         private ref ParamEntry GetOrAddSlotLocked(int slot)
         {
-            int count = _params.Count;
-            for (int i = 0; i < count; i++)
-            {
-                if (_params[i].Slot == slot)
-                    return ref _params[i];
-            }
+            int index = FindSlotLocked(slot);
+            if (index >= 0)
+                return ref _params[index];
 
             ref ParamEntry added = ref _params.AddRef();
             added.Slot = slot;

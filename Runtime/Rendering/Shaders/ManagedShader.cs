@@ -48,6 +48,7 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         private Effect? _hotReloadedEffect;
 #endif
         private string[] _parameterNames;
+        private ShaderParamInfo[] _parameters;
         private string[] _boundParameterNames = Array.Empty<string>();
         private EffectParameter?[] _parameterCache;
 
@@ -65,12 +66,13 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         private GlobalOverrideFlags _pendingManualOverrides;
         private GlobalOverrideFlags _dirtyGlobalParams;
 
-        internal ManagedShader(ShaderModule owner, ShaderHandle handle, string assetPath, string[] parameterNames)
+        internal ManagedShader(ShaderModule owner, ShaderHandle handle, string assetPath, string[] parameterNames, ShaderParamInfo[]? parameters = null)
         {
             _owner = owner;
             Handle = handle;
             AssetPath = assetPath;
             _parameterNames = parameterNames;
+            _parameters = parameters ?? Array.Empty<ShaderParamInfo>();
             _parameterCache = parameterNames.Length > 0
                 ? new EffectParameter?[parameterNames.Length]
                 : Array.Empty<EffectParameter?>();
@@ -121,16 +123,48 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         /// <summary>已注册的自定义参数槽位总数。</summary>
         public int ParameterSlotCount => Volatile.Read(ref _parameterNames).Length;
 
+        /// <summary>已注册的自定义参数元数据只读视图。</summary>
+        /// <remarks>参数元数据为编译期生成布局；若热重载修改了 Shader 参数签名，需重新编译生成。</remarks>
+        public ReadOnlySpan<ShaderParamInfo> Parameters
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _parameters);
+        }
+
+        /// <summary>已注册的自定义参数元数据数量。</summary>
+        public int ParameterCount => Volatile.Read(ref _parameters).Length;
+
         /// <summary>已缓存的 Technique 数量。</summary>
         public int TechniqueCount => EnsureBound() ? _techniques.Length : 0;
 
-        /// <summary>为以空参数表注册的实例补充自定义参数名布局。</summary>
-        internal void EnsureParameterLayout(string[] parameterNames)
+        /// <summary>按名称查询自定义参数元数据。</summary>
+        public bool TryGetParam(string name, out ShaderParamInfo info)
         {
-            if (parameterNames.Length == 0 || Volatile.Read(ref _parameterNames).Length > 0)
-                return;
+            if (!string.IsNullOrEmpty(name))
+            {
+                ShaderParamInfo[] parameters = Volatile.Read(ref _parameters);
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    if (string.Equals(parameters[i].Name, name, StringComparison.Ordinal))
+                    {
+                        info = parameters[i];
+                        return true;
+                    }
+                }
+            }
 
-            Volatile.Write(ref _parameterNames, parameterNames);
+            info = default;
+            return false;
+        }
+
+        /// <summary>为以空参数表注册的实例补充自定义参数名与参数元数据布局。</summary>
+        internal void EnsureParameterLayout(string[]? parameterNames, ShaderParamInfo[]? parameters = null)
+        {
+            if (parameterNames is { Length: > 0 } && Volatile.Read(ref _parameterNames).Length == 0)
+                Volatile.Write(ref _parameterNames, parameterNames);
+
+            if (parameters is { Length: > 0 } && Volatile.Read(ref _parameters).Length == 0)
+                Volatile.Write(ref _parameters, parameters);
         }
 
         /// <inheritdoc />

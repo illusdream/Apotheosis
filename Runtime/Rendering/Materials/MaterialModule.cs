@@ -17,6 +17,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
         private const int InitialSlotCapacity = 256;
         private const int MaxPooledMaterials = 1024;
         private const int SpriteCachePruneIntervalFrames = 180;
+        private const string MaterialCapacityExceededMessage = "材质数量已达 2 字节 MaterialHandle 上限 (65535)。";
 
         private readonly struct SpriteMaterialKey
         {
@@ -137,36 +138,18 @@ namespace Apotheosis.Runtime.Rendering.Materials
             }
         }
 
+        /// <summary>克隆一份持久化材质副本，跨帧存活直至显式释放或卸载。</summary>
+        public MaterialHandle Clone(MaterialHandle sourceHandle)
+        {
+            lock (_lock)
+                return CloneLocked(sourceHandle, isTransient: false);
+        }
+
         /// <summary>克隆一份单帧有效的瞬时材质副本，帧末自动回收。</summary>
         public MaterialHandle CloneTransient(MaterialHandle sourceHandle)
         {
             lock (_lock)
-            {
-                if (RenderManager.IsUnloading || !_table.TryGetLocked(sourceHandle.Id, out ManagedMaterial? source))
-                    return MaterialHandle.Invalid;
-
-                // 预先确保队列容量与对象实例就绪，使 PublishLocked 成为不可失败的最终提交点
-                _transientIds.EnsureCapacity(_transientIds.Count + 1);
-                ManagedMaterial clone = _materialPool.Rent();
-                ushort id = 0;
-                try
-                {
-                    id = _table.AllocateIdLocked($"材质数量已达 2 字节 MaterialHandle 上限 ({ushort.MaxValue})。");
-                    var handle = new MaterialHandle(id);
-                    clone.CopyFrom(source, handle);
-                    _table.PublishLocked(id, clone, protect: false);
-                    _transientIds.Add(id);
-                    return handle;
-                }
-                catch
-                {
-                    clone.ClearForPool();
-                    _materialPool.Return(clone);
-                    if (id != 0)
-                        _table.RecycleUnusedIdLocked(id);
-                    throw;
-                }
-            }
+                return CloneLocked(sourceHandle, isTransient: true);
         }
 
         /// <summary>释放持久化材质句柄（延迟到帧末安全回收）。</summary>
@@ -177,6 +160,23 @@ namespace Apotheosis.Runtime.Rendering.Materials
 
             lock (_lock)
             {
+                if (_table.TryMarkPendingReleaseLocked(handle.Id))
+                    _pendingReleaseIds.Add(handle.Id);
+            }
+        }
+
+        /// <summary>解除内部受保护标记并延迟至帧末安全回收。</summary>
+        internal void ReleaseProtected(MaterialHandle handle)
+        {
+            if (!handle.IsValid)
+                return;
+
+            lock (_lock)
+            {
+                if (RenderManager.IsUnloading || !_table.TryGetLocked(handle.Id, out _))
+                    return;
+
+                _table.UnprotectLocked(handle.Id);
                 if (_table.TryMarkPendingReleaseLocked(handle.Id))
                     _pendingReleaseIds.Add(handle.Id);
             }
@@ -264,7 +264,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             ushort id = 0;
             try
             {
-                id = _table.AllocateIdLocked($"材质数量已达 2 字节 MaterialHandle 上限 ({ushort.MaxValue})。");
+                id = _table.AllocateIdLocked(MaterialCapacityExceededMessage);
                 var handle = new MaterialHandle(id);
                 mat.Reset(handle, shader, techniqueIndex, passIndex, blendState, depthStencilState, rasterizerState, sampler0, fallbackToMagicPixel);
 
@@ -278,6 +278,37 @@ namespace Apotheosis.Runtime.Rendering.Materials
             {
                 mat.ClearForPool();
                 _materialPool.Return(mat);
+                if (id != 0)
+                    _table.RecycleUnusedIdLocked(id);
+                throw;
+            }
+        }
+
+        private MaterialHandle CloneLocked(MaterialHandle sourceHandle, bool isTransient)
+        {
+            if (RenderManager.IsUnloading || !_table.TryGetLocked(sourceHandle.Id, out ManagedMaterial? source))
+                return MaterialHandle.Invalid;
+
+            // 瞬时克隆预先确保回收队列容量就绪，使 PublishLocked 成为不可失败的最终提交点
+            if (isTransient)
+                _transientIds.EnsureCapacity(_transientIds.Count + 1);
+
+            ManagedMaterial clone = _materialPool.Rent();
+            ushort id = 0;
+            try
+            {
+                id = _table.AllocateIdLocked(MaterialCapacityExceededMessage);
+                var handle = new MaterialHandle(id);
+                clone.CopyFrom(source, handle);
+                _table.PublishLocked(id, clone, protect: false);
+                if (isTransient)
+                    _transientIds.Add(id);
+                return handle;
+            }
+            catch
+            {
+                clone.ClearForPool();
+                _materialPool.Return(clone);
                 if (id != 0)
                     _table.RecycleUnusedIdLocked(id);
                 throw;
