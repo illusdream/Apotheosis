@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using Apotheosis.Runtime.Rendering.Commands;
 using Apotheosis.Runtime.Rendering.Geometry;
+using Apotheosis.Runtime.Rendering.Instances;
 using Apotheosis.Runtime.Rendering.Materials;
 using Apotheosis.Runtime.Rendering.PostProcess;
 using Apotheosis.Runtime.Rendering.Shaders;
@@ -45,6 +46,9 @@ namespace Apotheosis.Runtime.Rendering
 
         /// <summary>网格管理模块。</summary>
         public static MeshModule Meshes { get; } = new();
+
+        /// <summary>持久化渲染实例管理模块。</summary>
+        public static RenderInstanceModule Instances { get; } = new();
 
         /// <summary>渲染命令与合批调度模块。</summary>
         public static RenderCommandModule Commands { get; } = new();
@@ -149,6 +153,18 @@ namespace Apotheosis.Runtime.Rendering
             FlushTimingSafe(RenderTiming.AfterTiles);
         }
 
+        public override void OnWorldUnload()
+        {
+            if (_unloading)
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (!_unloading)
+                    Instances.Clear();
+            }
+        }
+
         public override void Unload()
         {
             // 先置位卸载标记并摘除事件，再通过 _lifecycleLock 与可能正在运行的 OnPreDraw / Flush / EndFrame 严格串行化
@@ -186,6 +202,7 @@ namespace Apotheosis.Runtime.Rendering
 
                 // 按依赖严格逆序卸载各渲染子模块（所有 GPU Buffer/RT 均安全派发到主线程释放）
                 PostProcess.Unload();
+                Instances.Unload();
                 Commands.Unload();
                 Meshes.Unload();
                 Materials.Unload();
@@ -215,6 +232,7 @@ namespace Apotheosis.Runtime.Rendering
                 return;
 
             Action? submitHandlers;
+            bool hasInstances;
             lock (_lifecycleLock)
             {
                 if (_unloading)
@@ -228,18 +246,24 @@ namespace Apotheosis.Runtime.Rendering
                 _lastDeltaTime = (float)gameTime.ElapsedGameTime.TotalSeconds;
                 _contextCaptured = false;
                 submitHandlers = OnPreDrawSubmit;
-                if (submitHandlers is not null)
+                hasInstances = !Main.gameMenu && Instances.ActiveCount > 0;
+                if (hasInstances || submitHandlers is not null)
                     Interlocked.Increment(ref _activePreDrawSubmitCount);
             }
 
-            // 锁外触发帧前提交事件，避免订阅方内部持锁或提交命令引发锁序死锁
-            if (submitHandlers is not null)
+            // 锁外提交持久化渲染实例并触发帧前提交事件，避免订阅方内部持锁或提交命令引发锁序死锁
+            if (hasInstances || submitHandlers is not null)
             {
                 try
                 {
                     Volatile.Write(ref _preDrawSubmitThreadId, Environment.CurrentManagedThreadId);
                     if (!_unloading)
-                        submitHandlers.Invoke();
+                    {
+                        if (hasInstances && !Main.gameMenu)
+                            Instances.SubmitAll(Commands);
+
+                        submitHandlers?.Invoke();
+                    }
                 }
                 finally
                 {
