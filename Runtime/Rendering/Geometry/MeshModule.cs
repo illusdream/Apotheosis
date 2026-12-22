@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Collections;
+using Apotheosis.Runtime.Foundation.Transform;
 using Microsoft.Xna.Framework.Graphics;
 
 namespace Apotheosis.Runtime.Rendering.Geometry
@@ -14,6 +15,7 @@ namespace Apotheosis.Runtime.Rendering.Geometry
     {
         private const int InitialSlotCapacity = 256;
         private const int MaxPooledMeshes = 512;
+        private const string SlotLimitExceededMessage = "网格数量已达 2 字节 MeshHandle 上限 (65535)。";
 
         private enum RetirementKind : byte
         {
@@ -25,6 +27,8 @@ namespace Apotheosis.Runtime.Rendering.Geometry
             UnregisterOnly = 2,
             /// <summary>注销网格并释放其资源。</summary>
             UnregisterAndDispose = 3,
+            /// <summary>注销静态网格实例并归还静态网格实例池。</summary>
+            ReturnStaticInstancePool = 4,
         }
 
         private readonly struct PendingRetirement
@@ -43,6 +47,7 @@ namespace Apotheosis.Runtime.Rendering.Geometry
         private readonly UShortSlotTable<IMesh> _table = new(InitialSlotCapacity);
         private readonly BoundedObjectPool<DynamicMesh> _dynamicPool = new(32, MaxPooledMeshes);
         private readonly BoundedObjectPool<InstancedMesh> _instancedPool = new(16, MaxPooledMeshes);
+        private readonly BoundedObjectPool<StaticMeshInstance> _staticInstancePool = new(32, MaxPooledMeshes, static () => new StaticMeshInstance());
         private readonly List<PendingRetirement> _pendingRetirements = new();
 
         private EpochCachedHandle<MeshHandle> _unitQuad2D;
@@ -128,6 +133,28 @@ namespace Apotheosis.Runtime.Rendering.Geometry
         /// <summary>标记实例化网格待归还对象池：延迟到帧末 <see cref="EndFrame"/> 安全回收。</summary>
         public void ReleaseInstanced(MeshHandle handle) => ScheduleRetirement(handle, RetirementKind.ReturnInstancedPool);
 
+        /// <summary>从对象池租借一个共享静态网格实例代理并绑定可选变换节点。</summary>
+        public MeshHandle AcquireStaticInstance(MeshHandle sharedStaticMesh, TransformHandle transformNodeHandle = default)
+            => AcquireStaticInstanceCore(sharedStaticMesh, transformNodeHandle, Transform3D.Identity, useLocalTransform: false);
+
+        /// <summary>从对象池租借一个共享静态网格实例代理并启用局部静态变换。</summary>
+        public MeshHandle AcquireStaticInstance(MeshHandle sharedStaticMesh, Transform3D localTransform)
+            => AcquireStaticInstanceCore(sharedStaticMesh, default, localTransform, useLocalTransform: true);
+
+        /// <summary>标记静态网格实例待归还对象池：延迟到帧末 <see cref="EndFrame"/> 安全回收复用，不释放底层共享网格。</summary>
+        public void ReleaseStaticInstance(MeshHandle handle)
+        {
+            if (!handle.IsValid)
+                return;
+
+            lock (_lock)
+            {
+                // 仅允许回收 StaticMeshInstance，防止误传共享 StaticMesh 句柄导致底模被注销释放
+                if (_table.TryGetLocked(handle.Id, out IMesh? mesh) && mesh is StaticMeshInstance)
+                    ScheduleRetirementLocked(handle.Id, RetirementKind.ReturnStaticInstancePool);
+            }
+        }
+
         /// <summary>标记自定义网格待注销：延迟到帧末 <see cref="EndFrame"/> 回收槽位并在主线程安全释放 GPU 资源。</summary>
         public void Unregister(MeshHandle handle, bool disposeMesh = true)
             => ScheduleRetirement(handle, disposeMesh ? RetirementKind.UnregisterAndDispose : RetirementKind.UnregisterOnly);
@@ -164,6 +191,11 @@ namespace Apotheosis.Runtime.Rendering.Geometry
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public DynamicMesh GetDynamic(MeshHandle handle) => Get<DynamicMesh>(handle);
 
+        /// <summary>便捷获取 <see cref="StaticMeshInstance"/>，句柄无效或类型不匹配时返回 <c>null</c>。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public StaticMeshInstance? GetStaticInstance(MeshHandle handle)
+            => TryGet(handle, out IMesh? mesh) && mesh is StaticMeshInstance smi ? smi : null;
+
         /// <summary>每帧绘制全部结束后在主线程统一执行延迟回收与 GPU Buffer 释放，杜绝同帧 Use-After-Free / ABA。</summary>
         internal void EndFrame()
         {
@@ -193,9 +225,15 @@ namespace Apotheosis.Runtime.Rendering.Geometry
                             _instancedPool.Return(inst);
                             break;
 
+                        case RetirementKind.ReturnStaticInstancePool when removed is StaticMeshInstance smi:
+                            smi.ResetForPool();
+                            _staticInstancePool.Return(smi);
+                            break;
+
                         case RetirementKind.UnregisterAndDispose:
                         case RetirementKind.ReturnDynamicPool:
                         case RetirementKind.ReturnInstancedPool:
+                        case RetirementKind.ReturnStaticInstancePool:
                             toDispose ??= new List<IMesh>();
                             toDispose.Add(removed);
                             break;
@@ -205,7 +243,8 @@ namespace Apotheosis.Runtime.Rendering.Geometry
                 _pendingRetirements.Clear();
             }
 
-            GpuResourceHelper.DisposeAllOnMainThread(toDispose);
+            if (toDispose is not null)
+                GpuResourceHelper.DisposeAllOnMainThread(toDispose);
         }
 
         internal void Unload()
@@ -217,6 +256,7 @@ namespace Apotheosis.Runtime.Rendering.Geometry
                 _table.ClearLocked(ref toDispose);
                 _dynamicPool.Clear();
                 _instancedPool.Clear();
+                _staticInstancePool.Clear();
                 _pendingRetirements.Clear();
                 _unitQuad2D.Invalidate();
                 _unitCube3D.Invalidate();
@@ -225,16 +265,55 @@ namespace Apotheosis.Runtime.Rendering.Geometry
             GpuResourceHelper.DisposeAllOnMainThread(toDispose);
         }
 
+        private MeshHandle AcquireStaticInstanceCore(MeshHandle sharedStaticMesh, TransformHandle transformNodeHandle, Transform3D localTransform, bool useLocalTransform)
+        {
+            if (RenderManager.IsUnloading || !sharedStaticMesh.IsValid)
+                return MeshHandle.Invalid;
+
+            lock (_lock)
+            {
+                if (RenderManager.IsUnloading)
+                    return MeshHandle.Invalid;
+
+                // 仅允许指向有效未释放的纯 StaticMesh，拒绝 StaticMeshInstance/DynamicMesh/InstancedMesh 嵌套引用
+                if (!_table.TryGetLocked(sharedStaticMesh.Id, out IMesh? raw) || raw is not StaticMesh sm || sm.IsDisposed)
+                    return MeshHandle.Invalid;
+
+                StaticMeshInstance instance = _staticInstancePool.Rent();
+                instance.Initialize(sharedStaticMesh, sm, transformNodeHandle, localTransform, useLocalTransform);
+                try
+                {
+                    MeshHandle handle = RegisterLocked(instance, protectFromExternalUnregister: false);
+                    if (!handle.IsValid)
+                    {
+                        instance.ResetForPool();
+                        _staticInstancePool.Return(instance);
+                    }
+
+                    return handle;
+                }
+                catch
+                {
+                    instance.ResetForPool();
+                    _staticInstancePool.Return(instance);
+                    throw;
+                }
+            }
+        }
+
         private void ScheduleRetirement(MeshHandle handle, RetirementKind kind)
         {
             if (!handle.IsValid)
                 return;
 
             lock (_lock)
-            {
-                if (_table.TryMarkPendingReleaseLocked(handle.Id))
-                    _pendingRetirements.Add(new PendingRetirement(handle.Id, kind));
-            }
+                ScheduleRetirementLocked(handle.Id, kind);
+        }
+
+        private void ScheduleRetirementLocked(ushort id, RetirementKind kind)
+        {
+            if (_table.TryMarkPendingReleaseLocked(id))
+                _pendingRetirements.Add(new PendingRetirement(id, kind));
         }
 
         private MeshHandle RegisterLocked(IMesh mesh, bool protectFromExternalUnregister)
@@ -242,7 +321,7 @@ namespace Apotheosis.Runtime.Rendering.Geometry
             if (RenderManager.IsUnloading)
                 return MeshHandle.Invalid;
 
-            ushort id = _table.AllocateIdLocked($"网格数量已达 2 字节 MeshHandle 上限 ({ushort.MaxValue})。");
+            ushort id = _table.AllocateIdLocked(SlotLimitExceededMessage);
             _table.PublishLocked(id, mesh, protectFromExternalUnregister);
             return new MeshHandle(id);
         }

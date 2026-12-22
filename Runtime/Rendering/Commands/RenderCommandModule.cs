@@ -430,7 +430,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
                         if (instSpan.IsEmpty || !baseHandle.IsValid)
                             continue;
 
-                        if (!meshes.TryGet(baseHandle, out IMesh? baseObj) || baseObj is not IStaticGpuMesh baseStatic)
+                        if (!meshes.TryGet(baseHandle, out IMesh? baseObj) || baseObj is not StaticMesh baseStatic)
                             continue;
 
                         int basePrimCount = CalculatePrimitiveCount(baseStatic.PrimitiveType, baseStatic.IndexCount);
