@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Apotheosis.Runtime.Foundation.Collections;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -45,6 +46,9 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         private readonly CommandBucket[] _buckets;
 
+        // 按 TargetId 索引的无锁 O(1) 手动待刷计数（每条 Manual 命令或新建精灵槽 +1，Flush/FlushTarget/EndFrame 锁内按提取条数扣减，Unload 清零）
+        private readonly int[] _manualPendingCount = new int[256];
+
         // 按 RenderTiming 独立分桶的 2D 精灵复用池：Flush 时原子摘取当前批，彻底消除工作线程读写竞态与同帧漏绘
         private readonly object _spriteLock = new();
         private readonly SpriteTimingBucket[] _spriteBuckets;
@@ -81,6 +85,10 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         /// <summary>获取上一完整帧指定 <see cref="RenderTiming"/> 的渲染统计快照。</summary>
         public RenderTimingStats GetLastFrameStats(RenderTiming timing) => _lastFrameStats[(int)timing];
+
+        /// <summary>查询指定手动目标在当前帧是否仍有待刷出的命令或精灵批次。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool HasPendingManualCommands(RenderTargetHandle target) => Volatile.Read(ref _manualPendingCount[target.Id]) > 0;
 
         /// <summary>获取上一完整帧所有阶段汇总后的总计统计。</summary>
         public RenderTimingStats GetLastFrameTotalStats()
@@ -194,6 +202,8 @@ namespace Apotheosis.Runtime.Rendering.Commands
                     listIndex = timingBucket.ActiveSlots.Count;
                     timingBucket.ActiveSlots.Add(slot);
                     timingBucket.ActiveMap[bucketKey] = listIndex;
+                    if (timing == RenderTiming.Manual)
+                        Interlocked.Increment(ref _manualPendingCount[target.Id]);
                 }
 
                 timingBucket.ActiveSlots[listIndex].Mesh.AddSpriteQuad(
@@ -220,8 +230,16 @@ namespace Apotheosis.Runtime.Rendering.Commands
             for (int i = 0; i < _buckets.Length; i++)
             {
                 CommandBucket bucket = _buckets[i];
+                bool isManual = i == (int)RenderTiming.Manual;
                 lock (bucket.Lock)
                 {
+                    if (isManual && bucket.Commands.Count > 0)
+                    {
+                        ReadOnlySpan<RenderCommand> cmds = bucket.Commands.AsReadOnlySpan();
+                        for (int j = 0; j < cmds.Length; j++)
+                            Interlocked.Decrement(ref _manualPendingCount[cmds[j].Target.Id]);
+                    }
+
                     bucket.Commands.Clear(clearReferences: false);
                 }
             }
@@ -234,9 +252,13 @@ namespace Apotheosis.Runtime.Rendering.Commands
                     if (sb.ActiveSlots.Count == 0)
                         continue;
 
+                    bool isManual = i == (int)RenderTiming.Manual;
                     for (int j = 0; j < sb.ActiveSlots.Count; j++)
                     {
                         SpriteBucketSlot slot = sb.ActiveSlots[j];
+                        if (isManual)
+                            Interlocked.Decrement(ref _manualPendingCount[new RenderCommand(slot.BucketKey).Target.Id]);
+
                         slot.Mesh.Clear();
                         slot.BucketKey = 0;
                         if (!_idleSpriteSlots.Return(in slot))
@@ -255,6 +277,10 @@ namespace Apotheosis.Runtime.Rendering.Commands
             if (Main.dedServ || RenderManager.IsUnloading)
                 return;
 
+            RenderManager.Shaders.AssertMainThread("RenderCommandModule.Flush");
+
+            bool isManual = timing == RenderTiming.Manual;
+
             // 1. 原子摘取普通命令桶
             CommandBucket bucket = _buckets[(int)timing];
             _sortScratch.Clear(clearReferences: false);
@@ -262,7 +288,14 @@ namespace Apotheosis.Runtime.Rendering.Commands
             {
                 if (bucket.Commands.Count > 0)
                 {
-                    _sortScratch.AddRange(bucket.Commands.AsReadOnlySpan());
+                    ReadOnlySpan<RenderCommand> cmds = bucket.Commands.AsReadOnlySpan();
+                    if (isManual)
+                    {
+                        for (int i = 0; i < cmds.Length; i++)
+                            Interlocked.Decrement(ref _manualPendingCount[cmds[i].Target.Id]);
+                    }
+
+                    _sortScratch.AddRange(cmds);
                     bucket.Commands.Clear(clearReferences: false);
                 }
             }
@@ -274,18 +307,112 @@ namespace Apotheosis.Runtime.Rendering.Commands
                 SpriteTimingBucket sb = _spriteBuckets[(int)timing];
                 if (sb.ActiveSlots.Count > 0)
                 {
+                    if (isManual)
+                    {
+                        for (int i = 0; i < sb.ActiveSlots.Count; i++)
+                            Interlocked.Decrement(ref _manualPendingCount[new RenderCommand(sb.ActiveSlots[i].BucketKey).Target.Id]);
+                    }
+
                     _flushingSpriteSlots.AddRange(sb.ActiveSlots);
                     sb.ActiveSlots.Clear();
                     sb.ActiveMap.Clear();
                 }
             }
 
-            int spriteSlotCount = _flushingSpriteSlots.Count;
-            if (_sortScratch.Count == 0 && spriteSlotCount == 0)
+            if (_sortScratch.Count == 0 && _flushingSpriteSlots.Count == 0)
                 return;
 
+            ExecuteExtracted(timing);
+        }
+
+        /// <summary>在主线程按目标粒度刷出 <see cref="RenderTiming.Manual"/> 桶中指定目标的待渲染命令与精灵批次。</summary>
+        internal void FlushTarget(RenderTargetHandle target)
+        {
+            if (Main.dedServ || RenderManager.IsUnloading
+                || !RenderManager.Targets.TryGetTiming(target, out RenderTiming timing)
+                || timing != RenderTiming.Manual
+                || !HasPendingManualCommands(target))
+                return;
+
+            RenderManager.Shaders.AssertMainThread("RenderCommandModule.FlushTarget");
+
+            // 1. 从 Manual 命令桶按目标原地压缩提取（0 GC，保留其余目标的待刷命令）
+            _sortScratch.Clear(clearReferences: false);
+            int extractedCmds = 0;
+            CommandBucket bucket = _buckets[(int)RenderTiming.Manual];
+            lock (bucket.Lock)
+            {
+                Span<RenderCommand> cmds = bucket.Commands.AsSpan();
+                int keep = 0;
+                for (int i = 0; i < cmds.Length; i++)
+                {
+                    RenderCommand cmd = cmds[i];
+                    if (cmd.Target == target)
+                    {
+                        _sortScratch.Add(in cmd);
+                        extractedCmds++;
+                    }
+                    else
+                    {
+                        if (keep != i)
+                            cmds[keep] = cmd;
+                        keep++;
+                    }
+                }
+
+                if (extractedCmds > 0)
+                    bucket.Commands.SetCount(keep, clearReferences: false);
+            }
+
+            // 2. 从 Manual 精灵桶按目标 swap-remove 提取，并同步维护 ActiveMap 下标（0 GC）
+            _flushingSpriteSlots.Clear();
+            int extractedSpriteSlots = 0;
+            lock (_spriteLock)
+            {
+                SpriteTimingBucket sb = _spriteBuckets[(int)RenderTiming.Manual];
+                List<SpriteBucketSlot> slots = sb.ActiveSlots;
+                int i = 0;
+                while (i < slots.Count)
+                {
+                    SpriteBucketSlot slot = slots[i];
+                    if (new RenderCommand(slot.BucketKey).Target == target)
+                    {
+                        _flushingSpriteSlots.Add(slot);
+                        sb.ActiveMap.Remove(slot.BucketKey);
+
+                        int lastIndex = slots.Count - 1;
+                        if (i != lastIndex)
+                        {
+                            SpriteBucketSlot moved = slots[lastIndex];
+                            slots[i] = moved;
+                            sb.ActiveMap[moved.BucketKey] = i;
+                        }
+
+                        slots.RemoveAt(lastIndex);
+                        extractedSpriteSlots++;
+                    }
+                    else
+                    {
+                        i++;
+                    }
+                }
+            }
+
+            int totalExtracted = extractedCmds + extractedSpriteSlots;
+            if (totalExtracted > 0)
+                Interlocked.Add(ref _manualPendingCount[target.Id], -totalExtracted);
+
+            if (totalExtracted == 0)
+                return;
+
+            ExecuteExtracted(RenderTiming.Manual);
+        }
+
+        private void ExecuteExtracted(RenderTiming timing)
+        {
             try
             {
+                int spriteSlotCount = _flushingSpriteSlots.Count;
                 if (spriteSlotCount > 0)
                 {
                     Span<RenderCommand> dst = _sortScratch.AllocateSpan(spriteSlotCount);
@@ -297,12 +424,12 @@ namespace Apotheosis.Runtime.Rendering.Commands
                 }
 
                 int count = _sortScratch.Count;
+                if (count == 0)
+                    return;
 
                 GraphicsDevice? gd = Main.graphics?.GraphicsDevice;
                 if (gd is null || gd.IsDisposed)
                     return;
-
-                RenderManager.Shaders.AssertMainThread($"RenderCommandModule.Flush({timing})");
 
                 // Pass 1: 原地排序 8B RenderCommand（纯 ulong[]，L2 Cache 友好）
                 if (count > 1)
@@ -332,6 +459,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
                     ExecuteBatches(gd, ref drawCalls, ref primitivesDrawn, ref instancesDrawn);
                 }
 
+                // 累加统计（支持 RenderTiming.Manual 单帧多次 FlushTarget 汇总）
                 ref RenderTimingStats cur = ref _currentStats[(int)timing];
                 cur = new RenderTimingStats(
                     cur.CommandsSubmitted + count,
@@ -360,6 +488,8 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
                     _flushingSpriteSlots.Clear();
                 }
+
+                _sortScratch.Clear(clearReferences: false);
             }
         }
 
@@ -391,6 +521,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
             _uploadVerts.Clear(clearReferences: false);
             _uploadIndices.Clear(clearReferences: false);
             _uploadInstances.Clear(clearReferences: false);
+            Array.Clear(_manualPendingCount, 0, _manualPendingCount.Length);
             Array.Clear(_currentStats, 0, _currentStats.Length);
             Array.Clear(_lastFrameStats, 0, _lastFrameStats.Length);
 
@@ -763,6 +894,8 @@ namespace Apotheosis.Runtime.Rendering.Commands
                     return;
 
                 bucket.Commands.Add(in cmd);
+                if (timing == RenderTiming.Manual)
+                    Interlocked.Increment(ref _manualPendingCount[cmd.Target.Id]);
             }
         }
 

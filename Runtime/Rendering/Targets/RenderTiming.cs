@@ -24,10 +24,14 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
         /// <summary><c>On_Main.DrawInterface</c> 之后（UI 之上，仍位于 DebugTool ImGui 之下）。</summary>
         AfterInterface = 5,
+
+        // 后续若需新增全局内置时机须插在 Manual 之前，以保证 (int)RenderTiming.Manual 始终等于固定内置目标槽位数
+        /// <summary>由宿主按目标粒度手动触发的刷新时机。</summary>
+        Manual = 6,
     }
 
     internal static class RenderTimingConstants
     {
-        public const int Count = 6;
+        public const int Count = (int)RenderTiming.Manual + 1;
     }
 }

@@ -345,6 +345,21 @@ namespace Apotheosis.Runtime.Rendering
             FlushTimingSafe(RenderTiming.AfterInterface, invalidateBefore: true);
         }
 
+        /// <summary>在生命周期锁保护下按目标粒度刷出 <see cref="RenderTiming.Manual"/> 目标的待渲染批次。</summary>
+        internal static void FlushTargetSafe(RenderTargetHandle target)
+        {
+            if (_unloading || Main.dedServ || !Commands.HasPendingManualCommands(target))
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (_unloading || Main.dedServ)
+                    return;
+
+                Commands.FlushTarget(target);
+            }
+        }
+
         private static void FlushTimingSafe(RenderTiming timing, bool invalidateBefore = false, bool invalidateAfter = false)
         {
             if (_unloading || Main.dedServ)
