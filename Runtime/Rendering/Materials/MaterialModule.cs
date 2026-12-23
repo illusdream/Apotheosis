@@ -25,13 +25,15 @@ namespace Apotheosis.Runtime.Rendering.Materials
             public readonly BlendState Blend;
             public readonly SamplerState Sampler;
             public readonly bool IsInstanced;
+            public readonly bool IsLit;
 
-            public SpriteMaterialKey(Texture2D texture, BlendState blend, SamplerState sampler, bool isInstanced)
+            public SpriteMaterialKey(Texture2D texture, BlendState blend, SamplerState sampler, bool isInstanced, bool isLit)
             {
                 Texture = texture;
                 Blend = blend;
                 Sampler = sampler;
                 IsInstanced = isInstanced;
+                IsLit = isLit;
             }
         }
 
@@ -40,10 +42,10 @@ namespace Apotheosis.Runtime.Rendering.Materials
             public static readonly SpriteMaterialKeyComparer Instance = new();
 
             public bool Equals(SpriteMaterialKey x, SpriteMaterialKey y)
-                => x.IsInstanced == y.IsInstanced && ReferenceEquals(x.Texture, y.Texture) && ReferenceEquals(x.Blend, y.Blend) && ReferenceEquals(x.Sampler, y.Sampler);
+                => x.IsInstanced == y.IsInstanced && x.IsLit == y.IsLit && ReferenceEquals(x.Texture, y.Texture) && ReferenceEquals(x.Blend, y.Blend) && ReferenceEquals(x.Sampler, y.Sampler);
 
             public int GetHashCode(SpriteMaterialKey obj)
-                => HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Texture), RuntimeHelpers.GetHashCode(obj.Blend), RuntimeHelpers.GetHashCode(obj.Sampler), obj.IsInstanced);
+                => HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Texture), RuntimeHelpers.GetHashCode(obj.Blend), RuntimeHelpers.GetHashCode(obj.Sampler), obj.IsInstanced, obj.IsLit);
         }
 
         private readonly object _lock = new();
@@ -101,19 +103,27 @@ namespace Apotheosis.Runtime.Rendering.Materials
 
         /// <summary>获取或创建指定贴图与采样/混合状态对应的 2D 精灵材质。</summary>
         public MaterialHandle GetOrCreateSpriteMaterial(Texture2D texture, BlendState? blendState = null, SamplerState? samplerState = null)
-            => GetOrCreateDefaultBatchMaterial(texture, blendState, samplerState, isInstanced: false);
+            => GetOrCreateDefaultBatchMaterial(texture, blendState, samplerState, isInstanced: false, isLit: false);
 
         /// <summary>获取或创建指定贴图与采样/混合状态对应的硬件实例化材质。</summary>
         public MaterialHandle GetOrCreateInstancedMaterial(Texture2D texture, BlendState? blendState = null, SamplerState? samplerState = null)
-            => GetOrCreateDefaultBatchMaterial(texture, blendState, samplerState, isInstanced: true);
+            => GetOrCreateDefaultBatchMaterial(texture, blendState, samplerState, isInstanced: true, isLit: false);
 
-        private MaterialHandle GetOrCreateDefaultBatchMaterial(Texture2D texture, BlendState? blendState, SamplerState? samplerState, bool isInstanced)
+        /// <summary>获取或创建指定贴图与采样/混合状态对应的受世界光照 2D 精灵材质。</summary>
+        public MaterialHandle GetOrCreateLitSpriteMaterial(Texture2D texture, BlendState? blend = null, SamplerState? sampler = null)
+            => GetOrCreateDefaultBatchMaterial(texture, blend, sampler, isInstanced: false, isLit: true);
+
+        /// <summary>获取或创建指定贴图与采样/混合状态对应的受世界光照硬件实例化材质。</summary>
+        public MaterialHandle GetOrCreateLitInstancedMaterial(Texture2D texture, BlendState? blend = null, SamplerState? sampler = null)
+            => GetOrCreateDefaultBatchMaterial(texture, blend, sampler, isInstanced: true, isLit: true);
+
+        private MaterialHandle GetOrCreateDefaultBatchMaterial(Texture2D texture, BlendState? blendState, SamplerState? samplerState, bool isInstanced, bool isLit)
         {
             ArgumentNullException.ThrowIfNull(texture);
 
             BlendState blend = blendState ?? BlendState.AlphaBlend;
             SamplerState sampler = samplerState ?? SamplerState.LinearClamp;
-            var key = new SpriteMaterialKey(texture, blend, sampler, isInstanced);
+            var key = new SpriteMaterialKey(texture, blend, sampler, isInstanced, isLit);
 
             lock (_lock)
             {
@@ -123,14 +133,30 @@ namespace Apotheosis.Runtime.Rendering.Materials
                 if (_spriteMaterialCache.TryGetValue(key, out MaterialHandle cached))
                     return cached;
 
-                int techIndex = isInstanced ? Core_DefaultBatchShader.Technique_InstancedTech : Core_DefaultBatchShader.Technique_StandardTech;
-                int passIndex = isInstanced ? Core_DefaultBatchShader.Pass_InstancedTech_DefaultPass : Core_DefaultBatchShader.Pass_StandardTech_DefaultPass;
+                ShaderHandle shader;
+                int techIndex;
+                int passIndex;
+                int imageSlot;
+                if (isLit)
+                {
+                    shader = Assets.Shaders.Core.DefaultBatchLit;
+                    techIndex = isInstanced ? Core_DefaultBatchLitShader.Technique_InstancedTech : Core_DefaultBatchLitShader.Technique_StandardTech;
+                    passIndex = isInstanced ? Core_DefaultBatchLitShader.Pass_InstancedTech_DefaultPass : Core_DefaultBatchLitShader.Pass_StandardTech_DefaultPass;
+                    imageSlot = Core_DefaultBatchLitShader.Slot_uImage0;
+                }
+                else
+                {
+                    shader = Assets.Shaders.Core.DefaultBatch;
+                    techIndex = isInstanced ? Core_DefaultBatchShader.Technique_InstancedTech : Core_DefaultBatchShader.Technique_StandardTech;
+                    passIndex = isInstanced ? Core_DefaultBatchShader.Pass_InstancedTech_DefaultPass : Core_DefaultBatchShader.Pass_StandardTech_DefaultPass;
+                    imageSlot = Core_DefaultBatchShader.Slot_uImage0;
+                }
 
                 // 先完整配置贴图再发布到槽位表，避免并发读线程观察到未绑定贴图的半成品材质
-                MaterialHandle handle = CreateLocked(Assets.Shaders.Core.DefaultBatch, techIndex, passIndex,
+                MaterialHandle handle = CreateLocked(shader, techIndex, passIndex,
                     blend, DepthStencilState.None, RasterizerState.CullNone, sampler,
                     fallbackToMagicPixel: true, protectFromExternalRelease: true,
-                    initialTextureSlot: Core_DefaultBatchShader.Slot_uImage0, initialTexture: texture);
+                    initialTextureSlot: imageSlot, initialTexture: texture);
 
                 if (handle.IsValid)
                     _spriteMaterialCache[key] = handle;

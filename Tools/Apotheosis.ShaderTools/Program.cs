@@ -205,12 +205,14 @@ internal static class Program
                     break;
 
                 case "uTransformMatrix":
+                case "uInvTransformMatrix":
                     if (!(paramType == D3dxParameterType.Float
                           && paramClass is D3dxParameterClass.MatrixRows or D3dxParameterClass.MatrixColumns
                           && p.Rows == 4 && p.Columns == 4 && p.Elements == 0))
                     {
                         Console.Error.WriteLine(
-                            $"{xnbPath}(1,1): error APOSH005: 着色器 {relPath} 中的内置全局参数 uTransformMatrix 必须为 float4x4 矩阵（实际: type={paramType}, class={paramClass}, rows={p.Rows}, cols={p.Columns}, elems={p.Elements}）。");
+                            $"{xnbPath}(1,1): error APOSH005: 着色器 {relPath} 中的内置全局参数 {p.Name} 必须为 float4x4 矩阵"
+                            + $"（实际: type={paramType}, class={paramClass}, rows={p.Rows}, cols={p.Columns}, elems={p.Elements}）。");
                         valid = false;
                     }
                     break;
@@ -221,6 +223,26 @@ internal static class Program
                     {
                         Console.Error.WriteLine(
                             $"{xnbPath}(1,1): error APOSH005: 着色器 {relPath} 中的内置全局参数 {p.Name} 必须为 float2 向量（实际: type={paramType}, class={paramClass}, rows={p.Rows}, cols={p.Columns}, elems={p.Elements}）。");
+                        valid = false;
+                    }
+                    break;
+
+                case "uWorldLightMap":
+                    if (!(paramType == D3dxParameterType.Texture2D && paramClass == D3dxParameterClass.Object && p.Elements == 0))
+                    {
+                        Console.Error.WriteLine(
+                            $"{xnbPath}(1,1): error APOSH005: 着色器 {relPath} 中的内置全局参数 uWorldLightMap 必须为 texture2D"
+                            + $"（实际: type={paramType}, class={paramClass}, rows={p.Rows}, cols={p.Columns}, elems={p.Elements}）。");
+                        valid = false;
+                    }
+                    break;
+
+                case "uWorldLightBounds":
+                    if (!(paramType == D3dxParameterType.Float && paramClass == D3dxParameterClass.Vector && p.Columns == 4 && p.Elements == 0))
+                    {
+                        Console.Error.WriteLine(
+                            $"{xnbPath}(1,1): error APOSH005: 着色器 {relPath} 中的内置全局参数 uWorldLightBounds 必须为 float4 向量"
+                            + $"（实际: type={paramType}, class={paramClass}, rows={p.Rows}, cols={p.Columns}, elems={p.Elements}）。");
                         valid = false;
                     }
                     break;

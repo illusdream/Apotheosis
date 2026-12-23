@@ -6,6 +6,7 @@ using System.Threading;
 using Apotheosis.Runtime.Rendering.Commands;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Instances;
+using Apotheosis.Runtime.Rendering.Lighting;
 using Apotheosis.Runtime.Rendering.Materials;
 using Apotheosis.Runtime.Rendering.Players;
 using Apotheosis.Runtime.Rendering.PostProcess;
@@ -59,6 +60,9 @@ namespace Apotheosis.Runtime.Rendering
 
         /// <summary>玩家 5 夹层虚拟目标与哨兵分段重放模块。</summary>
         public static PlayerLayerRenderModule PlayerLayers { get; } = new();
+
+        /// <summary>世界光照纹理采集与绑定模块。</summary>
+        public static WorldLightMapModule LightMap { get; } = new();
 
         /// <summary>当前帧渲染上下文快照。</summary>
         public static RenderFrameContext FrameContext => FrameContextRef;
@@ -134,6 +138,7 @@ namespace Apotheosis.Runtime.Rendering
                 Main.OnPreDraw += OnPreDraw;
                 On_Main.DoDraw += Hook_DoDraw;
                 On_Main.DoDraw_UpdateCameraPosition += Hook_DoDraw_UpdateCameraPosition;
+                On_Lighting.LightTiles += Hook_Lighting_LightTiles;
                 On_Main.DrawProjectiles += Hook_DrawProjectiles;
                 On_Main.DrawDust += Hook_DrawDust;
                 On_FilterManager.EndCapture_RenderTarget2D_RenderTarget2D_RenderTarget2D += Hook_FilterManager_EndCapture;
@@ -169,6 +174,7 @@ namespace Apotheosis.Runtime.Rendering
                 {
                     Instances.Clear();
                     PlayerLayers.Clear();
+                    LightMap.ResetWorldState();
                 }
             }
         }
@@ -183,6 +189,7 @@ namespace Apotheosis.Runtime.Rendering
                 Main.OnPreDraw -= OnPreDraw;
                 On_Main.DoDraw -= Hook_DoDraw;
                 On_Main.DoDraw_UpdateCameraPosition -= Hook_DoDraw_UpdateCameraPosition;
+                On_Lighting.LightTiles -= Hook_Lighting_LightTiles;
                 On_Main.DrawProjectiles -= Hook_DrawProjectiles;
                 On_Main.DrawDust -= Hook_DrawDust;
                 On_FilterManager.EndCapture_RenderTarget2D_RenderTarget2D_RenderTarget2D -= Hook_FilterManager_EndCapture;
@@ -216,6 +223,7 @@ namespace Apotheosis.Runtime.Rendering
                 Commands.Unload();
                 Meshes.Unload();
                 Materials.Unload();
+                LightMap.Unload();
                 Targets.Unload();
                 Shaders.Unload();
 
@@ -255,6 +263,9 @@ namespace Apotheosis.Runtime.Rendering
                 _frameCounter++;
                 _lastDeltaTime = (float)gameTime.ElapsedGameTime.TotalSeconds;
                 _contextCaptured = false;
+                // 避免保存退出已进主菜单、后台 OnWorldUnload 尚未触发期间继续绑定旧世界光照图
+                if (Main.gameMenu && LightMap.HasCapturedLightMap)
+                    LightMap.ResetWorldState();
                 submitHandlers = OnPreDrawSubmit;
                 hasInstances = !Main.gameMenu && Instances.ActiveCount > 0;
                 if (hasInstances || submitHandlers is not null)
@@ -312,7 +323,26 @@ namespace Apotheosis.Runtime.Rendering
             orig();
             if (!_unloading && !Main.dedServ)
                 PostProcess.NotifyPreDrawViewEffects(Main.GameViewMatrix.Effects);
+            // PreDrawOffscreen 早于本帧 LightTiles，受光着色器此时使用上一帧光照图或纯白回退图
             FlushTimingSafe(RenderTiming.PreDrawOffscreen, invalidateAfter: true);
+        }
+
+        private static void Hook_Lighting_LightTiles(On_Lighting.orig_LightTiles orig, Rectangle area)
+        {
+            orig(area);
+
+            if (!_unloading && !Main.dedServ && !Main.gameMenu)
+            {
+                GraphicsDevice? gd = Main.graphics?.GraphicsDevice;
+                if (gd is { IsDisposed: false })
+                {
+                    lock (_lifecycleLock)
+                    {
+                        if (!_unloading)
+                            LightMap.CaptureFromCurrentCamera(gd);
+                    }
+                }
+            }
         }
 
         private static void Hook_DrawProjectiles(On_Main.orig_DrawProjectiles orig, Main self)

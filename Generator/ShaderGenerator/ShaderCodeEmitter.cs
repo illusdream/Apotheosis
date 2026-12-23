@@ -30,8 +30,11 @@ internal static class ShaderCodeEmitter
     {
         "uTime",
         "uTransformMatrix",
+        "uInvTransformMatrix",
         "uScreenResolution",
         "uZoom",
+        "uWorldLightMap",
+        "uWorldLightBounds",
     };
 
     private sealed class GeneratedShaderInfo

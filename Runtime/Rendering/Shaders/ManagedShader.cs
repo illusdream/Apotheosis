@@ -3,6 +3,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Apotheosis.Runtime.Rendering.Lighting;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using ReLogic.Content;
@@ -18,8 +19,11 @@ namespace Apotheosis.Runtime.Rendering.Shaders
     {
         public const string Time = "uTime";
         public const string TransformMatrix = "uTransformMatrix";
+        public const string InvTransformMatrix = "uInvTransformMatrix";
         public const string ScreenResolution = "uScreenResolution";
         public const string Zoom = "uZoom";
+        public const string WorldLightMap = "uWorldLightMap";
+        public const string WorldLightBounds = "uWorldLightBounds";
     }
 
     /// <summary>受管着色器实例，封装底层 FNA <see cref="Effect"/> 与参数/Pass 缓存。</summary>
@@ -55,13 +59,18 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         private Effect? _boundEffect;
         private EffectParameter? _timeParam;
         private EffectParameter? _transformMatrixParam;
+        private EffectParameter? _invTransformMatrixParam;
         private EffectParameter? _screenResolutionParam;
         private EffectParameter? _zoomParam;
+        private EffectParameter? _worldLightMapParam;
+        private EffectParameter? _worldLightBoundsParam;
 
         private EffectTechnique[] _techniques = Array.Empty<EffectTechnique>();
         private EffectPass[][] _passes = Array.Empty<EffectPass[]>();
 
         private ulong _lastSyncedRevision;
+        private int _lastSyncedLightMapRevision = -1;
+        private bool _hasBoundLightMapTexture;
         private bool _lastSyncedUsedProjection;
         private GlobalOverrideFlags _pendingManualOverrides;
         private GlobalOverrideFlags _dirtyGlobalParams;
@@ -221,8 +230,23 @@ namespace Apotheosis.Runtime.Rendering.Shaders
 
             _timeParam?.SetValue(context.Time);
             _transformMatrixParam?.SetValue(context.WorldTransformMatrix);
+            _invTransformMatrixParam?.SetValue(context.InvWorldTransformMatrix);
             _screenResolutionParam?.SetValue(context.ScreenResolution);
             _zoomParam?.SetValue(context.Zoom);
+
+            if (_worldLightMapParam is not null || _worldLightBoundsParam is not null)
+            {
+                WorldLightMapModule lightMap = RenderManager.LightMap;
+                int lightRevision = lightMap.Revision;
+                if (_worldLightMapParam is not null)
+                {
+                    Texture2D? lightTex = lightMap.GetTextureOrFallback(_boundEffect?.GraphicsDevice);
+                    _worldLightMapParam.SetValue(lightTex);
+                    _hasBoundLightMapTexture = lightTex is not null;
+                }
+                _worldLightBoundsParam?.SetValue(lightMap.WorldBounds);
+                _lastSyncedLightMapRevision = lightRevision;
+            }
 
             _lastSyncedRevision = context.ContextRevision;
             _lastSyncedUsedProjection = false;
@@ -239,9 +263,14 @@ namespace Apotheosis.Runtime.Rendering.Shaders
 
             bool revisionChanged = _lastSyncedRevision != context.ContextRevision;
             bool modeChanged = _lastSyncedUsedProjection != useSpriteBatchProjection;
+            bool hasLightMapParams = _worldLightMapParam is not null || _worldLightBoundsParam is not null;
+            int lightRevision = hasLightMapParams ? RenderManager.LightMap.Revision : 0;
+            bool lightRevisionChanged = hasLightMapParams
+                && (_lastSyncedLightMapRevision != lightRevision || (_worldLightMapParam is not null && !_hasBoundLightMapTexture));
 
             if (!revisionChanged
                 && !modeChanged
+                && !lightRevisionChanged
                 && _pendingManualOverrides == GlobalOverrideFlags.None
                 && _dirtyGlobalParams == GlobalOverrideFlags.None)
             {
@@ -250,6 +279,15 @@ namespace Apotheosis.Runtime.Rendering.Shaders
 
             if (!EnsureBound())
                 return;
+
+            // EnsureBound 可能触发首次绑定或热重载，刷新光照参数缓存与修订比对状态
+            hasLightMapParams = _worldLightMapParam is not null || _worldLightBoundsParam is not null;
+            if (hasLightMapParams)
+            {
+                lightRevision = RenderManager.LightMap.Revision;
+                lightRevisionChanged = _lastSyncedLightMapRevision != lightRevision
+                    || (_worldLightMapParam is not null && !_hasBoundLightMapTexture);
+            }
 
             GlobalOverrideFlags manual = _pendingManualOverrides;
             _pendingManualOverrides = GlobalOverrideFlags.None;
@@ -271,6 +309,22 @@ namespace Apotheosis.Runtime.Rendering.Shaders
                 _screenResolutionParam?.SetValue(context.ScreenResolution);
             if ((toWrite & GlobalOverrideFlags.Zoom) != GlobalOverrideFlags.None)
                 _zoomParam?.SetValue(context.Zoom);
+
+            if (revisionChanged || modeChanged)
+                _invTransformMatrixParam?.SetValue(useSpriteBatchProjection ? context.InvProjectionMatrix : context.InvWorldTransformMatrix);
+
+            if (lightRevisionChanged)
+            {
+                WorldLightMapModule lightMap = RenderManager.LightMap;
+                if (_worldLightMapParam is not null)
+                {
+                    Texture2D? lightTex = lightMap.GetTextureOrFallback(_boundEffect?.GraphicsDevice);
+                    _worldLightMapParam.SetValue(lightTex);
+                    _hasBoundLightMapTexture = lightTex is not null;
+                }
+                _worldLightBoundsParam?.SetValue(lightMap.WorldBounds);
+                _lastSyncedLightMapRevision = lightRevision;
+            }
 
             _dirtyGlobalParams = (_dirtyGlobalParams & ~toWrite) | manual;
             _lastSyncedRevision = context.ContextRevision;
@@ -331,6 +385,7 @@ namespace Apotheosis.Runtime.Rendering.Shaders
         }
 
         /// <summary>同步 <see cref="SpriteBatch"/> 所需的全局参数并返回底层 <see cref="Effect"/>。</summary>
+        /// <remarks>此路径走屏幕正交投影，不用于世界光照坐标反解。</remarks>
         public Effect? PrepareForSpriteBatch(int techniqueIndex = 0)
         {
             if (!EnsureBound())
@@ -592,8 +647,11 @@ namespace Apotheosis.Runtime.Rendering.Shaders
             // 2. 直连绑定常用全局参数（未在 HLSL 中声明或被编译器裁剪的保持 null，空安全跳过）
             _timeParam = parameters[ShaderGlobalParamNames.Time];
             _transformMatrixParam = parameters[ShaderGlobalParamNames.TransformMatrix];
+            _invTransformMatrixParam = parameters[ShaderGlobalParamNames.InvTransformMatrix];
             _screenResolutionParam = parameters[ShaderGlobalParamNames.ScreenResolution];
             _zoomParam = parameters[ShaderGlobalParamNames.Zoom];
+            _worldLightMapParam = parameters[ShaderGlobalParamNames.WorldLightMap];
+            _worldLightBoundsParam = parameters[ShaderGlobalParamNames.WorldLightBounds];
 
             // 3. 预缓存 Technique 与 Pass 数组，消灭绘制时的集合遍历与字符串查找
             EffectTechniqueCollection techCollection = effect.Techniques;
@@ -629,6 +687,8 @@ namespace Apotheosis.Runtime.Rendering.Shaders
             }
 
             _lastSyncedRevision = 0;
+            _lastSyncedLightMapRevision = -1;
+            _hasBoundLightMapTexture = false;
             _lastSyncedUsedProjection = false;
             _pendingManualOverrides = GlobalOverrideFlags.None;
             _dirtyGlobalParams = GlobalOverrideFlags.None;
