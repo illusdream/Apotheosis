@@ -61,8 +61,33 @@ namespace Apotheosis.Runtime.Animation.Serialization
     /// <summary>将反序列化后的 <see cref="TimelineData"/> 零反射编译为强类型 <see cref="TimelineAsset"/>。</summary>
     public sealed class TimelineCompiler
     {
-        private readonly Dictionary<string, ISlotBinder> _binders = new(StringComparer.Ordinal);
-        private readonly Dictionary<Type, Delegate> _assetResolvers = new();
+        private readonly Dictionary<string, ISlotBinder> _binders;
+        private readonly Dictionary<Type, Delegate> _assetResolvers;
+
+        /// <summary>初始化时间轴编译器实例。</summary>
+        public TimelineCompiler()
+        {
+            _binders = new Dictionary<string, ISlotBinder>(StringComparer.Ordinal);
+            _assetResolvers = new Dictionary<Type, Delegate>();
+        }
+
+        private TimelineCompiler(Dictionary<string, ISlotBinder> binders, Dictionary<Type, Delegate> assetResolvers)
+        {
+            _binders = binders;
+            _assetResolvers = assetResolvers;
+        }
+
+        /// <summary>克隆当前编译器的槽位绑定与外部资产解析器配置。</summary>
+        public TimelineCompiler Clone()
+        {
+            // 仅浅拷贝字典外壳，ISlotBinder 与解析器委托实例均不可变且可安全共享。
+            return new TimelineCompiler(
+                new Dictionary<string, ISlotBinder>(_binders, StringComparer.Ordinal),
+                new Dictionary<Type, Delegate>(_assetResolvers));
+        }
+
+        /// <summary>检查指定槽位标识是否已注册绑定。</summary>
+        public bool HasSlot(string slotId) => !string.IsNullOrEmpty(slotId) && _binders.ContainsKey(slotId);
 
         /// <summary>注册指定槽位的目标类型与可选动态属性绑定覆盖。</summary>
         public TimelineCompiler BindSlot<TTarget>(string slotId, IReadOnlyList<IPropertyBinding>? customBindings = null) where TTarget : class

@@ -15,15 +15,6 @@ namespace Apotheosis.Runtime.Actors.Items
     /// <summary>由时间轴驱动人物动画、使用锁、原版发射与物品变换的手持 Actor 基类。</summary>
     public class TimelineDrivenActor : HeldItemActor
     {
-        /// <summary>人物动画运行时绑定的时间轴槽位标识。</summary>
-        public const string PlayerAnimSlot = "player";
-
-        /// <summary>当前手持 Actor 绑定的时间轴槽位标识。</summary>
-        public const string ItemSlot = "item";
-
-        /// <summary>物品局部动画运行时绑定的时间轴槽位标识。</summary>
-        public const string ItemAnimSlot = "item_anim";
-
         private struct CachedTimelineEntry
         {
             public TimelineAsset Asset;
@@ -294,7 +285,7 @@ namespace Apotheosis.Runtime.Actors.Items
 
                 if (!ReferenceEquals(entry.BoundPlayerAnim, playerAnim))
                 {
-                    entry.Runtime.TryBind(PlayerAnimSlot, playerAnim, out _);
+                    entry.Runtime.TryBindPlayerAnim(playerAnim);
                     entry.BoundPlayerAnim = playerAnim;
                     _cachedTimelines[i] = entry;
                 }
@@ -303,9 +294,10 @@ namespace Apotheosis.Runtime.Actors.Items
             }
 
             TimelineRuntime runtime = new(asset);
-            runtime.TryBind(PlayerAnimSlot, playerAnim, out _);
-            runtime.TryBind(ItemSlot, this, out _);
-            runtime.TryBind(ItemAnimSlot, ItemAnimation, out _);
+            runtime.TryBindPlayer(Player);
+            runtime.TryBindPlayerAnim(playerAnim);
+            runtime.TryBindItem(this);
+            runtime.TryBindItemAnim(ItemAnimation);
             BindTimelineSlots(runtime);
 
             _cachedTimelines.Add(new CachedTimelineEntry { Asset = asset, Runtime = runtime, BoundPlayerAnim = playerAnim });

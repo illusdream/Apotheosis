@@ -43,8 +43,23 @@ namespace Apotheosis.Runtime.Animation.Timeline
         }
     }
 
+    /// <summary>逆变时间轴持续窗口契约。</summary>
+    public interface ITimelineWindow<in TTarget> where TTarget : class
+    {
+        /// <summary>窗口起始时间戳。</summary>
+        float StartTime { get; }
+        /// <summary>窗口结束时间戳。</summary>
+        float EndTime { get; }
+        /// <summary>进入窗口时触发。</summary>
+        void OnEnter(TTarget target, in TimelineWindowContext context);
+        /// <summary>停留在窗口内时逐帧触发。</summary>
+        void OnTick(TTarget target, in TimelineWindowContext context);
+        /// <summary>离开窗口或中止时触发。</summary>
+        void OnExit(TTarget target, in TimelineWindowContext context);
+    }
+
     /// <summary>可复用的时间轴窗口节点。</summary>
-    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) : TimelineWindow(startTime, endTime) where TTarget : class
+    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) : TimelineWindow(startTime, endTime), ITimelineWindow<TTarget> where TTarget : class
     {
         public virtual void OnEnter(TTarget target, in TimelineWindowContext context) { }
         public virtual void OnTick(TTarget target, in TimelineWindowContext context) { }
@@ -54,25 +69,28 @@ namespace Apotheosis.Runtime.Animation.Timeline
     /// <summary>在指定时间区间内触发进入、更新和退出回调。</summary>
     public sealed class WindowTrack<TTarget>(string name = "Windows") : TimelineTrack(name) where TTarget : class
     {
-        private readonly List<TimelineWindow<TTarget>> _windows = new();
+        private readonly List<ITimelineWindow<TTarget>> _windows = new();
 
         /// <summary>按添加顺序排列的窗口。</summary>
-        public IReadOnlyList<TimelineWindow<TTarget>> Windows => _windows;
+        public IReadOnlyList<ITimelineWindow<TTarget>> Windows => _windows;
         /// <summary>轨道中的窗口数量。</summary>
         public int Count => _windows.Count;
 
         /// <summary>添加窗口节点并返回当前轨道。</summary>
-        public WindowTrack<TTarget> Add(TimelineWindow<TTarget> window)
+        public WindowTrack<TTarget> Add(ITimelineWindow<TTarget> window)
         {
             ArgumentNullException.ThrowIfNull(window);
             _windows.Add(window);
             return this;
         }
 
+        /// <inheritdoc/>
+        public override bool IsCompatibleWith(Type targetType) => typeof(TTarget).IsAssignableFrom(targetType);
+
         internal override float ComputeDuration()
         {
             float end = 0f;
-            foreach (TimelineWindow<TTarget> window in _windows)
+            foreach (ITimelineWindow<TTarget> window in _windows)
                 end = Math.Max(end, window.EndTime);
             return end;
         }
@@ -89,7 +107,7 @@ namespace Apotheosis.Runtime.Animation.Timeline
                 uint version = playback.PlaybackVersion;
                 for (int i = 0; i < _active.Length && !track.Muted && version == playback.PlaybackVersion; i++)
                 {
-                    TimelineWindow<TTarget> window = track._windows[i];
+                    ITimelineWindow<TTarget> window = track._windows[i];
                     bool wasActive = _active[i];
                     bool inside = segment.To >= window.StartTime && segment.To <= window.EndTime;
                     bool startsInside = segment.From >= window.StartTime && segment.From <= window.EndTime;
@@ -130,7 +148,7 @@ namespace Apotheosis.Runtime.Animation.Timeline
             private void Exit(int index, float time, float duration)
             {
                 _active[index] = false;
-                TimelineWindow<TTarget> window = track._windows[index];
+                ITimelineWindow<TTarget> window = track._windows[index];
                 TimelineWindowContext context = new(time, window.StartTime, window.EndTime, duration);
                 window.OnExit(target, in context);
             }

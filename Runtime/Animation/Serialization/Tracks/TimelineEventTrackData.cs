@@ -30,7 +30,7 @@ namespace Apotheosis.Runtime.Animation.Serialization
                 TimelineEvent? evt = Events[i];
                 if (evt is null)
                     throw new InvalidDataException($"Event track '{Name}' in slot '{context.SlotId}' contains a null event at index {i}.");
-                if (evt is not TimelineEvent<TTarget> typedEvent)
+                if (evt is not ITimelineEvent<TTarget> typedEvent)
                 {
                     throw new InvalidDataException(
                         $"Event '{evt.GetType().FullName}' in track '{Name}' on slot '{context.SlotId}' is incompatible with target type '{typeof(TTarget).FullName}'.");

@@ -30,7 +30,7 @@ namespace Apotheosis.Runtime.Animation.Serialization
                 TimelineWindow? win = Windows[i];
                 if (win is null)
                     throw new InvalidDataException($"Window track '{Name}' in slot '{context.SlotId}' contains a null window at index {i}.");
-                if (win is not TimelineWindow<TTarget> typedWindow)
+                if (win is not ITimelineWindow<TTarget> typedWindow)
                 {
                     throw new InvalidDataException(
                         $"Window '{win.GetType().FullName}' in track '{Name}' on slot '{context.SlotId}' is incompatible with target type '{typeof(TTarget).FullName}'.");
