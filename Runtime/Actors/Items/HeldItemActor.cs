@@ -2,6 +2,8 @@
 
 using System;
 using Terraria;
+using Terraria.GameInput;
+using Terraria.ModLoader;
 
 namespace Apotheosis.Runtime.Actors.Items
 {
@@ -33,5 +35,8 @@ namespace Apotheosis.Runtime.Actors.Items
 
         /// <summary>在所有玩家动画推进完成后同步调用。</summary>
         protected internal virtual void OnHeldPostPlayerAnimation(float deltaTime) { }
+
+        /// <summary>在本地玩家 <see cref="ModPlayer.ProcessTriggers"/> 阶段触发，便于监听 <see cref="ModKeybind"/> 与按键状态。</summary>
+        protected internal virtual void OnHeldProcessTriggers(TriggersSet triggersSet) { }
     }
 }

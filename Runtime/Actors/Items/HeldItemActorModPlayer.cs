@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Terraria;
+using Terraria.GameInput;
 using Terraria.ModLoader;
 
 namespace Apotheosis.Runtime.Actors.Items
@@ -153,6 +154,13 @@ namespace Apotheosis.Runtime.Actors.Items
             {
                 _postItemCheckHandle = ActorHandle.Invalid;
             }
+        }
+
+        public override void ProcessTriggers(TriggersSet triggersSet)
+        {
+            EnsureCurrentHeldActor();
+            if (_activeHandle.IsValid && ActorSystem.TryGetActor(_activeHandle, out HeldItemActor? active) && active.IsEnabled)
+                active.OnHeldProcessTriggers(triggersSet);
         }
 
         internal void StepPostPlayerAnimation(float deltaTime)
