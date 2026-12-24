@@ -32,6 +32,18 @@ namespace Apotheosis.Runtime.Sigils.Hosting
 
         public override bool AppliesToEntity(Item entity, bool lateInstantiation) => lateInstantiation && SigilItemHostRules.CanHostSigil(entity);
 
+        public override void SetDefaults(Item entity)
+        {
+            if (entity.ModItem is IBuiltInSigilItem builtIn)
+            {
+                InvalidateRuntime();
+                _sigilShared = false;
+                IsSigilModified = true;
+                _sigil = new Sigil();
+                builtIn.ConfigureBuiltInSigil(_sigil);
+            }
+        }
+
         /// <summary>尝试获取当前物品存活的法阵运行态。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGetRuntime([NotNullWhen(true)] out SigilRuntime? runtime)

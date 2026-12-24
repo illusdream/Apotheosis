@@ -27,6 +27,19 @@ namespace Apotheosis.Runtime.Projectiles.Modifiers
         public bool ContainsHandle(ProjectileModifierHandle handle) => FindHandleIndex(handle) >= 0;
         public void Clear() => _slots.Clear();
 
+        public bool TryGet(ProjectileModifierHandle handle, ulong currentTick, out ProjectileModifierSlot<TData> slot)
+        {
+            int idx = FindHandleIndex(handle);
+            if (idx >= 0 && !IsExpired(in _slots[idx], currentTick))
+            {
+                slot = _slots[idx];
+                return true;
+            }
+
+            slot = default;
+            return false;
+        }
+
         public bool TryRefresh(ProjectileModifierHandle handle, in TData data, int durationTicks, int shots)
         {
             int idx = FindHandleIndex(handle);
