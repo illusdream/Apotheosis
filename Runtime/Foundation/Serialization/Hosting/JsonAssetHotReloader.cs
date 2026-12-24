@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Threading;
@@ -34,17 +33,15 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
             "Generator",
         };
 
-        private readonly struct PendingReload
+        private readonly struct PendingFileChange
         {
             public readonly string NormalizedPath;
-            public readonly object ParsedValue;
-            public readonly long ParseMs;
+            public readonly byte[] Utf8Bytes;
 
-            public PendingReload(string normalizedPath, object parsedValue, long parseMs)
+            public PendingFileChange(string normalizedPath, byte[] utf8Bytes)
             {
                 NormalizedPath = normalizedPath;
-                ParsedValue = parsedValue;
-                ParseMs = parseMs;
+                Utf8Bytes = utf8Bytes;
             }
         }
 
@@ -54,7 +51,7 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
         private readonly Timer _debounceTimer;
 
         private readonly ConcurrentDictionary<string, long> _pendingFiles = new(StringComparer.OrdinalIgnoreCase);
-        private readonly ConcurrentQueue<PendingReload> _completedQueue = new();
+        private readonly ConcurrentQueue<PendingFileChange> _completedQueue = new();
 
         private int _processingFlag;
         private volatile bool _disposed;
@@ -135,53 +132,56 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
             }
         }
 
-        /// <summary>在主线程排空后台反序列化结果并按路径去重应用。</summary>
+        /// <summary>在主线程排空后台读取结果，按路径去重后交由资产管理器按阶层有序解析、应用与级联重编。</summary>
         public void ProcessPendingOnMainThread()
         {
             if (_disposed || _completedQueue.IsEmpty)
                 return;
 
-            // 合并同一路径的连续保存结果，仅在主线程应用最新解析实例。
-            Dictionary<string, PendingReload>? latestByPath = null;
-            while (_completedQueue.TryDequeue(out PendingReload dequeued))
+            // 合并同一路径的连续保存结果，仅在主线程解析并应用最新文件字节。
+            Dictionary<string, byte[]>? latestByPath = null;
+            while (_completedQueue.TryDequeue(out PendingFileChange dequeued))
             {
-                latestByPath ??= new Dictionary<string, PendingReload>(StringComparer.OrdinalIgnoreCase);
-                latestByPath[dequeued.NormalizedPath] = dequeued;
+                latestByPath ??= new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                latestByPath[dequeued.NormalizedPath] = dequeued.Utf8Bytes;
             }
 
             if (latestByPath is null)
                 return;
 
-            foreach (PendingReload item in latestByPath.Values)
+            List<(string NormalizedPath, byte[] Utf8Bytes)> batch = new(latestByPath.Count);
+            foreach (KeyValuePair<string, byte[]> kvp in latestByPath)
+                batch.Add((kvp.Key, kvp.Value));
+
+            int listenerErrorCount = 0;
+            try
             {
-                try
-                {
-                    int listenerErrorCount = 0;
-                    if (JsonAssetManager.TryApplyHotReload(item.NormalizedPath, item.ParsedValue, (path, ex) =>
+                JsonAssetManager.ApplyHotReloadBatch(
+                    batch,
+                    msg =>
+                    {
+                        _logger.Info(msg);
+                        ShowInGameMessage(msg, Color.LightGreen);
+                    },
+                    msg =>
+                    {
+                        _logger.Warn(msg);
+                        ShowInGameMessage(msg, Color.OrangeRed);
+                    },
+                    (path, ex) =>
                     {
                         listenerErrorCount++;
                         _logger.Error($"[JsonHotReload] Reload listener threw for '{path}':", ex);
-                    }))
-                    {
-                        string okMsg = $"[JsonHotReload] Reloaded {item.NormalizedPath} ({item.ParseMs} ms)";
-                        _logger.Info(okMsg);
-                        ShowInGameMessage(okMsg, Color.LightGreen);
-                        if (listenerErrorCount > 0)
-                            ShowInGameMessage($"[JsonHotReload] {item.NormalizedPath} 已重载，但有 {listenerErrorCount} 个订阅回调异常（详情见 client.log）", Color.Yellow);
-                    }
-                    else if (JsonAssetManager.TryCacheHotReloadedAsset(item.NormalizedPath, item.ParsedValue))
-                    {
-                        string newMsg = $"[JsonHotReload] Cached {item.NormalizedPath} ({item.ParseMs} ms)";
-                        _logger.Info(newMsg);
-                        ShowInGameMessage(newMsg, Color.LightGreen);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.Error($"[JsonHotReload] Failed to apply '{item.NormalizedPath}':", ex);
-                    ShowInGameMessage($"[JsonHotReload] 应用失败: {item.NormalizedPath} - {ex.Message}", Color.OrangeRed);
-                }
+                    });
             }
+            catch (Exception ex)
+            {
+                _logger.Error("[JsonHotReload] Failed to apply hot-reload batch:", ex);
+                ShowInGameMessage($"[JsonHotReload] 批处理应用失败: {ex.Message}", Color.OrangeRed);
+            }
+
+            if (listenerErrorCount > 0)
+                ShowInGameMessage($"[JsonHotReload] 热重载已完成，但有 {listenerErrorCount} 个订阅回调异常（详情见 client.log）", Color.Yellow);
         }
 
         /// <summary>停止文件监听与防抖定时器并清空队列。</summary>
@@ -274,7 +274,7 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
                         continue;
                     }
 
-                    ParseAndEnqueue(kvp.Key);
+                    ReadAndEnqueue(kvp.Key);
                 }
             }
             catch (Exception ex)
@@ -287,7 +287,7 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
             }
         }
 
-        private void ParseAndEnqueue(string filePath)
+        private void ReadAndEnqueue(string filePath)
         {
             if (_disposed || !File.Exists(filePath))
                 return;
@@ -309,19 +309,9 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
                 return;
             }
 
-            Stopwatch sw = Stopwatch.StartNew();
-            bool parsedOk = JsonAssetManager.TryParseForHotReload(relPath, rawBytes, out object? parsedValue, out string? error);
-            sw.Stop();
-
-            if (!parsedOk || parsedValue is null)
-            {
-                // 半写文件或 JSON 语法错误仅记录警告，绝不覆盖当前有效的 JsonAsset<T>.Value。
-                _logger.Warn($"[JsonHotReload] Parse failed for '{relPath}': {error}");
-                return;
-            }
-
+            // 后台线程仅做文件读取，解析与跨资产编译全部延后至主线程有序执行。
             if (!_disposed)
-                _completedQueue.Enqueue(new PendingReload(relPath, parsedValue, sw.ElapsedMilliseconds));
+                _completedQueue.Enqueue(new PendingFileChange(relPath, rawBytes));
         }
 
         internal static byte[]? TryReadFileWithRetry(string filePath)

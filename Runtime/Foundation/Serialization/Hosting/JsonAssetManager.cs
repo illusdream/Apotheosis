@@ -22,12 +22,14 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
             public Type AssetType { get; }
             public UntypedJsonAssetLoader LoadUntyped { get; }
             public Func<string, object, IJsonAssetHandle> CreateHandle { get; }
+            public int LoadOrder { get; }
 
-            public LoaderEntry(Type assetType, UntypedJsonAssetLoader loadUntyped, Func<string, object, IJsonAssetHandle> createHandle)
+            public LoaderEntry(Type assetType, UntypedJsonAssetLoader loadUntyped, Func<string, object, IJsonAssetHandle> createHandle, int loadOrder = 0)
             {
                 AssetType = assetType;
                 LoadUntyped = loadUntyped;
                 CreateHandle = createHandle;
+                LoadOrder = loadOrder;
             }
         }
 
@@ -39,10 +41,16 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
         private static readonly Dictionary<string, IJsonAssetHandle> AssetsCache = new(StringComparer.OrdinalIgnoreCase);
         private static Mod? _mod;
         private static volatile bool _unloading;
+        [ThreadStatic]
+        private static HashSet<string>? _loadingPaths;
 #if DEBUG
         private static readonly object HotReloaderLock = new();
+        private static readonly Dictionary<string, byte[]> DependentSourceBytes = new(StringComparer.OrdinalIgnoreCase);
         private static JsonAssetHotReloader? _hotReloader;
 #endif
+
+        /// <summary>主线程成功应用热重载批次后递增的全局代际计数，每次批处理最多递增一次。</summary>
+        public static int ReloadEpoch { get; private set; }
 
         /// <summary>任意 JSON 资产在主线程完成热重载后触发的通用事件，参数依次为路径、旧值与新值。</summary>
         public static event Action<string, object, object>? AnyAssetReloaded;
@@ -57,14 +65,14 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
             return normalized;
         }
 
-        /// <summary>为指定扩展名注册线程安全的 JSON 资产解析器。</summary>
-        public static void RegisterLoader<T>(string extension, JsonAssetLoader<T> loader) where T : class
+        /// <summary>为指定扩展名注册线程安全的 JSON 资产解析器，可按 <paramref name="loadOrder"/> 指定跨资产分层加载顺序。</summary>
+        public static void RegisterLoader<T>(string extension, JsonAssetLoader<T> loader, int loadOrder = 0) where T : class
         {
             ArgumentNullException.ThrowIfNull(loader);
             string normalizedExt = NormalizeExtension(extension);
 
             LoaderEntry entry = new(typeof(T), bytes => loader(bytes) ?? throw new InvalidDataException($"JSON asset loader for '{normalizedExt}' returned null."),
-                static (path, value) => new JsonAsset<T>(path, (T)value));
+                static (path, value) => new JsonAsset<T>(path, (T)value), loadOrder);
 
             lock (SyncLock)
             {
@@ -79,8 +87,8 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
         }
 
         /// <summary>为实现 <see cref="IJsonReadable{TSelf}"/> 的模型类型注册默认 JSON 解析器。</summary>
-        public static void RegisterJsonModel<T>(string extension) where T : class, IJsonReadable<T>
-            => RegisterLoader(extension, static bytes => JsonSerialization.FromUtf8Bytes<T>(bytes));
+        public static void RegisterJsonModel<T>(string extension, int loadOrder = 0) where T : class, IJsonReadable<T>
+            => RegisterLoader(extension, static bytes => JsonSerialization.FromUtf8Bytes<T>(bytes), loadOrder);
 
         /// <summary>按相对路径获取强类型 JSON 资产句柄；未命中缓存时按后缀从 Mod 资源包按需加载并缓存。</summary>
         public static JsonAsset<T> Get<T>(string relativePath) where T : class
@@ -112,7 +120,14 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
 
             // 在锁外执行文件读取与反序列化，避免阻塞其他路径的并发读取或预加载。
             byte[] bytes = mod.GetFileBytes(normalized);
-            object parsed = loader.LoadUntyped(bytes);
+#if DEBUG
+            if (loader.LoadOrder > 0 && bytes is { Length: > 0 })
+            {
+                lock (SyncLock)
+                    DependentSourceBytes[normalized] = bytes;
+            }
+#endif
+            object parsed = LoadWithCycleGuard(normalized, loader, bytes);
 
             lock (SyncLock)
             {
@@ -169,7 +184,14 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
                 }
 
                 byte[] bytes = mod.GetFileBytes(normalized);
-                object parsed = loader.LoadUntyped(bytes);
+#if DEBUG
+                if (loader.LoadOrder > 0 && bytes is { Length: > 0 })
+                {
+                    lock (SyncLock)
+                        DependentSourceBytes[normalized] = bytes;
+                }
+#endif
+                object parsed = LoadWithCycleGuard(normalized, loader, bytes);
 
                 lock (SyncLock)
                 {
@@ -268,7 +290,8 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
             ArgumentNullException.ThrowIfNull(paths);
             ArgumentNullException.ThrowIfNull(readBytes);
 
-            int loadedCount = 0;
+            List<(string NormalizedPath, LoaderEntry Loader)> candidates = new();
+            HashSet<string> seenPaths = new(StringComparer.OrdinalIgnoreCase);
             foreach (string rawPath in paths)
             {
                 if (!TryNormalizePath(rawPath, out string normalized))
@@ -278,7 +301,7 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
                     continue;
 
                 string ext = Path.GetExtension(normalized);
-                if (string.IsNullOrEmpty(ext))
+                if (string.IsNullOrEmpty(ext) || !seenPaths.Add(normalized))
                     continue;
 
                 LoaderEntry? loader;
@@ -288,13 +311,42 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
                         continue;
                 }
 
+                candidates.Add((normalized, loader));
+            }
+
+            // 按 LoadOrder 升序分层预加载，同阶按路径保持确定顺序。
+            candidates.Sort(static (a, b) =>
+            {
+                int orderCmp = a.Loader.LoadOrder.CompareTo(b.Loader.LoadOrder);
+                return orderCmp != 0 ? orderCmp : StringComparer.OrdinalIgnoreCase.Compare(a.NormalizedPath, b.NormalizedPath);
+            });
+
+            int loadedCount = 0;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                (string normalized, LoaderEntry loader) = candidates[i];
+                lock (SyncLock)
+                {
+                    if (AssetsCache.ContainsKey(normalized))
+                        continue;
+                }
+
                 try
                 {
                     byte[] bytes = readBytes(normalized);
                     if (bytes is null)
                         throw new InvalidDataException("Asset byte buffer is null.");
 
-                    object parsed = loader.LoadUntyped(bytes);
+#if DEBUG
+                    // 高阶资产在调用解析器前记录源字节，首轮缺上游失败时后续补齐上游也能自动重编恢复。
+                    if (loader.LoadOrder > 0 && bytes.Length > 0)
+                    {
+                        lock (SyncLock)
+                            DependentSourceBytes[normalized] = bytes;
+                    }
+#endif
+
+                    object parsed = LoadWithCycleGuard(normalized, loader, bytes);
                     lock (SyncLock)
                     {
                         if (!AssetsCache.ContainsKey(normalized))
@@ -313,6 +365,164 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
 
             return loadedCount;
         }
+
+#if DEBUG
+        /// <summary>在主线程按 <c>LoadOrder</c> 升序批量解析并应用热重载变更，同时对受影响的高阶资产执行级联重编。</summary>
+        public static int ApplyHotReloadBatch(
+            IReadOnlyList<(string NormalizedPath, byte[] Utf8Bytes)> changes,
+            Action<string>? logInfo = null, Action<string>? logWarn = null, Action<string, Exception>? onListenerError = null)
+        {
+            ArgumentNullException.ThrowIfNull(changes);
+            if (changes.Count == 0)
+                return 0;
+
+            Dictionary<string, int> indexByPath = new(changes.Count, StringComparer.OrdinalIgnoreCase);
+            List<(string NormalizedPath, byte[] Utf8Bytes, LoaderEntry Loader)> items = new(changes.Count);
+
+            for (int i = 0; i < changes.Count; i++)
+            {
+                (string rawPath, byte[] bytes) = changes[i];
+                if (bytes is null || bytes.Length == 0 || !TryNormalizePath(rawPath, out string normalized))
+                    continue;
+
+                string ext = Path.GetExtension(normalized);
+                if (string.IsNullOrEmpty(ext))
+                    continue;
+
+                LoaderEntry? loader;
+                lock (SyncLock)
+                {
+                    if (!Loaders.TryGetValue(ext, out loader))
+                        continue;
+                }
+
+                if (indexByPath.TryGetValue(normalized, out int existingIndex))
+                    items[existingIndex] = (normalized, bytes, loader);
+                else
+                {
+                    indexByPath[normalized] = items.Count;
+                    items.Add((normalized, bytes, loader));
+                }
+            }
+
+            if (items.Count == 0)
+                return 0;
+
+            items.Sort(static (a, b) =>
+            {
+                int orderCmp = a.Loader.LoadOrder.CompareTo(b.Loader.LoadOrder);
+                return orderCmp != 0 ? orderCmp : StringComparer.OrdinalIgnoreCase.Compare(a.NormalizedPath, b.NormalizedPath);
+            });
+
+            int minChangedOrder = int.MaxValue;
+            int succeededCount = 0;
+            HashSet<string> attemptedPaths = new(items.Count, StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                (string normalizedPath, byte[] utf8Bytes, LoaderEntry loader) = items[i];
+                attemptedPaths.Add(normalizedPath);
+
+                // 高阶资产先缓存最新源字节再尝试编译，兜底防抖拆批时上游尚未到达的场景。
+                if (loader.LoadOrder > 0)
+                {
+                    lock (SyncLock)
+                        DependentSourceBytes[normalizedPath] = utf8Bytes;
+                }
+
+                Stopwatch sw = Stopwatch.StartNew();
+                object parsed;
+                try
+                {
+                    parsed = LoadWithCycleGuard(normalizedPath, loader, utf8Bytes);
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    // 半写文件、语法错误或编译失败仅记录警告，绝不覆盖已有 JsonAsset<T>.Value 或递增 Version。
+                    logWarn?.Invoke($"[JsonHotReload] Parse failed for '{normalizedPath}': {ex.Message}");
+                    continue;
+                }
+
+                sw.Stop();
+
+                if (TryApplyHotReload(normalizedPath, parsed, onListenerError))
+                {
+                    succeededCount++;
+                    minChangedOrder = Math.Min(minChangedOrder, loader.LoadOrder);
+                    logInfo?.Invoke($"[JsonHotReload] Reloaded {normalizedPath} ({sw.ElapsedMilliseconds} ms)");
+                }
+                else if (TryCacheHotReloadedAsset(normalizedPath, parsed))
+                {
+                    succeededCount++;
+                    minChangedOrder = Math.Min(minChangedOrder, loader.LoadOrder);
+                    logInfo?.Invoke($"[JsonHotReload] Cached {normalizedPath} ({sw.ElapsedMilliseconds} ms)");
+                }
+            }
+
+            if (succeededCount > 0)
+            {
+                // 收集所有高于本批最小变更阶层且本批未尝试过的高阶资产，按 LoadOrder 升序一次级联重编到底。
+                List<(string NormalizedPath, byte[] Utf8Bytes, LoaderEntry Loader)>? cascadeList = null;
+                lock (SyncLock)
+                {
+                    foreach (KeyValuePair<string, byte[]> kvp in DependentSourceBytes)
+                    {
+                        if (attemptedPaths.Contains(kvp.Key))
+                            continue;
+
+                        string ext = Path.GetExtension(kvp.Key);
+                        if (string.IsNullOrEmpty(ext) || !Loaders.TryGetValue(ext, out LoaderEntry? loader))
+                            continue;
+
+                        if (loader.LoadOrder <= minChangedOrder)
+                            continue;
+
+                        cascadeList ??= new List<(string NormalizedPath, byte[] Utf8Bytes, LoaderEntry Loader)>();
+                        cascadeList.Add((kvp.Key, kvp.Value, loader));
+                    }
+                }
+
+                if (cascadeList is not null)
+                {
+                    cascadeList.Sort(static (a, b) =>
+                    {
+                        int orderCmp = a.Loader.LoadOrder.CompareTo(b.Loader.LoadOrder);
+                        return orderCmp != 0 ? orderCmp : StringComparer.OrdinalIgnoreCase.Compare(a.NormalizedPath, b.NormalizedPath);
+                    });
+
+                    int cascadedCount = 0;
+                    for (int i = 0; i < cascadeList.Count; i++)
+                    {
+                        (string cascadePath, byte[] cascadeBytes, LoaderEntry cascadeLoader) = cascadeList[i];
+                        object parsed;
+                        try
+                        {
+                            parsed = LoadWithCycleGuard(cascadePath, cascadeLoader, cascadeBytes);
+                        }
+                        catch (Exception ex)
+                        {
+                            logWarn?.Invoke($"[JsonHotReload] Cascade recompile failed for '{cascadePath}': {ex.Message}");
+                            continue;
+                        }
+
+                        if (TryApplyHotReload(cascadePath, parsed, onListenerError) || TryCacheHotReloadedAsset(cascadePath, parsed))
+                        {
+                            cascadedCount++;
+                            succeededCount++;
+                        }
+                    }
+
+                    if (cascadedCount > 0)
+                        logInfo?.Invoke($"[JsonHotReload] Cascade-recompiled {cascadedCount} dependent asset(s).");
+                }
+
+                ReloadEpoch++;
+            }
+
+            return succeededCount;
+        }
+#endif
 
         internal static bool TryApplyHotReload(string normalizedPath, object newValue) => TryApplyHotReload(normalizedPath, newValue, null);
 
@@ -421,7 +631,7 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
 
             try
             {
-                parsedValue = loader.LoadUntyped(utf8Bytes);
+                parsedValue = LoadWithCycleGuard(normalizedPath, loader, utf8Bytes);
                 return true;
             }
             catch (Exception ex)
@@ -442,6 +652,26 @@ namespace Apotheosis.Runtime.Foundation.Serialization.Hosting
                 AnyAssetReloaded = null;
                 Loaders.Clear();
                 _mod = null;
+                ReloadEpoch = 0;
+#if DEBUG
+                DependentSourceBytes.Clear();
+#endif
+            }
+        }
+
+        private static object LoadWithCycleGuard(string normalizedPath, LoaderEntry loader, ReadOnlySpan<byte> utf8Bytes)
+        {
+            HashSet<string> loading = _loadingPaths ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!loading.Add(normalizedPath))
+                throw new InvalidOperationException($"Circular JsonAsset dependency detected while loading '{normalizedPath}'.");
+
+            try
+            {
+                return loader.LoadUntyped(utf8Bytes);
+            }
+            finally
+            {
+                loading.Remove(normalizedPath);
             }
         }
 

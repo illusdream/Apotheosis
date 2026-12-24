@@ -154,7 +154,9 @@ namespace Apotheosis.Runtime.Animation.Serialization
             }
 
             asset.WrapMode = data.WrapMode;
-            asset.Duration = data.Duration;
+            // 仅在显式指定正时长时覆盖自动计算，data.Duration == 0 时保留未指定状态以回退 ComputeDuration()。
+            if (data.Duration > 0f)
+                asset.Duration = data.Duration;
             return asset;
         }
 

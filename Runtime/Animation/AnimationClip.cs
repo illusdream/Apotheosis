@@ -98,7 +98,9 @@ namespace Apotheosis.Runtime.Animation
             if (!float.IsFinite(duration) || duration < 0f)
                 throw new InvalidDataException($"Invalid animation clip duration: {duration}.");
 
-            Duration = duration;
+            // 仅在显式指定正时长时覆盖自动计算，duration == 0 或缺省时保留 _duration = null 按曲线尾帧推导。
+            if (duration > 0f)
+                Duration = duration;
             WrapMode = wrapMode;
 
             if (tracks is null)
