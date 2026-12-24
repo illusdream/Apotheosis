@@ -3,6 +3,7 @@
 using System;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
+using Apotheosis.Runtime.Particles.Params;
 using Friflo.Engine.ECS;
 using Microsoft.Xna.Framework;
 
@@ -15,25 +16,25 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticlePose2D>();
 
         /// <summary>等比初始缩放范围。</summary>
-        public FloatRange Scale { get; }
+        public ParamValue<FloatRange> Scale { get; }
 
         /// <summary>非等比缩放乘数（叠加于 <see cref="Scale"/> 采样结果之上）。</summary>
-        public Vector2 ScaleMultiplier { get; }
+        public ParamValue<Vector2> ScaleMultiplier { get; }
 
         /// <summary>初始旋转弧度范围（<see cref="RandomRotation"/> 为真时忽略）。</summary>
-        public FloatRange Rotation { get; }
+        public ParamValue<FloatRange> Rotation { get; }
 
         /// <summary>是否在 <c>[0, 2π)</c> 内完全随机化初始旋转角。</summary>
         public bool RandomRotation { get; }
 
         /// <summary>初始 2D 角速度范围（弧度/秒）。</summary>
-        public FloatRange AngularVelocity { get; }
+        public ParamValue<FloatRange> AngularVelocity { get; }
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Pose;
         public ComponentTypes ProvidedComponents => Provided;
 
-        public InitPose2DModule(FloatRange? scale = null, Vector2? scaleMultiplier = null, FloatRange rotation = default,
-            bool randomRotation = false, FloatRange angularVelocity = default)
+        public InitPose2DModule(ParamValue<FloatRange>? scale = null, ParamValue<Vector2>? scaleMultiplier = null, ParamValue<FloatRange> rotation = default,
+            bool randomRotation = false, ParamValue<FloatRange> angularVelocity = default)
         {
             Scale = scale ?? new FloatRange(1f);
             ScaleMultiplier = scaleMultiplier ?? Vector2.One;
@@ -45,11 +46,11 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public void Initialize(in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng)
         {
             Span<ParticlePose2D> poses = batch.GetSpan<ParticlePose2D>();
-            FloatRange scale = Scale;
-            Vector2 mul = ScaleMultiplier;
-            FloatRange rotRange = Rotation;
+            FloatRange scale = Scale.Resolve(in ctx.Params);
+            Vector2 mul = ScaleMultiplier.Resolve(in ctx.Params);
+            FloatRange rotRange = Rotation.Resolve(in ctx.Params);
             bool randomRot = RandomRotation;
-            FloatRange angRange = AngularVelocity;
+            FloatRange angRange = AngularVelocity.Resolve(in ctx.Params);
 
             for (int i = 0; i < poses.Length; i++)
             {

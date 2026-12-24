@@ -4,6 +4,7 @@ using System;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
+using Apotheosis.Runtime.Particles.Params;
 using Friflo.Engine.ECS;
 using Microsoft.Xna.Framework;
 
@@ -19,13 +20,13 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public EmitterShape Shape { get; }
 
         /// <summary>沿采样方向的初始速率范围（像素/秒）。</summary>
-        public FloatRange Speed { get; }
+        public ParamValue<FloatRange> Speed { get; }
 
         /// <summary>叠加在每个粒子初速度上的恒定速度偏移（像素/秒）。</summary>
-        public Vector3 ConstantVelocityOffset { get; }
+        public ParamValue<Vector3> ConstantVelocityOffset { get; }
 
         /// <summary>附加的景深 Z 坐标随机偏移范围。</summary>
-        public FloatRange DepthZ { get; }
+        public ParamValue<FloatRange> DepthZ { get; }
 
         /// <summary>世界空间发射时是否按宿主原点的归一化旋转轴向同步旋转初始速度方向。</summary>
         public bool InheritOriginRotation { get; }
@@ -36,8 +37,8 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Core;
         public ComponentTypes ProvidedComponents => Provided;
 
-        public SpawnShapeModule(EmitterShape shape, FloatRange speed = default, Vector3 constantVelocityOffset = default,
-            FloatRange depthZ = default, bool inheritOriginRotation = false, bool prefer3DDirection = false)
+        public SpawnShapeModule(EmitterShape shape, ParamValue<FloatRange> speed = default, ParamValue<Vector3> constantVelocityOffset = default,
+            ParamValue<FloatRange> depthZ = default, bool inheritOriginRotation = false, bool prefer3DDirection = false)
         {
             Shape = shape;
             Speed = speed;
@@ -61,11 +62,11 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
                 ExtractNormalizedAxes(in originWorld, out basisX, out basisY, out basisZ);
 
             bool prefer3DDir = Prefer3DDirection || batch.Has<ParticlePose3D>();
-            bool hasDepthZ = DepthZ.Min != 0f || DepthZ.Max != 0f;
             EmitterShape shape = Shape;
-            FloatRange speed = Speed;
-            FloatRange depthZ = DepthZ;
-            Vector3 velOffset = ConstantVelocityOffset;
+            FloatRange speed = Speed.Resolve(in ctx.Params);
+            FloatRange depthZ = DepthZ.Resolve(in ctx.Params);
+            Vector3 velOffset = ConstantVelocityOffset.Resolve(in ctx.Params);
+            bool hasDepthZ = depthZ.Min != 0f || depthZ.Max != 0f;
 
             for (int i = 0; i < spatials.Length; i++)
             {

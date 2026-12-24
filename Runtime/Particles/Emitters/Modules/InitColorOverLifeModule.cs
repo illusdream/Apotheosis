@@ -4,6 +4,7 @@ using System;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
+using Apotheosis.Runtime.Particles.Params;
 using Apotheosis.Runtime.Utils;
 using Friflo.Engine.ECS;
 using Microsoft.Xna.Framework;
@@ -19,11 +20,11 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         /// <summary>可选固定起始色覆盖（为 <c>null</c> 时自动继承每个粒子当前的 <see cref="ParticleRenderBase.Color"/>）。</summary>
         [DebugField(IsHdrColor = true)]
-        public Vector4? StartColorOverride { get; }
+        public ParamValue<Vector4>? StartColorOverride { get; }
 
         /// <summary>生命末期 HDR 目标颜色。</summary>
         [DebugField(IsHdrColor = true)]
-        public Vector4 EndColor { get; }
+        public ParamValue<Vector4> EndColor { get; }
 
         /// <summary>颜色插值缓动曲线。</summary>
         public EaseType Ease { get; }
@@ -31,7 +32,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Behavior;
         public ComponentTypes ProvidedComponents => Provided;
 
-        public InitColorOverLifeModule(Vector4 endColor, EaseType ease = EaseType.Linear, Vector4? startColorOverride = null)
+        public InitColorOverLifeModule(ParamValue<Vector4> endColor, EaseType ease = EaseType.Linear, ParamValue<Vector4>? startColorOverride = null)
         {
             EndColor = endColor;
             Ease = ease;
@@ -39,15 +40,19 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         }
 
         public InitColorOverLifeModule(Color endColor, EaseType ease = EaseType.Linear, Color? startColorOverride = null)
-            : this(endColor.ToVector4(), ease, startColorOverride?.ToVector4())
+            : this(endColor.ToVector4(), ease, startColorOverride.HasValue ? new ParamValue<Vector4>(startColorOverride.Value.ToVector4()) : null)
         {
         }
 
         public void Initialize(in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng)
         {
-            if (StartColorOverride is Vector4 fixedStart)
+            Vector4 endCol = EndColor.Resolve(in ctx.Params);
+            EaseType ease = Ease;
+
+            if (StartColorOverride.HasValue)
             {
-                batch.Fill(new ParticleColorOverLife(fixedStart, EndColor, Ease));
+                Vector4 fixedStart = StartColorOverride.Value.Resolve(in ctx.Params);
+                batch.Fill(new ParticleColorOverLife(fixedStart, endCol, ease));
                 // 同步回写基础颜色，保证在游戏暂停或 TimeScale == 0 爆发时首帧视觉与渐变起点一致
                 if (batch.Has<ParticleRenderBase>())
                 {
@@ -63,14 +68,12 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             if (batch.Has<ParticleRenderBase>())
             {
                 ReadOnlySpan<ParticleRenderBase> renders = batch.GetSpan<ParticleRenderBase>();
-                Vector4 endCol = EndColor;
-                EaseType ease = Ease;
                 for (int i = 0; i < curves.Length; i++)
                     curves[i] = new ParticleColorOverLife(renders[i].Color, endCol, ease);
             }
             else
             {
-                batch.Fill(new ParticleColorOverLife(Vector4.One, EndColor, Ease));
+                batch.Fill(new ParticleColorOverLife(Vector4.One, endCol, ease));
             }
         }
     }

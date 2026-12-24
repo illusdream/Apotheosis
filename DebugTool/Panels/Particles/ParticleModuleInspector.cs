@@ -12,6 +12,7 @@ using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Emitters;
 using Apotheosis.Runtime.Particles.Emitters.Modules;
 using Apotheosis.Runtime.Particles.Emitters.SpawnRules;
+using Apotheosis.Runtime.Particles.Params;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Materials;
 using Apotheosis.Runtime.Rendering.Targets;
@@ -185,7 +186,28 @@ namespace Apotheosis.DebugTool.Panels.Particles
                     ParamBinding b = meta.Bindings[i];
                     args[i] = b.ReadValue(module);
 
-                    if (IsEditableStruct(b.EditType) && args[i] is not null)
+                    if (TryGetParamValueInnerType(b.EditType, out Type paramInner, out bool isNullableParam))
+                    {
+                        IParamValueBox? oldBox = args[i] as IParamValueBox;
+                        string label = oldBox is not null && oldBox.IsBound
+                            ? $"{b.Label} [{ParticleParamKeyRegistry.GetDebugName(oldBox.KeyId)}]"
+                            : b.Label;
+                        Type drawType = isNullableParam ? typeof(Nullable<>).MakeGenericType(paramInner) : paramInner;
+                        object? editedInner = oldBox?.BoxDefaultValue();
+
+                        if (ImGuiInspector.DrawValue(label, drawType, ref editedInner, b.FieldAttr, in b.Bounds, b.Param.Name))
+                        {
+                            if (editedInner is null)
+                                args[i] = null;
+                            else if (oldBox is not null)
+                                args[i] = oldBox.WithDefaultValue(editedInner);
+                            else
+                                args[i] = Activator.CreateInstance(typeof(ParamValue<>).MakeGenericType(paramInner), editedInner);
+
+                            changed = true;
+                        }
+                    }
+                    else if (IsEditableStruct(b.EditType) && args[i] is not null)
                     {
                         // 嵌套配置 struct（如 ParticleSheetAnim / ParticleGravity）直接展开到同表行中，保持零硬编码。
                         if (ImGuiInspector.DrawObject(args[i]!, idPrefix: b.Param.Name))
@@ -470,8 +492,25 @@ namespace Apotheosis.DebugTool.Panels.Particles
         private static bool IsCompatibleType(Type paramType, Type memberType)
             => paramType == memberType || Nullable.GetUnderlyingType(paramType) == memberType;
 
+        private static bool TryGetParamValueInnerType(Type type, out Type innerType, out bool isNullable)
+        {
+            Type? underlying = Nullable.GetUnderlyingType(type);
+            Type candidate = underlying ?? type;
+            if (candidate.IsGenericType && candidate.GetGenericTypeDefinition() == typeof(ParamValue<>))
+            {
+                innerType = candidate.GetGenericArguments()[0];
+                isNullable = underlying is not null;
+                return true;
+            }
+
+            innerType = null!;
+            isNullable = false;
+            return false;
+        }
+
         private static bool IsConfigStruct(Type type)
-            => type.IsValueType && !type.IsPrimitive && !type.IsEnum && Nullable.GetUnderlyingType(type) is null && !NativeInspectorTypes.Contains(type);
+            => type.IsValueType && !type.IsPrimitive && !type.IsEnum && Nullable.GetUnderlyingType(type) is null
+               && !NativeInspectorTypes.Contains(type) && !TryGetParamValueInnerType(type, out _, out _);
 
         private static bool IsEditableStruct(Type type)
         {
@@ -518,6 +557,11 @@ namespace Apotheosis.DebugTool.Panels.Particles
         private static object? CreateDefaultValue(Type moduleType, Type type, string paramName, bool resolveRuntimeMaterial)
         {
             if (Nullable.GetUnderlyingType(type) is not null) return null;
+            if (TryGetParamValueInnerType(type, out Type paramInner, out _))
+            {
+                object? innerDefault = CreateDefaultValue(moduleType, paramInner, paramName, resolveRuntimeMaterial);
+                return Activator.CreateInstance(type, innerDefault);
+            }
             if (type == typeof(FloatRange)) return new FloatRange(0.5f, 1.5f);
             if (type == typeof(EmitterShape)) return EmitterShape.Point();
             if (type == typeof(RenderTargetHandle)) return (RenderTargetHandle)BuiltInRenderTarget.AfterProjectiles;
