@@ -43,6 +43,9 @@ namespace Apotheosis.Runtime.Particles.Systems
     /// <summary>以 Shader 为粒度的粒子渲染系统接口（工作线程打包写入三缓冲，主线程无阻塞提交 <c>RenderCommand</c>）。</summary>
     public interface IParticleRenderSystem
     {
+        /// <summary>内容加载完成后于主线程初始化贴图与材质等渲染资源。</summary>
+        void InitializeOnMainThread() { }
+
         /// <summary>工作线程开始打包新渲染帧前准备当前 <c>Write</c> 槽。</summary>
         void BeginPack();
 

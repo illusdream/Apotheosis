@@ -20,9 +20,6 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         /// <summary>目标渲染目标句柄。</summary>
         public RenderTargetHandle Target { get; }
 
-        /// <summary>相位折跃主通道受管材质句柄。</summary>
-        public MaterialHandle Material { get; }
-
         /// <summary>未缩放时的基准切口像素宽高（默认长轴 84 × 短轴 28，对齐 <c>Projectile_974</c> 水平切口长轴）。</summary>
         [DebugMin(0f)]
         public Vector2 BaseSize { get; }
@@ -46,11 +43,10 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Render;
         public ComponentTypes ProvidedComponents => Provided;
 
-        public InitPhaseWarpRenderModule(RenderTargetHandle target, MaterialHandle material, Vector2? baseSize = null, float flowDir = -1f,
+        public InitPhaseWarpRenderModule(RenderTargetHandle target, Vector2? baseSize = null, float flowDir = -1f,
             Vector4? startColor = null, byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
         {
             Target = target;
-            Material = material;
             BaseSize = baseSize ?? new Vector2(84f, 28f);
             FlowDir = flowDir >= 0f ? 1f : -1f;
             StartColor = startColor ?? Vector4.One;
@@ -59,9 +55,9 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             Pivot = pivot;
         }
 
-        public InitPhaseWarpRenderModule(BuiltInRenderTarget target, MaterialHandle material, Vector2? baseSize = null, float flowDir = -1f,
+        public InitPhaseWarpRenderModule(BuiltInRenderTarget target, Vector2? baseSize = null, float flowDir = -1f,
             Vector4? startColor = null, byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
-            : this((RenderTargetHandle)target, material, baseSize, flowDir, startColor, subLayer, sortOrder, pivot)
+            : this((RenderTargetHandle)target, baseSize, flowDir, startColor, subLayer, sortOrder, pivot)
         {
         }
 
@@ -108,7 +104,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
                 warps[i] = new PhaseWarpRenderData(seed, FlowDir);
             }
 
-            batch.Fill(new ParticleRenderBase(Target, Material, BaseSize, StartColor, SubLayer, SortOrder, Pivot));
+            batch.Fill(new ParticleRenderBase(Target, MaterialHandle.Invalid, BaseSize, StartColor, SubLayer, SortOrder, Pivot));
         }
     }
 }

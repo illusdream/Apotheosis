@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Reflection;
 using Apotheosis.DebugTool.Inspector;
 using Apotheosis.DebugTool.Theme;
-using Apotheosis.Materials;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Emitters;
@@ -144,7 +143,7 @@ namespace Apotheosis.DebugTool.Panels.Particles
         {
             try
             {
-                object?[] args = BuildDefaultArgs(meta.Type, meta.Ctor.GetParameters(), resolveRuntimeMaterial: true);
+                object?[] args = BuildDefaultArgs(meta.Ctor.GetParameters(), resolveRuntimeMaterial: true);
                 error = null;
                 return (IParticleSpawnModule)meta.Ctor.Invoke(args);
             }
@@ -360,7 +359,7 @@ namespace Apotheosis.DebugTool.Panels.Particles
                 if (!TrySelectConstructor(type, out ConstructorInfo? ctor, out ParamBinding[]? bindings))
                     continue;
 
-                ParticleSpawnPhase phase = ProbePhase(type, ctor!);
+                ParticleSpawnPhase phase = ProbePhase(ctor!);
                 ((Type, Func<ComponentTypes, bool>)[] reqAll, (string, Func<ComponentTypes, bool>[])[] reqAny) = BuildRequirements(type);
                 var meta = new ModuleMetadata(type, GetDisplayName(type), phase, ctor!, bindings!, reqAll, reqAny);
                 byType[type] = meta;
@@ -523,12 +522,12 @@ namespace Apotheosis.DebugTool.Panels.Particles
             return false;
         }
 
-        private static ParticleSpawnPhase ProbePhase(Type moduleType, ConstructorInfo ctor)
+        private static ParticleSpawnPhase ProbePhase(ConstructorInfo ctor)
         {
             try
             {
-                // 扫描期严禁触发 DefaultInstancedAlpha 或预设材质懒创建，使用 Invalid 句柄安全探测 Phase。
-                object?[] args = BuildDefaultArgs(moduleType, ctor.GetParameters(), resolveRuntimeMaterial: false);
+                // 扫描期严禁触发 DefaultInstancedAlpha 懒创建，使用 Invalid 句柄安全探测 Phase。
+                object?[] args = BuildDefaultArgs(ctor.GetParameters(), resolveRuntimeMaterial: false);
                 var instance = (IParticleSpawnModule)ctor.Invoke(args);
                 return instance.Phase;
             }
@@ -538,7 +537,7 @@ namespace Apotheosis.DebugTool.Panels.Particles
             }
         }
 
-        private static object?[] BuildDefaultArgs(Type moduleType, ParameterInfo[] parameters, bool resolveRuntimeMaterial)
+        private static object?[] BuildDefaultArgs(ParameterInfo[] parameters, bool resolveRuntimeMaterial)
         {
             object?[] args = new object?[parameters.Length];
             for (int i = 0; i < parameters.Length; i++)
@@ -549,24 +548,24 @@ namespace Apotheosis.DebugTool.Panels.Particles
                     args[i] = p.DefaultValue;
                     continue;
                 }
-                args[i] = CreateDefaultValue(moduleType, p.ParameterType, p.Name ?? string.Empty, resolveRuntimeMaterial);
+                args[i] = CreateDefaultValue(p.ParameterType, p.Name ?? string.Empty, resolveRuntimeMaterial);
             }
             return args;
         }
 
-        private static object? CreateDefaultValue(Type moduleType, Type type, string paramName, bool resolveRuntimeMaterial)
+        private static object? CreateDefaultValue(Type type, string paramName, bool resolveRuntimeMaterial)
         {
             if (Nullable.GetUnderlyingType(type) is not null) return null;
             if (TryGetParamValueInnerType(type, out Type paramInner, out _))
             {
-                object? innerDefault = CreateDefaultValue(moduleType, paramInner, paramName, resolveRuntimeMaterial);
+                object? innerDefault = CreateDefaultValue(paramInner, paramName, resolveRuntimeMaterial);
                 return Activator.CreateInstance(type, innerDefault);
             }
             if (type == typeof(FloatRange)) return new FloatRange(0.5f, 1.5f);
             if (type == typeof(EmitterShape)) return EmitterShape.Point();
             if (type == typeof(RenderTargetHandle)) return (RenderTargetHandle)BuiltInRenderTarget.AfterProjectiles;
             if (type == typeof(BuiltInRenderTarget)) return BuiltInRenderTarget.AfterProjectiles;
-            if (type == typeof(MaterialHandle)) return ResolveDefaultMaterial(moduleType, resolveRuntimeMaterial);
+            if (type == typeof(MaterialHandle)) return ResolveDefaultMaterial(resolveRuntimeMaterial);
             if (type == typeof(XnaVec2))
                 return paramName.Contains("Size", StringComparison.OrdinalIgnoreCase) ? new XnaVec2(16f, 16f) : XnaVec2.Zero;
             if (type == typeof(XnaVec3))
@@ -629,25 +628,12 @@ namespace Apotheosis.DebugTool.Panels.Particles
             return ComponentPredicates[compType] = (Func<ComponentTypes, bool>)Delegate.CreateDelegate(typeof(Func<ComponentTypes, bool>), closed);
         }
 
-        private static MaterialHandle ResolveDefaultMaterial(Type moduleType, bool resolveRuntimeMaterial)
+        private static MaterialHandle ResolveDefaultMaterial(bool resolveRuntimeMaterial)
         {
             if (!resolveRuntimeMaterial || Main.dedServ || RenderManager.IsUnloading)
                 return MaterialHandle.Invalid;
 
-            MaterialHandle preset = MaterialHandle.Invalid;
-            try
-            {
-                if (moduleType == typeof(InitFogRenderModule)) preset = ParticleMaterials.FogAlpha;
-                else if (moduleType == typeof(InitEndGlitchRenderModule)) preset = ParticleMaterials.EndGlitch;
-                else if (moduleType == typeof(InitPhaseWarpRenderModule)) preset = ParticleMaterials.PhaseWarp;
-                else if (moduleType == typeof(InitARealmPearlRenderModule)) preset = ParticleMaterials.ARealmPearl;
-            }
-            catch
-            {
-                // 预设材质尚未就绪时安全回退默认实例化材质，避免添加模块抛错。
-            }
-
-            return preset.IsValid ? preset : RenderManager.Materials.DefaultInstancedAlpha;
+            return RenderManager.Materials.DefaultInstancedAlpha;
         }
 
         private static bool DrawDeferredNonNegativeInt(string label, string idSuffix, int current, out int committed)

@@ -5,6 +5,8 @@ using System.Runtime.ExceptionServices;
 using System.Threading;
 using Apotheosis.Runtime.Particles.Fields;
 using Apotheosis.Runtime.Particles.Systems;
+using Apotheosis.Runtime.Rendering;
+using Terraria;
 
 namespace Apotheosis.Runtime.Particles.Core
 {
@@ -154,6 +156,22 @@ namespace Apotheosis.Runtime.Particles.Core
 
             if (firstException is not null)
                 ExceptionDispatchInfo.Capture(firstException).Throw();
+        }
+
+        /// <summary>在主线程初始化全部已注册渲染系统的贴图与受保护材质资源。</summary>
+        public void InitializeRenderSystemsOnMainThread()
+        {
+            if (Main.dedServ || RenderManager.IsUnloading)
+                return;
+
+            IParticleRenderSystem[] renders = Volatile.Read(ref _renderSystems);
+            for (int r = 0; r < renders.Length; r++)
+            {
+                if (RenderManager.IsUnloading)
+                    return;
+
+                renders[r].InitializeOnMainThread();
+            }
         }
 
         public void SubmitOnMainThread()

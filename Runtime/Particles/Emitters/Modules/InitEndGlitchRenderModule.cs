@@ -20,9 +20,6 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         /// <summary>目标渲染目标句柄。</summary>
         public RenderTargetHandle Target { get; }
 
-        /// <summary>终焉撕裂粒子使用的受管硬件实例化材质句柄。</summary>
-        public MaterialHandle Material { get; }
-
         /// <summary>未缩放时的基准像素宽高。</summary>
         [DebugMin(0f)]
         public Vector2 BaseSize { get; }
@@ -47,11 +44,10 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Render;
         public ComponentTypes ProvidedComponents => Provided;
 
-        public InitEndGlitchRenderModule(RenderTargetHandle target, MaterialHandle material, Vector2 baseSize,
+        public InitEndGlitchRenderModule(RenderTargetHandle target, Vector2 baseSize,
             Vector4? startColor = null, Vector4? startColorMax = null, byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
         {
             Target = target;
-            Material = material;
             BaseSize = baseSize;
             StartColor = startColor ?? new Vector4(1f, 1f, 1f, 0.78f);
             StartColorMax = startColorMax;
@@ -60,9 +56,9 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             Pivot = pivot;
         }
 
-        public InitEndGlitchRenderModule(BuiltInRenderTarget target, MaterialHandle material, Vector2 baseSize,
+        public InitEndGlitchRenderModule(BuiltInRenderTarget target, Vector2 baseSize,
             Vector4? startColor = null, Vector4? startColorMax = null, byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
-            : this((RenderTargetHandle)target, material, baseSize, startColor, startColorMax, subLayer, sortOrder, pivot)
+            : this((RenderTargetHandle)target, baseSize, startColor, startColorMax, subLayer, sortOrder, pivot)
         {
         }
 
@@ -100,7 +96,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
             if (StartColorMax is null)
             {
-                batch.Fill(new ParticleRenderBase(Target, Material, BaseSize, StartColor, SubLayer, SortOrder, Pivot));
+                batch.Fill(new ParticleRenderBase(Target, MaterialHandle.Invalid, BaseSize, StartColor, SubLayer, SortOrder, Pivot));
                 return;
             }
 
@@ -108,7 +104,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             Vector4 cMax = StartColorMax.Value;
             Span<ParticleRenderBase> renders = batch.GetSpan<ParticleRenderBase>();
             for (int i = 0; i < renders.Length; i++)
-                renders[i] = new ParticleRenderBase(Target, Material, BaseSize, rng.NextColorLerp(cMin, cMax), SubLayer, SortOrder, Pivot);
+                renders[i] = new ParticleRenderBase(Target, MaterialHandle.Invalid, BaseSize, rng.NextColorLerp(cMin, cMax), SubLayer, SortOrder, Pivot);
         }
     }
 }

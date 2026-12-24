@@ -1,7 +1,6 @@
 #nullable enable
 
 using System;
-using Apotheosis.Materials;
 using Apotheosis.Runtime.Particles;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Emitters;
@@ -57,31 +56,23 @@ namespace Apotheosis.Content.Particles
             .With<ARealmPearlRenderData>()
             .Bake();
 
-        private static readonly object _lock = new();
-        private static ParticleEmitter? _departureEmitter;
-        private static ParticleEmitter? _arrivalEmitter;
-        private static ParticleEmitter? _pearlRandom8Emitter;
-        private static ParticleEmitter? _pearlOrtho90Emitter;
-        private static int _cachedEpoch = -1;
-
         /// <summary>折跃起点空间切口 + 吸入细胞珠光微粒调试预览预设（面板名：<c>PhaseWarp_Departure</c>）。</summary>
-        public static ParticleEmitter Departure => GetOrCreatePreviewEmitter(ref _departureEmitter, static () => Create(name: "PhaseWarp_Departure", flowDir: DepartureFlowDir));
+        public static readonly ParticleEmitter Departure = Create(name: "PhaseWarp_Departure", flowDir: DepartureFlowDir);
 
         /// <summary>折跃落点空间切口 + 迸发细胞珠光微粒调试预览预设（面板名：<c>PhaseWarp_Arrival</c>）。</summary>
-        public static ParticleEmitter Arrival => GetOrCreatePreviewEmitter(ref _arrivalEmitter, static () => Create(name: "PhaseWarp_Arrival", flowDir: ArrivalFlowDir));
+        public static readonly ParticleEmitter Arrival = Create(name: "PhaseWarp_Arrival", flowDir: ArrivalFlowDir);
 
         /// <summary>A 界通用几何珠光微粒 8 向康威/Noita 细胞步进独立调试预设（面板名：<c>ARealmPearl_Random8</c>）。</summary>
-        public static ParticleEmitter ARealmPearlRandom8 => GetOrCreatePreviewEmitter(ref _pearlRandom8Emitter, static () => CreateARealmPearlPreset("ARealmPearl_Random8", CellularStepRule.RandomWalk8, cellSize: 2f, stepInterval: 2, stayChance: 0.20f));
+        public static readonly ParticleEmitter ARealmPearlRandom8 = CreateARealmPearlPreset("ARealmPearl_Random8", CellularStepRule.RandomWalk8, cellSize: 2f, stepInterval: 2, stayChance: 0.20f);
 
         /// <summary>A 界通用几何珠光微粒 4 向正交 90° 折线细胞步进独立调试预设（面板名：<c>ARealmPearl_Ortho90</c>）。</summary>
-        public static ParticleEmitter ARealmPearlOrtho90 => GetOrCreatePreviewEmitter(ref _pearlOrtho90Emitter, static () => CreateARealmPearlPreset("ARealmPearl_Ortho90", CellularStepRule.OrthogonalTurn90, cellSize: 2f, stepInterval: 2, stayChance: 0.15f));
+        public static readonly ParticleEmitter ARealmPearlOrtho90 = CreateARealmPearlPreset("ARealmPearl_Ortho90", CellularStepRule.OrthogonalTurn90, cellSize: 2f, stepInterval: 2, stayChance: 0.15f);
 
         /// <summary>按可调参数构建一个已烘焙的相位折跃空间切口发射器蓝图（默认成对附带 5~6 颗细胞珠光微粒，兼容工作台预览）。</summary>
-        public static ParticleEmitter Create(string name = "PhaseWarp_Arrival", float flowDir = ArrivalFlowDir, MaterialHandle? materialOverride = null,
+        public static ParticleEmitter Create(string name = "PhaseWarp_Arrival", float flowDir = ArrivalFlowDir,
             float durationSeconds = DurationSeconds, float burstIntervalSeconds = 0.70f, float scale = 1f, bool emitPairedPearls = true,
             Vector2? baseSize = null, Vector4? startColor = null, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
-            MaterialHandle material = materialOverride ?? ParticleMaterials.PhaseWarp;
             Vector2 size = baseSize ?? DefaultBaseSize;
             float safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
             float safeLife = float.IsFinite(durationSeconds) && durationSeconds > 0.02f ? durationSeconds : DurationSeconds;
@@ -93,12 +84,10 @@ namespace Apotheosis.Content.Particles
                 .AddModule(new InitLifeModule(safeLife))
                 .AddModule(new SpawnShapeModule(EmitterShape.Point()))
                 .AddModule(new InitPose2DModule(scale: new FloatRange(safeScale), randomRotation: false))
-                .AddModule(new InitPhaseWarpRenderModule(target, material, size, flowDir, startColor));
+                .AddModule(new InitPhaseWarpRenderModule(target, size, flowDir, startColor));
 
             if (emitPairedPearls)
             {
-                // 在主线程构建蓝图时预热 ARealmPearl 材质与贴图，避免后台粒子工作线程首次触发同步资源加载
-                MaterialHandle pearlMaterial = ParticleMaterials.ARealmPearl;
                 bool isDeparture = flowDir >= 0f;
                 builder.AddModule(new CustomSpawnModule((in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng) =>
                 {
@@ -112,7 +101,7 @@ namespace Apotheosis.Content.Particles
                         : new Vector2(spatials[0].Position.X, spatials[0].Position.Y);
                     float rot = poses[0].Rotation + (ctx.IsLocalSpace ? MathF.Atan2(ctx.Origin.WorldMatrix.M12, ctx.Origin.WorldMatrix.M11) : 0f);
                     int pearlCount = rng.NextInt(MinPairedPearlCount, MaxPairedPearlCount + 1);
-                    EmitWarpPearls(worldPos, rot, isDeparture, safeScale, pearlCount, pearlMaterial, target);
+                    EmitWarpPearls(worldPos, rot, isDeparture, safeScale, pearlCount, target);
                 }, ParticleSpawnPhase.PostInit));
             }
 
@@ -121,10 +110,8 @@ namespace Apotheosis.Content.Particles
 
         /// <summary>构建独立可调的 A 界通用几何珠光细胞微粒发射器蓝图（支持 8 向随机游走或 4 向正交 90° 折线规则）。</summary>
         public static ParticleEmitter CreateARealmPearlPreset(string name, CellularStepRule rule, float cellSize = 2f, byte stepInterval = 2,
-            float stayChance = 0.20f, ARealmGeomShapeMask shapeMask = ARealmGeomShapeMask.All, MaterialHandle? materialOverride = null,
-            BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
+            float stayChance = 0.20f, ARealmGeomShapeMask shapeMask = ARealmGeomShapeMask.All, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
-            MaterialHandle material = materialOverride ?? ParticleMaterials.ARealmPearl;
             float speedMin = rule == CellularStepRule.OrthogonalTurn90 ? 14f : 18f;
             float speedMax = rule == CellularStepRule.OrthogonalTurn90 ? 32f : 56f;
             float drag = rule == CellularStepRule.OrthogonalTurn90 ? 1.8f : 2.6f;
@@ -137,38 +124,36 @@ namespace Apotheosis.Content.Particles
                 .AddModule(new InitPose2DModule(scale: new FloatRange(0.70f, 1.20f), randomRotation: false))
                 .AddModule(new InitDragModule(linearDrag: drag))
                 .AddModule(new InitCellularStepModule(rule, cellSize, stepInterval, stayChance, enableDiscreteStepFade: true))
-                .AddModule(new InitARealmPearlRenderModule(target, material, DefaultPearlBaseSize, shapeMask, squareDiamondChance: 0.50f))
+                .AddModule(new InitARealmPearlRenderModule(target, DefaultPearlBaseSize, shapeMask, squareDiamondChance: 0.50f))
                 .Bake();
         }
 
         /// <summary>在折跃起点与落点配对触发单道空间切口与细胞珠光微粒（起点向内闭合吸入，落点垂直于 <paramref name="toCenter"/> 撑开迸发）。</summary>
         public static void SpawnWarpPair(Vector2 departurePos, Vector2 arrivalPos, Vector2 toCenter, float scale = 1f,
-            float? departureRotation = null, MaterialHandle? materialOverride = null, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
+            float? departureRotation = null, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
             if (Main.dedServ || RenderManager.IsUnloading || !ParticleManager.IsAvailable)
                 return;
 
-            SpawnDeparture(departurePos, departureRotation, scale, materialOverride, target);
-            SpawnArrival(arrivalPos, toCenter, scale, materialOverride, target);
+            SpawnDeparture(departurePos, departureRotation, scale, target);
+            SpawnArrival(arrivalPos, toCenter, scale, target);
         }
 
         /// <summary>在指定世界坐标单点触发折跃起点空间切口并成对发射 5~6 颗向内吸入的细胞珠光微粒。</summary>
-        public static void SpawnDeparture(Vector2 worldPos, float? rotation = null, float scale = 1f,
-            MaterialHandle? materialOverride = null, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
+        public static void SpawnDeparture(Vector2 worldPos, float? rotation = null, float scale = 1f, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
             if (Main.dedServ || RenderManager.IsUnloading || !ParticleManager.IsAvailable)
                 return;
 
             float rot = rotation ?? (Main.rand is not null ? Main.rand.NextFloat(MathHelper.TwoPi) : 0f);
-            EmitSpaceSlash(worldPos, rot, DepartureFlowDir, scale, materialOverride, target);
+            EmitSpaceSlash(worldPos, rot, DepartureFlowDir, scale, target);
 
             int pearlCount = Main.rand is not null ? Main.rand.Next(MinPairedPearlCount, MaxPairedPearlCount + 1) : MinPairedPearlCount;
-            EmitWarpPearls(worldPos, rot, isDeparture: true, scale, pearlCount, pearlMaterialOverride: null, target);
+            EmitWarpPearls(worldPos, rot, isDeparture: true, scale, pearlCount, target);
         }
 
         /// <summary>在指定世界坐标单点触发折跃落点空间切口并成对发射 5~6 颗短距阻尼迸发的细胞珠光微粒，切口长轴垂直于 <paramref name="direction"/>。</summary>
-        public static void SpawnArrival(Vector2 worldPos, Vector2 direction, float scale = 1f,
-            MaterialHandle? materialOverride = null, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
+        public static void SpawnArrival(Vector2 worldPos, Vector2 direction, float scale = 1f, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
             if (Main.dedServ || RenderManager.IsUnloading || !ParticleManager.IsAvailable)
                 return;
@@ -180,29 +165,23 @@ namespace Apotheosis.Content.Particles
             else
                 rot = Main.rand is not null ? Main.rand.NextFloat(MathHelper.TwoPi) : 0f;
 
-            SpawnArrival(worldPos, rot, scale, materialOverride, target);
+            SpawnArrival(worldPos, rot, scale, target);
         }
 
         /// <summary>在指定世界坐标按显式旋转弧度单点触发折跃落点空间切口并成对发射 5~6 颗短距阻尼迸发的细胞珠光微粒。</summary>
-        public static void SpawnArrival(Vector2 worldPos, float rotation, float scale = 1f,
-            MaterialHandle? materialOverride = null, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
+        public static void SpawnArrival(Vector2 worldPos, float rotation, float scale = 1f, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
             if (Main.dedServ || RenderManager.IsUnloading || !ParticleManager.IsAvailable)
                 return;
 
-            EmitSpaceSlash(worldPos, rotation, ArrivalFlowDir, scale, materialOverride, target);
+            EmitSpaceSlash(worldPos, rotation, ArrivalFlowDir, scale, target);
 
             int pearlCount = Main.rand is not null ? Main.rand.Next(MinPairedPearlCount, MaxPairedPearlCount + 1) : MinPairedPearlCount;
-            EmitWarpPearls(worldPos, rotation, isDeparture: false, scale, pearlCount, pearlMaterialOverride: null, target);
+            EmitWarpPearls(worldPos, rotation, isDeparture: false, scale, pearlCount, target);
         }
 
-        private static void EmitSpaceSlash(Vector2 worldPos, float rotation, float flowDir, float scale,
-            MaterialHandle? materialOverride, BuiltInRenderTarget target)
+        private static void EmitSpaceSlash(Vector2 worldPos, float rotation, float flowDir, float scale, BuiltInRenderTarget target)
         {
-            MaterialHandle material = materialOverride ?? ParticleMaterials.PhaseWarp;
-            if (!material.IsValid)
-                return;
-
             float safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
             Vector2 slashScale = new(safeScale, safeScale);
             RenderTargetHandle targetHandle = (RenderTargetHandle)target;
@@ -218,19 +197,14 @@ namespace Apotheosis.Content.Particles
                 lives[0] = new ParticleLife(DurationSeconds);
                 spatials[0] = new ParticleSpatial(new Vector3(worldPos, 0f));
                 poses[0] = new ParticlePose2D(rotation, 0f, slashScale);
-                renders[0] = new ParticleRenderBase(targetHandle, material, DefaultBaseSize, Vector4.One);
+                renders[0] = new ParticleRenderBase(targetHandle, MaterialHandle.Invalid, DefaultBaseSize, Vector4.One);
                 warps[0] = new PhaseWarpRenderData(rng.NextFloat(), flowDir);
             });
         }
 
-        private static void EmitWarpPearls(Vector2 worldPos, float slashRotation, bool isDeparture, float scale, int count,
-            MaterialHandle? pearlMaterialOverride, BuiltInRenderTarget target)
+        private static void EmitWarpPearls(Vector2 worldPos, float slashRotation, bool isDeparture, float scale, int count, BuiltInRenderTarget target)
         {
             if (count <= 0)
-                return;
-
-            MaterialHandle pearlMat = pearlMaterialOverride ?? ParticleMaterials.ARealmPearl;
-            if (!pearlMat.IsValid)
                 return;
 
             float safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
@@ -308,32 +282,10 @@ namespace Apotheosis.Content.Particles
                     drags[i] = new ParticleDrag(linearDrag: linearDrag, angularDrag: 0f);
                     steps[i] = new ParticleCellularStep(CellularStepRule.RandomWalk8, cellSize: 2f, stepInterval: pairedStepInterval, stayChance: 0.25f,
                         enableDiscreteStepFade: true, initialDir: (byte)(cellSeed & 3u), rngState: cellSeed, initialAccumulator: rng.NextFloat() * stepPeriod);
-                    renders[i] = new ParticleRenderBase(targetHandle, pearlMat, DefaultPearlBaseSize, Vector4.One);
+                    renders[i] = new ParticleRenderBase(targetHandle, MaterialHandle.Invalid, DefaultPearlBaseSize, Vector4.One);
                     pearls[i] = new ARealmPearlRenderData(rng.NextFloat(), shape, brightness: 1f);
                 }
             });
-        }
-
-        private static ParticleEmitter GetOrCreatePreviewEmitter(ref ParticleEmitter? cacheSlot, Func<ParticleEmitter> factory)
-        {
-            if (Main.dedServ || RenderManager.IsUnloading)
-                throw new InvalidOperationException("当前环境不可用，无法获取 PhaseWarpEmitter 模板。");
-
-            int epoch = RenderManager.Materials.Epoch;
-            lock (_lock)
-            {
-                if (_cachedEpoch != epoch)
-                {
-                    _departureEmitter = null;
-                    _arrivalEmitter = null;
-                    _pearlRandom8Emitter = null;
-                    _pearlOrtho90Emitter = null;
-                    _cachedEpoch = epoch;
-                }
-
-                cacheSlot ??= factory();
-                return cacheSlot;
-            }
         }
     }
 }

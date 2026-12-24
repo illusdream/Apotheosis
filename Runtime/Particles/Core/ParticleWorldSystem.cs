@@ -67,6 +67,28 @@ namespace Apotheosis.Runtime.Particles.Core
             }
         }
 
+        public override void PostSetupContent()
+        {
+            if (_unloading || Main.dedServ)
+                return;
+
+            // 主线程预热各粒子渲染系统的贴图与受保护材质，持 _lifecycleLock 与后台 Unload 严格串行化
+            Main.RunOnMainThread(static () =>
+            {
+                if (_unloading || RenderManager.IsUnloading)
+                    return;
+
+                lock (_lifecycleLock)
+                {
+                    ParticlePipeline? pipeline = _pipeline;
+                    if (_unloading || RenderManager.IsUnloading || pipeline is null)
+                        return;
+
+                    pipeline.InitializeRenderSystemsOnMainThread();
+                }
+            });
+        }
+
         public override void PostUpdateEverything()
         {
             // 注意：ModSystem.PostUpdateEverything 仅在游戏世界内触发（主菜单不触发）；未来支持主菜单 UI 粒子时需补充 DoUpdate/UpdateUI 挂钩

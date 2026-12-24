@@ -177,7 +177,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                     bool idleExpired = (_frameStamp - entry.LastActiveFrame) >= IdlePruneThresholdFrames;
                     bool stale = idleExpired
                         || !RenderManager.Targets.TryGet(key.Target, out _)
-                        || !RenderManager.Materials.TryGet(key.Material, out _)
+                        || (key.Material.IsValid && !RenderManager.Materials.TryGet(key.Material, out _))
                         || !RenderManager.Meshes.TryGet(key.BaseMesh, out _);
 
                     if (stale)
@@ -205,8 +205,21 @@ namespace Apotheosis.Runtime.Particles.Systems
         /// <summary>每帧开始打包前在工作线程触发的可选钩子（可用于每帧单次缓存基础网格句柄）。</summary>
         protected virtual void OnBeginPack() { }
 
+        /// <summary>为单个粒子解析归桶材质句柄；默认返回 <see cref="MaterialHandle.Invalid"/> 表示由子类自管材质。</summary>
+        protected virtual bool TryResolveBucketMaterial(in ParticleRenderBase render, in TRenderData shaderData, out MaterialHandle material)
+        {
+            material = MaterialHandle.Invalid;
+            return true;
+        }
+
         /// <summary>为单个粒子解析基础静态网格句柄（例如默认 2D 面片返回 <c>RenderManager.Meshes.UnitQuad2D</c>）。</summary>
         protected abstract MeshHandle ResolveBaseMesh(in ParticleRenderBase render, in TRenderData shaderData);
+
+        /// <summary>主线程提交单个非空实例化桶的渲染命令。</summary>
+        protected abstract void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder);
+
+        /// <summary>资源释放钩子（供子类清理自有受保护材质句柄）。</summary>
+        protected virtual void OnDisposeResources() { }
 
         /// <summary>为单个粒子打包传入 Shader 的 <see cref="InstanceData.Custom"/> 四通道自定义数据。</summary>
         protected virtual Vector4 PackCustomData(in ParticleRenderBase render, in TRenderData shaderData) => InstanceData.FullUvRect;
@@ -214,6 +227,8 @@ namespace Apotheosis.Runtime.Particles.Systems
         /// <summary>结合空间速度、生命周期与渲染上下文为单个粒子打包 <see cref="InstanceData.Custom"/> 四通道数据。</summary>
         protected virtual Vector4 PackCustomData(in ParticleSpatial spatial, in ParticleLife life, in ParticleRenderBase render, in TRenderData shaderData, in ParticleRenderContext ctx)
             => PackCustomData(in render, in shaderData);
+
+        public virtual void InitializeOnMainThread() { }
 
         public void BeginPack()
         {
@@ -251,9 +266,6 @@ namespace Apotheosis.Runtime.Particles.Systems
             _tripleBuffer.PublishClearedWrite(static set => set.ClearActiveForNewFrame());
         }
 
-        /// <summary>主线程提交单个非空实例化桶后触发的可选钩子（可用于同网格多通道附加提交，如选择性 BloomMask）。</summary>
-        protected virtual void OnAfterSubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder) { }
-
         public void SubmitOnMainThread()
         {
             if (RenderManager.IsUnloading)
@@ -265,15 +277,11 @@ namespace Apotheosis.Runtime.Particles.Systems
             if (count == 0)
                 return;
 
-            var commands = RenderManager.Commands;
             for (int i = 0; i < count; i++)
             {
                 BucketEntry entry = active[i];
                 if (!entry.Mesh.IsEmpty)
-                {
-                    commands.Submit(entry.Target, entry.Material, entry.MeshHandle, entry.SubLayer, entry.SortOrder);
-                    OnAfterSubmitBucket(entry.Target, entry.Material, entry.MeshHandle, entry.SubLayer, entry.SortOrder);
-                }
+                    SubmitBucket(entry.Target, entry.Material, entry.MeshHandle, entry.SubLayer, entry.SortOrder);
             }
         }
 
@@ -281,6 +289,7 @@ namespace Apotheosis.Runtime.Particles.Systems
         {
             _currentWriteSet = null;
             _tripleBuffer.ForEachSlot(static set => set.DisposeAllMeshes());
+            OnDisposeResources();
         }
 
         // ==================== 2D 快路径打包 ====================
@@ -308,7 +317,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                 {
                     ref readonly ParticleRenderBase render = ref renders[i];
                     // 仅当四通道均非正时剔除，避免误杀预乘 Alpha 纯加法发光粒子（RGB > 0, A == 0）
-                    if (!render.Material.IsValid || IsInvisibleColor(render.Color))
+                    if (IsInvisibleColor(render.Color))
                         continue;
 
                     ref readonly ParticlePose2D pose = ref poses[i];
@@ -318,12 +327,15 @@ namespace Apotheosis.Runtime.Particles.Systems
                         continue;
 
                     ref readonly TRenderData data = ref datas[i];
+                    if (!TryResolveBucketMaterial(in render, in data, out MaterialHandle bucketMaterial))
+                        continue;
+
                     MeshHandle baseMesh = ResolveBaseMesh(in render, in data);
                     if (!baseMesh.IsValid)
                         continue;
 
                     RenderTargetHandle target = hasTargetOverride ? overrideTarget : render.Target;
-                    var key = new RenderBucketKey(target, render.SubLayer, render.SortOrder, render.Material, baseMesh);
+                    var key = new RenderBucketKey(target, render.SubLayer, render.SortOrder, bucketMaterial, baseMesh);
 
                     InstancedMesh? bucketMesh;
                     if (hasLastBucket && key == lastKey)
@@ -416,7 +428,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                 for (int i = 0; i < spatials.Length; i++)
                 {
                     ref readonly ParticleRenderBase render = ref renders[i];
-                    if (!render.Material.IsValid || IsInvisibleColor(render.Color))
+                    if (IsInvisibleColor(render.Color))
                         continue;
 
                     ref readonly ParticlePose3D pose = ref poses[i];
@@ -426,6 +438,9 @@ namespace Apotheosis.Runtime.Particles.Systems
                         continue;
 
                     ref readonly TRenderData data = ref datas[i];
+                    if (!TryResolveBucketMaterial(in render, in data, out MaterialHandle bucketMaterial))
+                        continue;
+
                     MeshHandle baseMesh = ResolveBaseMesh(in render, in data);
                     if (!baseMesh.IsValid)
                         continue;
@@ -544,7 +559,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                     }
 
                     RenderTargetHandle target = hasTargetOverride ? overrideTarget : render.Target;
-                    var key = new RenderBucketKey(target, render.SubLayer, render.SortOrder, render.Material, baseMesh);
+                    var key = new RenderBucketKey(target, render.SubLayer, render.SortOrder, bucketMaterial, baseMesh);
 
                     InstancedMesh? bucketMesh;
                     if (hasLastBucket && key == lastKey)
