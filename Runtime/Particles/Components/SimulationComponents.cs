@@ -29,6 +29,9 @@ namespace Apotheosis.Runtime.Particles.Components
 
         /// <summary>碰撞后速度归零并黏附在表面。</summary>
         Stick = 2,
+
+        /// <summary>按弹性与摩擦系数反弹，在底面达到最大反弹次数或速率衰减至静止阈值时停稳黏附于表面，支撑物块被挖除后自动重新下落弹跳。</summary>
+        BounceThenStick = 3,
     }
 
     /// <summary>通用 ECS 细胞步进运动规则（康威 / Noita 风格离散晶格跳步；纯平滑运动时不挂载此组件）。</summary>
@@ -195,15 +198,20 @@ namespace Apotheosis.Runtime.Particles.Components
         /// <summary>颜色插值所用的缓动曲线类型。</summary>
         public EaseType Ease;
 
-        public ParticleColorOverLife(Vector4 startColor, Vector4 endColor, EaseType ease = EaseType.Linear)
+        /// <summary>归一化寿命渐变起始进度（<c>0..1</c>，在此之前保持 <see cref="StartColor"/>，之后按 <see cref="Ease"/> 平滑过渡到 <see cref="EndColor"/>）。</summary>
+        [DebugRange(0f, 1f)]
+        public float StartProgress;
+
+        public ParticleColorOverLife(Vector4 startColor, Vector4 endColor, EaseType ease = EaseType.Linear, float startProgress = 0f)
         {
             StartColor = startColor;
             EndColor = endColor;
             Ease = ease;
+            StartProgress = float.IsFinite(startProgress) ? System.Math.Clamp(startProgress, 0f, 1f) : 0f;
         }
 
-        public ParticleColorOverLife(Color startColor, Color endColor, EaseType ease = EaseType.Linear)
-            : this(startColor.ToVector4(), endColor.ToVector4(), ease)
+        public ParticleColorOverLife(Color startColor, Color endColor, EaseType ease = EaseType.Linear, float startProgress = 0f)
+            : this(startColor.ToVector4(), endColor.ToVector4(), ease, startProgress)
         {
         }
     }
@@ -301,13 +309,13 @@ namespace Apotheosis.Runtime.Particles.Components
         /// <summary>撞击物块后的处理模式。</summary>
         public ParticleTileCollisionMode Mode;
 
-        /// <summary>最大允许反弹次数（<c>0</c> 表示不限次数，超限后自动销毁）。</summary>
+        /// <summary>最大允许反弹次数（<c>0</c> 表示不限次数；<see cref="ParticleTileCollisionMode.Bounce"/> 超限销毁，<see cref="ParticleTileCollisionMode.BounceThenStick"/> 底面超限停稳）。</summary>
         public byte MaxBounces;
 
         /// <summary>当前已发生的反弹次数。</summary>
         public byte BounceCount;
 
-        // 填充 1 字节对齐空隙：记录 Stick 模式下黏附的接触面位掩码（支撑物块被挖除时自动解除黏附）
+        // 填充 1 字节对齐空隙：记录 Stick / BounceThenStick 模式下黏附的接触面位掩码（支撑物块被挖除时自动解除黏附）
         internal byte StuckMask;
 
         public ParticleTileCollision() : this(ParticleTileCollisionMode.Bounce) { }

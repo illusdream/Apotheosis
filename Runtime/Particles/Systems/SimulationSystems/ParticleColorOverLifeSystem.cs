@@ -27,8 +27,24 @@ namespace Apotheosis.Runtime.Particles.Systems
                 for (int i = 0; i < lives.Length; i++)
                 {
                     ref readonly ParticleColorOverLife c = ref curves[i];
-                    float k = MathUtils.EvaluateEase(c.Ease, lives[i].NormalizedAge);
-                    renders[i].Color = Vector4.Lerp(c.StartColor, c.EndColor, k);
+                    float age = lives[i].NormalizedAge;
+                    if (c.StartProgress <= 0f)
+                    {
+                        float k = MathUtils.EvaluateEase(c.Ease, age);
+                        renders[i].Color = Vector4.Lerp(c.StartColor, c.EndColor, k);
+                        continue;
+                    }
+
+                    if (age <= c.StartProgress)
+                    {
+                        renders[i].Color = c.StartColor;
+                        continue;
+                    }
+
+                    float denom = 1f - c.StartProgress;
+                    float t = denom > 1e-5f ? Math.Clamp((age - c.StartProgress) / denom, 0f, 1f) : 1f;
+                    float eased = MathUtils.EvaluateEase(c.Ease, t);
+                    renders[i].Color = Vector4.Lerp(c.StartColor, c.EndColor, eased);
                 }
             }
         }

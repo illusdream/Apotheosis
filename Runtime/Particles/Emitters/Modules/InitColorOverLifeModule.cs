@@ -29,18 +29,23 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         /// <summary>颜色插值缓动曲线。</summary>
         public EaseType Ease { get; }
 
+        /// <summary>归一化寿命渐变起始进度（<c>0..1</c>，在此之前保持起始色，之后按缓动曲线过渡到终点色）。</summary>
+        [DebugRange(0f, 1f)]
+        public float StartProgress { get; }
+
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Behavior;
         public ComponentTypes ProvidedComponents => Provided;
 
-        public InitColorOverLifeModule(ParamValue<Vector4> endColor, EaseType ease = EaseType.Linear, ParamValue<Vector4>? startColorOverride = null)
+        public InitColorOverLifeModule(ParamValue<Vector4> endColor, EaseType ease = EaseType.Linear, ParamValue<Vector4>? startColorOverride = null, float startProgress = 0f)
         {
             EndColor = endColor;
             Ease = ease;
             StartColorOverride = startColorOverride;
+            StartProgress = float.IsFinite(startProgress) ? Math.Clamp(startProgress, 0f, 1f) : 0f;
         }
 
-        public InitColorOverLifeModule(Color endColor, EaseType ease = EaseType.Linear, Color? startColorOverride = null)
-            : this(endColor.ToVector4(), ease, startColorOverride.HasValue ? new ParamValue<Vector4>(startColorOverride.Value.ToVector4()) : null)
+        public InitColorOverLifeModule(Color endColor, EaseType ease = EaseType.Linear, Color? startColorOverride = null, float startProgress = 0f)
+            : this(endColor.ToVector4(), ease, startColorOverride.HasValue ? new ParamValue<Vector4>(startColorOverride.Value.ToVector4()) : null, startProgress)
         {
         }
 
@@ -48,11 +53,12 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         {
             Vector4 endCol = EndColor.Resolve(in ctx.Params);
             EaseType ease = Ease;
+            float startProgress = StartProgress;
 
             if (StartColorOverride.HasValue)
             {
                 Vector4 fixedStart = StartColorOverride.Value.Resolve(in ctx.Params);
-                batch.Fill(new ParticleColorOverLife(fixedStart, endCol, ease));
+                batch.Fill(new ParticleColorOverLife(fixedStart, endCol, ease, startProgress));
                 // 同步回写基础颜色，保证在游戏暂停或 TimeScale == 0 爆发时首帧视觉与渐变起点一致
                 if (batch.Has<ParticleRenderBase>())
                 {
@@ -69,11 +75,11 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             {
                 ReadOnlySpan<ParticleRenderBase> renders = batch.GetSpan<ParticleRenderBase>();
                 for (int i = 0; i < curves.Length; i++)
-                    curves[i] = new ParticleColorOverLife(renders[i].Color, endCol, ease);
+                    curves[i] = new ParticleColorOverLife(renders[i].Color, endCol, ease, startProgress);
             }
             else
             {
-                batch.Fill(new ParticleColorOverLife(Vector4.One, endCol, ease));
+                batch.Fill(new ParticleColorOverLife(Vector4.One, endCol, ease, startProgress));
             }
         }
     }

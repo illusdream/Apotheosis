@@ -19,6 +19,7 @@ namespace Apotheosis.Runtime.Particles.Systems
         private const float SubstepMaxDisplacement = 7f;
         private const int MaxSubsteps = 8;
         private const float MinBounceCountSpeed = 30f;
+        private const float SettleHorizontalSpeed = 18f;
 
         private const byte StuckRight = 1 << 0;
         private const byte StuckLeft = 1 << 1;
@@ -26,7 +27,23 @@ namespace Apotheosis.Runtime.Particles.Systems
         private const byte StuckUp = 1 << 3;
         private const byte StuckInside = 1 << 4;
 
-        private static readonly ParticleQuerySlot QuerySlot = ParticleQuerySlot.Allocate();
+        private enum CollisionOutcome : byte
+        {
+            /// <summary>无碰撞或无需姿态响应。</summary>
+            None = 0,
+
+            /// <summary>发生有效反弹，按切向保留率衰减角速度。</summary>
+            DampAngular = 1,
+
+            /// <summary>处于或切入黏附停稳态，清零角速度。</summary>
+            ZeroAngular = 2,
+
+            /// <summary>触发销毁条件，删除粒子实体。</summary>
+            Destroy = 3,
+        }
+
+        private static readonly ParticleQuerySlot Query2DSlot = ParticleQuerySlot.Allocate();
+        private static readonly ParticleQuerySlot Query3DSlot = ParticleQuerySlot.Allocate();
 
         public void Execute(ParticleStoreSlot slot, in ParticleSimContext ctx)
         {
@@ -51,197 +68,261 @@ namespace Apotheosis.Runtime.Particles.Systems
                     return;
             }
 
-            var query = slot.GetOrCreateQuery(QuerySlot, static s => s.Query<ParticleSpatial, ParticleTileCollision>());
             CommandBuffer cmd = slot.CommandBuffer;
             bool anyDeleted = false;
 
-            foreach (var (spatialChunk, collisionChunk, entities) in query.Chunks)
+            var query2D = slot.GetOrCreateQuery(Query2DSlot, static s => s.Query<ParticleSpatial, ParticleTileCollision, ParticlePose2D>());
+            foreach (var (spatialChunk, collisionChunk, poseChunk, entities) in query2D.Chunks)
             {
                 Span<ParticleSpatial> spatials = spatialChunk.Span;
                 Span<ParticleTileCollision> collisions = collisionChunk.Span;
+                Span<ParticlePose2D> poses = poseChunk.Span;
                 ReadOnlySpan<int> ids = entities.Ids;
 
                 for (int i = 0; i < spatials.Length; i++)
                 {
-                    ref ParticleSpatial spatial = ref spatials[i];
-                    ref ParticleTileCollision col = ref collisions[i];
-
-                    Vector3 worldPos = isLocal ? Vector3.Transform(spatial.Position, ctx.OriginWorldMatrix) : spatial.Position;
-                    Vector3 worldVel = isLocal ? Vector3.TransformNormal(spatial.Velocity, ctx.OriginWorldMatrix) : spatial.Velocity;
-                    if (!IsFinite(worldPos) || !IsFinite(worldVel))
-                        continue;
-
-                    Vector3 prevPos = worldPos - worldVel * dt;
-                    if (!IsFinite(prevPos))
-                        continue;
-
-                    float radius = float.IsFinite(col.Radius) && col.Radius > 0f ? MathF.Min(col.Radius, 7.5f) : 0f;
-
-                    // 已处于 Stick 黏附态时检查支撑物块是否仍在：仍在则回锁表面并抵消本帧重力/力场，已被挖除则立即解除黏附恢复自由运动
-                    if (col.Mode == ParticleTileCollisionMode.Stick && col.StuckMask != 0)
+                    CollisionOutcome outcome = ProcessParticle(tilemap, tileSolid, tileSolidTop, maxX, maxY, dt, isLocal,
+                        in ctx.OriginWorldMatrix, in ctx.InverseOriginMatrix, ref spatials[i], ref collisions[i], out float angularKeep);
+                    if (outcome == CollisionOutcome.DampAngular)
                     {
-                        if (IsStillSupported(tilemap, tileSolid, tileSolidTop, maxX, maxY, prevPos.X, prevPos.Y, radius, col.StuckMask))
-                        {
-                            WriteBackSpatial(ref spatial, prevPos, Vector3.Zero, isLocal, in ctx.InverseOriginMatrix);
-                            continue;
-                        }
-
-                        col.StuckMask = 0;
+                        poses[i].AngularVelocity *= angularKeep;
                     }
-
-                    // 起点中心已位于实心物块内部时严格阻断：避免扫掠误判为从外部撞击表面而反向瞬移或穿地
-                    if (HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, prevPos.X, prevPos.Y, out _))
+                    else if (outcome == CollisionOutcome.ZeroAngular)
                     {
-                        if (col.Mode == ParticleTileCollisionMode.Destroy)
-                        {
-                            cmd.DeleteEntity(ids[i]);
-                            anyDeleted = true;
-                            continue;
-                        }
-
-                        if (col.Mode == ParticleTileCollisionMode.Stick)
-                            col.StuckMask = StuckInside;
-
-                        WriteBackSpatial(ref spatial, prevPos, Vector3.Zero, isLocal, in ctx.InverseOriginMatrix);
-                        continue;
+                        poses[i].AngularVelocity = 0f;
                     }
-
-                    // 高速粒子（>7px/步，覆盖半砖与单格墙）启用上限 8 段零 GC 子步扫掠，低速粒子直走单步快路径
-                    float totalDx = worldPos.X - prevPos.X;
-                    float totalDy = worldPos.Y - prevPos.Y;
-                    float maxDisp = MathF.Max(MathF.Abs(totalDx), MathF.Abs(totalDy));
-                    int steps = maxDisp > SubstepMaxDisplacement ? Math.Min(MaxSubsteps, (int)MathF.Ceiling(maxDisp / SubstepMaxDisplacement)) : 1;
-
-                    float stepDx = totalDx / steps;
-                    float stepDy = totalDy / steps;
-                    float curX = prevPos.X;
-                    float curY = prevPos.Y;
-                    float resolvedX = worldPos.X;
-                    float resolvedY = worldPos.Y;
-                    bool hitX = false;
-                    bool hitY = false;
-                    byte hitMask = 0;
-
-                    for (int s = 0; s < steps; s++)
+                    else if (outcome == CollisionOutcome.Destroy)
                     {
-                        float nextX = s == steps - 1 ? worldPos.X : curX + stepDx;
-                        float nextY = s == steps - 1 ? worldPos.Y : curY + stepDy;
-                        resolvedX = nextX;
-                        resolvedY = nextY;
-
-                        if (MathF.Abs(stepDx) > 1e-5f)
-                        {
-                            float probeX = stepDx > 0f ? nextX + radius : nextX - radius;
-                            if (HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, probeX, curY, out int hitTx))
-                            {
-                                hitX = true;
-                                hitMask |= stepDx > 0f ? StuckRight : StuckLeft;
-                                resolvedX = stepDx > 0f
-                                    ? hitTx * TileSize - radius - SurfaceEpsilon
-                                    : (hitTx + 1) * TileSize + radius + SurfaceEpsilon;
-                            }
-                        }
-
-                        if (MathF.Abs(stepDy) > 1e-5f)
-                        {
-                            float probeY = stepDy > 0f ? nextY + radius : nextY - radius;
-                            bool fallingDown = stepDy > 0f;
-                            if (HitVerticalAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, probeY, curY + radius, fallingDown, out int hitTy, out float surfaceTopY))
-                            {
-                                hitY = true;
-                                hitMask |= fallingDown ? StuckDown : StuckUp;
-                                resolvedY = fallingDown
-                                    ? surfaceTopY - radius - SurfaceEpsilon
-                                    : (hitTy + 1) * TileSize + radius + SurfaceEpsilon;
-                            }
-                        }
-
-                        if (hitX || hitY)
-                            break;
-
-                        curX = nextX;
-                        curY = nextY;
+                        cmd.DeleteEntity(ids[i]);
+                        anyDeleted = true;
                     }
+                }
+            }
 
-                    if (!hitX && !hitY)
-                        continue;
+            var query3D = slot.GetOrCreateQuery(Query3DSlot, static s => s.Query<ParticleSpatial, ParticleTileCollision, ParticlePose3D>());
+            foreach (var (spatialChunk, collisionChunk, poseChunk, entities) in query3D.Chunks)
+            {
+                Span<ParticleSpatial> spatials = spatialChunk.Span;
+                Span<ParticleTileCollision> collisions = collisionChunk.Span;
+                Span<ParticlePose3D> poses = poseChunk.Span;
+                ReadOnlySpan<int> ids = entities.Ids;
 
-                    // 若窄缝/半砖碰撞半径推离意外把中心压入对侧实心块，回退至本子步安全位置，防止二次嵌块或穿墙
-                    if (col.Mode != ParticleTileCollisionMode.Destroy && HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, resolvedY, out _))
+                for (int i = 0; i < spatials.Length; i++)
+                {
+                    CollisionOutcome outcome = ProcessParticle(tilemap, tileSolid, tileSolidTop, maxX, maxY, dt, isLocal,
+                        in ctx.OriginWorldMatrix, in ctx.InverseOriginMatrix, ref spatials[i], ref collisions[i], out float angularKeep);
+                    if (outcome == CollisionOutcome.DampAngular)
                     {
-                        if (hitX && !HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, curX, resolvedY, out _))
-                            resolvedX = curX;
-                        else if (hitY && !HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, curY, out _))
-                            resolvedY = curY;
-                        else
-                        {
-                            resolvedX = curX;
-                            resolvedY = curY;
-                        }
+                        poses[i].AngularVelocity *= angularKeep;
                     }
-
-                    switch (col.Mode)
+                    else if (outcome == CollisionOutcome.ZeroAngular)
                     {
-                        case ParticleTileCollisionMode.Destroy:
-                            cmd.DeleteEntity(ids[i]);
-                            anyDeleted = true;
-                            continue;
-
-                        case ParticleTileCollisionMode.Stick:
-                            worldPos.X = resolvedX;
-                            worldPos.Y = resolvedY;
-                            worldVel = Vector3.Zero;
-                            col.StuckMask = hitMask != 0 ? hitMask : StuckInside;
-                            break;
-
-                        default: // Bounce
-                        {
-                            float restitution = float.IsFinite(col.Restitution) ? Math.Clamp(col.Restitution, 0f, 1f) : 0.5f;
-                            float friction = float.IsFinite(col.Friction) ? Math.Clamp(col.Friction, 0f, 1f) : 0.2f;
-                            float tangentKeep = 1f - friction;
-                            bool significantBounce = (hitX && MathF.Abs(worldVel.X) > MinBounceCountSpeed)
-                                || (hitY && MathF.Abs(worldVel.Y) > MinBounceCountSpeed);
-
-                            worldPos.X = resolvedX;
-                            worldPos.Y = resolvedY;
-
-                            if (hitX)
-                            {
-                                worldVel.X = MathF.Abs(worldVel.X) > MinBounceCountSpeed ? -worldVel.X * restitution : 0f;
-                                worldVel.Y *= tangentKeep;
-                                worldVel.Z *= tangentKeep;
-                            }
-
-                            if (hitY)
-                            {
-                                worldVel.Y = MathF.Abs(worldVel.Y) > MinBounceCountSpeed ? -worldVel.Y * restitution : 0f;
-                                worldVel.X *= tangentKeep;
-                                worldVel.Z *= tangentKeep;
-                            }
-
-                            if (significantBounce)
-                            {
-                                if (col.BounceCount < byte.MaxValue)
-                                    col.BounceCount++;
-
-                                if (col.MaxBounces > 0 && col.BounceCount >= col.MaxBounces)
-                                {
-                                    cmd.DeleteEntity(ids[i]);
-                                    anyDeleted = true;
-                                    continue;
-                                }
-                            }
-
-                            break;
-                        }
+                        poses[i].AngularVelocity = Vector3.Zero;
                     }
-
-                    WriteBackSpatial(ref spatial, worldPos, worldVel, isLocal, in ctx.InverseOriginMatrix);
+                    else if (outcome == CollisionOutcome.Destroy)
+                    {
+                        cmd.DeleteEntity(ids[i]);
+                        anyDeleted = true;
+                    }
                 }
             }
 
             if (anyDeleted)
                 slot.PlaybackCommandBuffer();
+        }
+
+        private static CollisionOutcome ProcessParticle(Tilemap tilemap, bool[] tileSolid, bool[] tileSolidTop, int maxX, int maxY, float dt, bool isLocal,
+            in Matrix originWorld, in Matrix inverseOrigin, ref ParticleSpatial spatial, ref ParticleTileCollision col, out float angularKeep)
+        {
+            angularKeep = 1f;
+
+            Vector3 worldPos = isLocal ? Vector3.Transform(spatial.Position, originWorld) : spatial.Position;
+            Vector3 worldVel = isLocal ? Vector3.TransformNormal(spatial.Velocity, originWorld) : spatial.Velocity;
+            if (!IsFinite(worldPos) || !IsFinite(worldVel))
+                return CollisionOutcome.None;
+
+            Vector3 prevPos = worldPos - worldVel * dt;
+            if (!IsFinite(prevPos))
+                return CollisionOutcome.None;
+
+            float radius = float.IsFinite(col.Radius) && col.Radius > 0f ? MathF.Min(col.Radius, 7.5f) : 0f;
+
+            // 已处于黏附/停稳态时检查支撑物块是否仍在：仍在则回锁表面并清零线速度与角速度，已被挖除则立即解除黏附恢复自由运动
+            if (col.StuckMask != 0 && (col.Mode == ParticleTileCollisionMode.Stick || col.Mode == ParticleTileCollisionMode.BounceThenStick))
+            {
+                if (IsStillSupported(tilemap, tileSolid, tileSolidTop, maxX, maxY, prevPos.X, prevPos.Y, radius, col.StuckMask))
+                {
+                    WriteBackSpatial(ref spatial, prevPos, Vector3.Zero, isLocal, in inverseOrigin);
+                    return CollisionOutcome.ZeroAngular;
+                }
+
+                col.StuckMask = 0;
+                if (col.Mode == ParticleTileCollisionMode.BounceThenStick)
+                    col.BounceCount = 0;
+            }
+
+            // 起点中心已位于实心物块内部时严格阻断：避免扫掠误判为从外部撞击表面而反向瞬移或穿地
+            if (HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, prevPos.X, prevPos.Y, out _))
+            {
+                if (col.Mode == ParticleTileCollisionMode.Destroy)
+                    return CollisionOutcome.Destroy;
+
+                bool stickInside = col.Mode == ParticleTileCollisionMode.Stick || col.Mode == ParticleTileCollisionMode.BounceThenStick;
+                if (stickInside)
+                    col.StuckMask = StuckInside;
+
+                WriteBackSpatial(ref spatial, prevPos, Vector3.Zero, isLocal, in inverseOrigin);
+                return stickInside ? CollisionOutcome.ZeroAngular : CollisionOutcome.None;
+            }
+
+            // 高速粒子（>7px/步，覆盖半砖与单格墙）启用上限 8 段零 GC 子步扫掠，低速粒子直走单步快路径
+            float totalDx = worldPos.X - prevPos.X;
+            float totalDy = worldPos.Y - prevPos.Y;
+            float maxDisp = MathF.Max(MathF.Abs(totalDx), MathF.Abs(totalDy));
+            int steps = maxDisp > SubstepMaxDisplacement ? Math.Min(MaxSubsteps, (int)MathF.Ceiling(maxDisp / SubstepMaxDisplacement)) : 1;
+
+            float stepDx = totalDx / steps;
+            float stepDy = totalDy / steps;
+            float curX = prevPos.X;
+            float curY = prevPos.Y;
+            float resolvedX = worldPos.X;
+            float resolvedY = worldPos.Y;
+            bool hitX = false;
+            bool hitY = false;
+            byte hitMask = 0;
+
+            for (int s = 0; s < steps; s++)
+            {
+                float nextX = s == steps - 1 ? worldPos.X : curX + stepDx;
+                float nextY = s == steps - 1 ? worldPos.Y : curY + stepDy;
+                resolvedX = nextX;
+                resolvedY = nextY;
+
+                if (MathF.Abs(stepDx) > 1e-5f)
+                {
+                    float probeX = stepDx > 0f ? nextX + radius : nextX - radius;
+                    if (HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, probeX, curY, out int hitTx))
+                    {
+                        hitX = true;
+                        hitMask |= stepDx > 0f ? StuckRight : StuckLeft;
+                        resolvedX = stepDx > 0f
+                            ? hitTx * TileSize - radius - SurfaceEpsilon
+                            : (hitTx + 1) * TileSize + radius + SurfaceEpsilon;
+                    }
+                }
+
+                if (MathF.Abs(stepDy) > 1e-5f)
+                {
+                    float probeY = stepDy > 0f ? nextY + radius : nextY - radius;
+                    bool fallingDown = stepDy > 0f;
+                    if (HitVerticalAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, probeY, curY + radius, fallingDown, out int hitTy, out float surfaceTopY))
+                    {
+                        hitY = true;
+                        hitMask |= fallingDown ? StuckDown : StuckUp;
+                        resolvedY = fallingDown
+                            ? surfaceTopY - radius - SurfaceEpsilon
+                            : (hitTy + 1) * TileSize + radius + SurfaceEpsilon;
+                    }
+                }
+
+                if (hitX || hitY)
+                    break;
+
+                curX = nextX;
+                curY = nextY;
+            }
+
+            if (!hitX && !hitY)
+                return CollisionOutcome.None;
+
+            // 若窄缝/半砖碰撞半径推离意外把中心压入对侧实心块，回退至本子步安全位置，防止二次嵌块或穿墙
+            if (col.Mode != ParticleTileCollisionMode.Destroy && HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, resolvedY, out _))
+            {
+                if (hitX && !HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, curX, resolvedY, out _))
+                    resolvedX = curX;
+                else if (hitY && !HitSolidAtPoint(tilemap, tileSolid, tileSolidTop, maxX, maxY, resolvedX, curY, out _))
+                    resolvedY = curY;
+                else
+                {
+                    resolvedX = curX;
+                    resolvedY = curY;
+                }
+            }
+
+            switch (col.Mode)
+            {
+                case ParticleTileCollisionMode.Destroy:
+                    return CollisionOutcome.Destroy;
+
+                case ParticleTileCollisionMode.Stick:
+                    worldPos.X = resolvedX;
+                    worldPos.Y = resolvedY;
+                    col.StuckMask = hitMask != 0 ? hitMask : StuckInside;
+                    WriteBackSpatial(ref spatial, worldPos, Vector3.Zero, isLocal, in inverseOrigin);
+                    return CollisionOutcome.ZeroAngular;
+
+                case ParticleTileCollisionMode.BounceThenStick:
+                {
+                    float tangentKeep = ApplyBounceImpulse(ref col, ref worldPos, ref worldVel, resolvedX, resolvedY, hitX, hitY, out _);
+                    bool hitFloor = hitY && (hitMask & StuckDown) != 0;
+                    // 仅在下方地面/平台满足最大反弹次数或竖直与水平滑移均已衰减至静止阈值时停稳，侧墙/天花板绝不黏附
+                    if (hitFloor && ((col.MaxBounces > 0 && col.BounceCount >= col.MaxBounces)
+                        || (worldVel.Y == 0f && MathF.Abs(worldVel.X) <= SettleHorizontalSpeed)))
+                    {
+                        col.StuckMask = StuckDown;
+                        WriteBackSpatial(ref spatial, worldPos, Vector3.Zero, isLocal, in inverseOrigin);
+                        return CollisionOutcome.ZeroAngular;
+                    }
+
+                    angularKeep = tangentKeep;
+                    WriteBackSpatial(ref spatial, worldPos, worldVel, isLocal, in inverseOrigin);
+                    return CollisionOutcome.DampAngular;
+                }
+
+                default: // Bounce
+                {
+                    float tangentKeep = ApplyBounceImpulse(ref col, ref worldPos, ref worldVel, resolvedX, resolvedY, hitX, hitY, out bool significantBounce);
+                    if (significantBounce && col.MaxBounces > 0 && col.BounceCount >= col.MaxBounces)
+                        return CollisionOutcome.Destroy;
+
+                    angularKeep = tangentKeep;
+                    WriteBackSpatial(ref spatial, worldPos, worldVel, isLocal, in inverseOrigin);
+                    return CollisionOutcome.DampAngular;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float ApplyBounceImpulse(ref ParticleTileCollision col, ref Vector3 worldPos, ref Vector3 worldVel,
+            float resolvedX, float resolvedY, bool hitX, bool hitY, out bool significantBounce)
+        {
+            float restitution = float.IsFinite(col.Restitution) ? Math.Clamp(col.Restitution, 0f, 1f) : 0.5f;
+            float friction = float.IsFinite(col.Friction) ? Math.Clamp(col.Friction, 0f, 1f) : 0.2f;
+            float tangentKeep = 1f - friction;
+            significantBounce = (hitX && MathF.Abs(worldVel.X) > MinBounceCountSpeed)
+                || (hitY && MathF.Abs(worldVel.Y) > MinBounceCountSpeed);
+
+            worldPos.X = resolvedX;
+            worldPos.Y = resolvedY;
+
+            if (hitX)
+            {
+                worldVel.X = MathF.Abs(worldVel.X) > MinBounceCountSpeed ? -worldVel.X * restitution : 0f;
+                worldVel.Y *= tangentKeep;
+                worldVel.Z *= tangentKeep;
+            }
+
+            if (hitY)
+            {
+                worldVel.Y = MathF.Abs(worldVel.Y) > MinBounceCountSpeed ? -worldVel.Y * restitution : 0f;
+                worldVel.X *= tangentKeep;
+                worldVel.Z *= tangentKeep;
+            }
+
+            if (significantBounce && col.BounceCount < byte.MaxValue)
+                col.BounceCount++;
+
+            return tangentKeep;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
