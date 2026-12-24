@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Apotheosis.Runtime.Foundation.Collections;
@@ -55,6 +56,11 @@ namespace Apotheosis.Runtime.Rendering.Commands
         private readonly BoundedObjectPool<SpriteBucketSlot> _idleSpriteSlots = new(32, MaxIdleSpriteSlots);
         private readonly List<SpriteBucketSlot> _flushingSpriteSlots = new();
 
+        // 按 Type 键名的合批器注册表与扁平只读快照（热路径遍历 0 GC）
+        private readonly object _batcherLock = new();
+        private readonly Dictionary<Type, IRenderBatcher> _batchersByType = new();
+        private IRenderBatcher[] _batcherSnapshot = Array.Empty<IRenderBatcher>();
+
         // 主线程 Flush 专用 CPU 聚拢缓冲（按峰值常驻复用，稳态 0 GC）
         private ValueBuffer<RenderCommand> _sortScratch = new(InitialCommandCapacity, InitialCommandCapacity);
         private ValueBuffer<DrawBatch> _batches = new(InitialBatchCapacity, InitialBatchCapacity);
@@ -88,7 +94,18 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         /// <summary>查询指定手动目标在当前帧是否仍有待刷出的命令或精灵批次。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool HasPendingManualCommands(RenderTargetHandle target) => Volatile.Read(ref _manualPendingCount[target.Id]) > 0;
+        public bool HasPendingManualCommands(RenderTargetHandle target)
+        {
+            if (Volatile.Read(ref _manualPendingCount[target.Id]) > 0)
+                return true;
+
+            // 主线程未见待刷计数时按需补交 Manual 批处理器，防止 OnPreDraw 之后写入的批次被漏检
+            if (Main.dedServ || RenderManager.IsUnloading || !RenderManager.Shaders.IsOnMainThread)
+                return false;
+
+            SubmitBatchers(RenderTiming.Manual);
+            return Volatile.Read(ref _manualPendingCount[target.Id]) > 0;
+        }
 
         /// <summary>获取上一完整帧所有阶段汇总后的总计统计。</summary>
         public RenderTimingStats GetLastFrameTotalStats()
@@ -106,6 +123,53 @@ namespace Apotheosis.Runtime.Rendering.Commands
             }
 
             return new RenderTimingStats(cmd, dc, merged, verts, prims, inst);
+        }
+
+        /// <summary>按类型注册或覆盖渲染合批器。</summary>
+        public void RegisterBatcher<T>(T batcher) where T : class, IRenderBatcher
+        {
+            ArgumentNullException.ThrowIfNull(batcher);
+            lock (_batcherLock)
+            {
+                _batchersByType[typeof(T)] = batcher;
+                Volatile.Write(ref _batcherSnapshot, BuildBatcherSnapshotLocked());
+            }
+        }
+
+        /// <summary>按类型注销已注册的渲染合批器。</summary>
+        public bool UnregisterBatcher<T>() where T : class, IRenderBatcher
+        {
+            lock (_batcherLock)
+            {
+                if (!_batchersByType.Remove(typeof(T)))
+                    return false;
+
+                Volatile.Write(ref _batcherSnapshot, BuildBatcherSnapshotLocked());
+                return true;
+            }
+        }
+
+        /// <summary>按类型尝试获取已注册的渲染合批器。</summary>
+        public bool TryGetBatcher<T>([NotNullWhen(true)] out T? batcher) where T : class, IRenderBatcher
+        {
+            lock (_batcherLock)
+            {
+                if (_batchersByType.TryGetValue(typeof(T), out IRenderBatcher? raw) && raw is T typed)
+                {
+                    batcher = typed;
+                    return true;
+                }
+            }
+
+            batcher = null;
+            return false;
+        }
+
+        internal void SubmitBatchers(RenderTiming timing)
+        {
+            IRenderBatcher[] batchers = Volatile.Read(ref _batcherSnapshot);
+            for (int i = 0; i < batchers.Length; i++)
+                batchers[i].Submit(timing, this);
         }
 
         /// <summary>提交一条渲染命令。</summary>
@@ -269,6 +333,8 @@ namespace Apotheosis.Runtime.Rendering.Commands
                     sb.ActiveMap.Clear();
                 }
             }
+
+            ClearBatchers();
         }
 
         /// <summary>在主线程执行指定时机的命令排序、合批上传与绘制。</summary>
@@ -278,6 +344,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
                 return;
 
             RenderManager.Shaders.AssertMainThread("RenderCommandModule.Flush");
+            SubmitBatchers(timing);
 
             bool isManual = timing == RenderTiming.Manual;
 
@@ -330,11 +397,14 @@ namespace Apotheosis.Runtime.Rendering.Commands
         {
             if (Main.dedServ || RenderManager.IsUnloading
                 || !RenderManager.Targets.TryGetTiming(target, out RenderTiming timing)
-                || timing != RenderTiming.Manual
-                || !HasPendingManualCommands(target))
+                || timing != RenderTiming.Manual)
                 return;
 
             RenderManager.Shaders.AssertMainThread("RenderCommandModule.FlushTarget");
+            SubmitBatchers(RenderTiming.Manual);
+
+            if (Volatile.Read(ref _manualPendingCount[target.Id]) <= 0)
+                return;
 
             // 1. 从 Manual 命令桶按目标原地压缩提取（0 GC，保留其余目标的待刷命令）
             _sortScratch.Clear(clearReferences: false);
@@ -514,6 +584,13 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
                 _idleSpriteSlots.Clear();
                 _flushingSpriteSlots.Clear();
+            }
+
+            ClearBatchers();
+            lock (_batcherLock)
+            {
+                _batchersByType.Clear();
+                Volatile.Write(ref _batcherSnapshot, Array.Empty<IRenderBatcher>());
             }
 
             _sortScratch.Clear(clearReferences: false);
@@ -884,6 +961,23 @@ namespace Apotheosis.Runtime.Rendering.Commands
         }
 
         // ==================== 内部辅助 ====================
+
+        private IRenderBatcher[] BuildBatcherSnapshotLocked()
+        {
+            if (_batchersByType.Count == 0)
+                return Array.Empty<IRenderBatcher>();
+
+            IRenderBatcher[] snapshot = new IRenderBatcher[_batchersByType.Count];
+            _batchersByType.Values.CopyTo(snapshot, 0);
+            return snapshot;
+        }
+
+        private void ClearBatchers()
+        {
+            IRenderBatcher[] batchers = Volatile.Read(ref _batcherSnapshot);
+            for (int i = 0; i < batchers.Length; i++)
+                batchers[i].Clear();
+        }
 
         private void EnqueueCommand(RenderTiming timing, RenderCommand cmd)
         {

@@ -25,6 +25,7 @@ namespace Apotheosis.Runtime.Rendering
     {
         private static readonly object _lifecycleLock = new();
         private static volatile bool _unloading;
+        private static int _worldUnloadingCount;
         private static int _activePreDrawSubmitCount;
         private static int _preDrawSubmitThreadId;
 
@@ -94,12 +95,7 @@ namespace Apotheosis.Runtime.Rendering
                 OnPreDrawSubmit -= handler;
 
             // 仅在非提交回调线程（如 tML 后台卸载线程）等待在途提交返回，避免回调内自退订死锁
-            if (Environment.CurrentManagedThreadId != Volatile.Read(ref _preDrawSubmitThreadId))
-            {
-                var spin = new SpinWait();
-                while (Volatile.Read(ref _activePreDrawSubmitCount) > 0)
-                    spin.SpinOnce();
-            }
+            WaitForActivePreDrawSubmit();
         }
 
         /// <summary>当前渲染帧号。</summary>
@@ -168,14 +164,26 @@ namespace Apotheosis.Runtime.Rendering
             if (_unloading)
                 return;
 
-            lock (_lifecycleLock)
+            Interlocked.Increment(ref _worldUnloadingCount);
+            try
             {
-                if (!_unloading)
+                // 先以生命周期锁为屏障阻断后续 SubmitAll，再在锁外等待在途 SubmitAll 返回，避免与回调内持锁形成死锁
+                lock (_lifecycleLock) { }
+                WaitForActivePreDrawSubmit();
+
+                lock (_lifecycleLock)
                 {
-                    Instances.Clear();
-                    PlayerLayers.Clear();
-                    LightMap.ResetWorldState();
+                    if (!_unloading)
+                    {
+                        Instances.Clear();
+                        PlayerLayers.Clear();
+                        LightMap.ResetWorldState();
+                    }
                 }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _worldUnloadingCount);
             }
         }
 
@@ -203,9 +211,7 @@ namespace Apotheosis.Runtime.Rendering
             }
 
             // 等待锁外可能正在运行的 OnPreDrawSubmit 回调完整返回后再卸载各渲染子模块，避免并发访问已卸载模块
-            var spin = new SpinWait();
-            while (Volatile.Read(ref _activePreDrawSubmitCount) > 0)
-                spin.SpinOnce();
+            WaitForActivePreDrawSubmit();
 
             lock (_lifecycleLock)
             {
@@ -267,7 +273,7 @@ namespace Apotheosis.Runtime.Rendering
                 if (Main.gameMenu && LightMap.HasCapturedLightMap)
                     LightMap.ResetWorldState();
                 submitHandlers = OnPreDrawSubmit;
-                hasInstances = !Main.gameMenu && Instances.ActiveCount > 0;
+                hasInstances = !Main.gameMenu && Volatile.Read(ref _worldUnloadingCount) == 0 && Instances.ActiveCount > 0;
                 if (hasInstances || submitHandlers is not null)
                     Interlocked.Increment(ref _activePreDrawSubmitCount);
             }
@@ -418,6 +424,16 @@ namespace Apotheosis.Runtime.Rendering
                 if (invalidateAfter)
                     _contextCaptured = false;
             }
+        }
+
+        private static void WaitForActivePreDrawSubmit()
+        {
+            if (Environment.CurrentManagedThreadId == Volatile.Read(ref _preDrawSubmitThreadId))
+                return;
+
+            var spin = new SpinWait();
+            while (Volatile.Read(ref _activePreDrawSubmitCount) > 0)
+                spin.SpinOnce();
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

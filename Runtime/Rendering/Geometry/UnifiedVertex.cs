@@ -112,13 +112,17 @@ namespace Apotheosis.Runtime.Rendering.Geometry
 
         /// <summary>从任意 XNA 行向量仿射矩阵构建实例数据。</summary>
         public static InstanceData FromMatrix(in Matrix m, Color color, Vector4? custom = null)
+            => FromMatrix(in m, color.ToVector4(), custom);
+
+        /// <summary>从任意 XNA 行向量仿射矩阵与 HDR 颜色构建实例数据。</summary>
+        public static InstanceData FromMatrix(in Matrix m, Vector4 color, Vector4? custom = null)
         {
             return new InstanceData
             {
                 TransformCol0 = new Vector4(m.M11, m.M21, m.M31, m.M41),
                 TransformCol1 = new Vector4(m.M12, m.M22, m.M32, m.M42),
                 TransformCol2 = new Vector4(m.M13, m.M23, m.M33, m.M43),
-                Color = color.ToVector4(),
+                Color = color,
                 Custom = custom ?? FullUvRect,
             };
         }
