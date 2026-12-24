@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "Name": "SingleSpriteItem",
+  "Bones": [
+    {
+      "Name": "Root",
+      "Parent": null,
+      "Length": 0,
+      "Rest": {
+        "pos": [0, 0, 0],
+        "rot": [0, 0, 0, 1],
+        "scale": [1, 1, 1]
+      }
+    }
+  ],
+  "Sockets": [
+    {
+      "Name": "Sprite",
+      "Bone": "Root",
+      "Offset": {
+        "pos": [0, 0, 0],
+        "rot": [0, 0, 0, 1],
+        "scale": [1, 1, 1]
+      }
+    }
+  ]
+}

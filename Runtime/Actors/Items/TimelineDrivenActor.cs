@@ -20,6 +20,7 @@ namespace Apotheosis.Runtime.Actors.Items
             public TimelineAsset Asset;
             public TimelineRuntime Runtime;
             public AnimationRuntime? BoundPlayerAnim;
+            public VanillaPlayerRig? BoundPlayerRig;
         }
 
         private readonly TimelineAsset? _defaultUseTimeline;
@@ -276,19 +277,32 @@ namespace Apotheosis.Runtime.Actors.Items
 
         private TimelineRuntime GetOrCreateTimelineRuntime(TimelineAsset asset)
         {
-            AnimationRuntime playerAnim = Player.GetAnimationPlayer().GetOrCreateRuntime();
+            PlayerAnimationModPlayer animPlayer = Player.GetAnimationPlayer();
+            AnimationRuntime playerAnim = animPlayer.GetOrCreateRuntime();
+            VanillaPlayerRig playerRig = animPlayer.GetOrCreateRig();
             for (int i = 0; i < _cachedTimelines.Count; i++)
             {
                 CachedTimelineEntry entry = _cachedTimelines[i];
                 if (!ReferenceEquals(entry.Asset, asset))
                     continue;
 
+                bool updated = false;
                 if (!ReferenceEquals(entry.BoundPlayerAnim, playerAnim))
                 {
                     entry.Runtime.TryBindPlayerAnim(playerAnim);
                     entry.BoundPlayerAnim = playerAnim;
-                    _cachedTimelines[i] = entry;
+                    updated = true;
                 }
+
+                if (!ReferenceEquals(entry.BoundPlayerRig, playerRig))
+                {
+                    entry.Runtime.TryBindPlayerRig(playerRig);
+                    entry.BoundPlayerRig = playerRig;
+                    updated = true;
+                }
+
+                if (updated)
+                    _cachedTimelines[i] = entry;
 
                 return entry.Runtime;
             }
@@ -296,11 +310,12 @@ namespace Apotheosis.Runtime.Actors.Items
             TimelineRuntime runtime = new(asset);
             runtime.TryBindPlayer(Player);
             runtime.TryBindPlayerAnim(playerAnim);
+            runtime.TryBindPlayerRig(playerRig);
             runtime.TryBindItem(this);
             runtime.TryBindItemAnim(ItemAnimation);
             BindTimelineSlots(runtime);
 
-            _cachedTimelines.Add(new CachedTimelineEntry { Asset = asset, Runtime = runtime, BoundPlayerAnim = playerAnim });
+            _cachedTimelines.Add(new CachedTimelineEntry { Asset = asset, Runtime = runtime, BoundPlayerAnim = playerAnim, BoundPlayerRig = playerRig });
             return runtime;
         }
 
