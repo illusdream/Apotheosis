@@ -6,6 +6,9 @@ using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
 using Apotheosis.Runtime.Animation.Timeline;
+#if DEBUG
+using Apotheosis.Runtime.Foundation.Serialization.Hosting;
+#endif
 using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -23,23 +26,17 @@ namespace Apotheosis.Runtime.Actors.Items
             public VanillaPlayerRig? BoundPlayerRig;
         }
 
-        private readonly TimelineAsset? _defaultUseTimeline;
-        private readonly bool _defaultScaleWithAttackSpeed;
-        private readonly bool _defaultRestoreOnComplete;
         private readonly List<CachedTimelineEntry> _cachedTimelines = new(4);
+#if DEBUG
+        private int _cacheEpoch = JsonAssetManager.ReloadEpoch;
+#endif
 
         private int _lockDepth;
         private int _playVersion;
         private bool _startedThisFrame;
         private bool _hasPendingVanillaUse;
 
-        public TimelineDrivenActor(Player player, Item item, TimelineAsset? defaultUseTimeline = null, bool defaultScaleWithAttackSpeed = true, bool defaultRestoreOnComplete = false)
-            : base(player, item)
-        {
-            _defaultUseTimeline = defaultUseTimeline;
-            _defaultScaleWithAttackSpeed = defaultScaleWithAttackSpeed;
-            _defaultRestoreOnComplete = defaultRestoreOnComplete;
-        }
+        public TimelineDrivenActor(Player player, Item item) : base(player, item) { }
 
         /// <summary>挂载在当前 Actor 上的根变换组件。</summary>
         public TransformComponent? Transform { get; private set; }
@@ -100,17 +97,17 @@ namespace Apotheosis.Runtime.Actors.Items
             return _playVersion == targetVersion && IsAlive && IsEnabled;
         }
 
-        /// <summary>响应原版物品使用并按默认配置触发默认时间轴。</summary>
-        public virtual bool OnItemUse()
+        /// <summary>响应原版物品使用；默认无操作，由子类覆写并按需调度时间轴。</summary>
+        public virtual bool OnItemUse() => false;
+
+        internal bool TryHandleItemUse()
         {
-            if (_defaultUseTimeline is null)
+            if (!OnItemUse())
                 return false;
 
-            float speed = _defaultScaleWithAttackSpeed ? ItemUtils.GetEffectiveAttackSpeed(Player, Item) : 1f;
-            if (!PlayTimeline(_defaultUseTimeline, speed, _defaultRestoreOnComplete))
-                return false;
+            if (_lockDepth == 0)
+                _hasPendingVanillaUse = true;
 
-            _hasPendingVanillaUse = true;
             return true;
         }
 
@@ -165,6 +162,9 @@ namespace Apotheosis.Runtime.Actors.Items
         {
             CancelTimeline(restoreInitial: true);
             _cachedTimelines.Clear();
+#if DEBUG
+            _cacheEpoch = JsonAssetManager.ReloadEpoch;
+#endif
         }
 
         protected internal override void OnDisable() => CancelTimeline(restoreInitial: true);
@@ -173,6 +173,9 @@ namespace Apotheosis.Runtime.Actors.Items
         {
             CancelTimeline(restoreInitial: true);
             _cachedTimelines.Clear();
+#if DEBUG
+            _cacheEpoch = JsonAssetManager.ReloadEpoch;
+#endif
             Transform = null;
         }
 
@@ -277,6 +280,13 @@ namespace Apotheosis.Runtime.Actors.Items
 
         private TimelineRuntime GetOrCreateTimelineRuntime(TimelineAsset asset)
         {
+#if DEBUG
+            if (_cacheEpoch != JsonAssetManager.ReloadEpoch)
+            {
+                _cachedTimelines.Clear();
+                _cacheEpoch = JsonAssetManager.ReloadEpoch;
+            }
+#endif
             PlayerAnimationModPlayer animPlayer = Player.GetAnimationPlayer();
             AnimationRuntime playerAnim = animPlayer.GetOrCreateRuntime();
             VanillaPlayerRig playerRig = animPlayer.GetOrCreateRig();

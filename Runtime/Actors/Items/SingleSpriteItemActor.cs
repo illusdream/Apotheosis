@@ -3,7 +3,6 @@
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Instances;
@@ -19,10 +18,7 @@ namespace Apotheosis.Runtime.Actors.Items
     /// <summary>基于单骨骨架与持久化精灵实例的极简手持物品 Actor 基类。</summary>
     public abstract class SingleSpriteItemActor : TimelineDrivenActor
     {
-        protected SingleSpriteItemActor(Player player, Item item, TimelineAsset? defaultUseTimeline = null, bool defaultScaleWithAttackSpeed = true, bool defaultRestoreOnComplete = false)
-            : base(player, item, defaultUseTimeline, defaultScaleWithAttackSpeed, defaultRestoreOnComplete)
-        {
-        }
+        protected SingleSpriteItemActor(Player player, Item item) : base(player, item) { }
 
         /// <summary>物品自身的骨架姿态实例。</summary>
         public SkeletonPose? ItemPose { get; private set; }

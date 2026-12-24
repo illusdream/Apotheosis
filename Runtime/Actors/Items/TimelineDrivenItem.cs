@@ -1,6 +1,5 @@
 #nullable enable
 
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Utils;
 using Terraria;
 using Terraria.ModLoader;
@@ -21,11 +20,8 @@ namespace Apotheosis.Runtime.Actors.Items
         public override bool MeleePrefix() => Item.DamageType.GetsPrefixesFor(DamageClass.Melee);
         public override bool WeaponPrefix() => Item.DamageType.GetsPrefixesFor(DamageClass.Generic);
 
-        public override bool? UseItem(Player player) => player.TryGetHeldActor(out TimelineDrivenActor? actor) && actor.OnItemUse();
+        public override bool? UseItem(Player player) => player.TryGetHeldActor(out TimelineDrivenActor? actor) && actor.TryHandleItemUse();
 
-        /// <summary>返回默认使用触发的时间轴资产（为 <c>null</c> 时由子类自行调度）。</summary>
-        protected virtual TimelineAsset? GetDefaultUseTimeline() => null;
-
-        public virtual HeldItemActor CreateHeldActor(Player player, Item item) => new TimelineDrivenActor(player, item, GetDefaultUseTimeline());
+        public virtual HeldItemActor CreateHeldActor(Player player, Item item) => new TimelineDrivenActor(player, item);
     }
 }
