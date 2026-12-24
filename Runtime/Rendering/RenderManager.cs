@@ -28,6 +28,7 @@ namespace Apotheosis.Runtime.Rendering
         private static int _worldUnloadingCount;
         private static int _activePreDrawSubmitCount;
         private static int _preDrawSubmitThreadId;
+        private static int _activePreDrawOffscreenCount;
 
         private static RenderFrameContext _frameContext;
         private static ulong _frameCounter;
@@ -87,6 +88,9 @@ namespace Apotheosis.Runtime.Rendering
 
         /// <summary>每渲染帧开始前在主线程触发的通用提交事件。</summary>
         public static event Action? OnPreDrawSubmit;
+
+        /// <summary>每渲染帧世界绘制前、SpriteBatch 未开启的离屏安全写入事件。</summary>
+        public static event Action<GraphicsDevice>? OnPreDrawOffscreen;
 
         /// <summary>安全退订 <see cref="OnPreDrawSubmit"/>，并在跨线程卸载时等待当前帧提交返回。</summary>
         public static void UnsubscribePreDrawSubmit(Action handler)
@@ -208,10 +212,14 @@ namespace Apotheosis.Runtime.Rendering
             lock (_lifecycleLock)
             {
                 OnPreDrawSubmit = null;
+                OnPreDrawOffscreen = null;
             }
 
-            // 等待锁外可能正在运行的 OnPreDrawSubmit 回调完整返回后再卸载各渲染子模块，避免并发访问已卸载模块
+            // 等待锁外可能正在运行的 OnPreDrawSubmit / OnPreDrawOffscreen 回调完整返回后再卸载各渲染子模块，避免并发访问已卸载模块
             WaitForActivePreDrawSubmit();
+            var spin = new SpinWait();
+            while (Volatile.Read(ref _activePreDrawOffscreenCount) > 0)
+                spin.SpinOnce();
 
             lock (_lifecycleLock)
             {
@@ -328,9 +336,42 @@ namespace Apotheosis.Runtime.Rendering
         {
             orig();
             if (!_unloading && !Main.dedServ)
+            {
                 PostProcess.NotifyPreDrawViewEffects(Main.GameViewMatrix.Effects);
+                InvokePreDrawOffscreenSafe();
+            }
             // PreDrawOffscreen 早于本帧 LightTiles，受光着色器此时使用上一帧光照图或纯白回退图
             FlushTimingSafe(RenderTiming.PreDrawOffscreen, invalidateAfter: true);
+        }
+
+        private static void InvokePreDrawOffscreenSafe()
+        {
+            GraphicsDevice? gd = Main.graphics?.GraphicsDevice;
+            if (gd is null || gd.IsDisposed)
+                return;
+
+            Action<GraphicsDevice>? offscreenHandlers;
+            lock (_lifecycleLock)
+            {
+                if (_unloading)
+                    return;
+
+                offscreenHandlers = OnPreDrawOffscreen;
+                if (offscreenHandlers is null)
+                    return;
+
+                Interlocked.Increment(ref _activePreDrawOffscreenCount);
+            }
+
+            try
+            {
+                if (!_unloading && !gd.IsDisposed)
+                    offscreenHandlers.Invoke(gd);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activePreDrawOffscreenCount);
+            }
         }
 
         private static void Hook_Lighting_LightTiles(On_Lighting.orig_LightTiles orig, Rectangle area)

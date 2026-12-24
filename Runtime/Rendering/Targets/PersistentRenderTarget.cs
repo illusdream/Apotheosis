@@ -52,6 +52,9 @@ namespace Apotheosis.Runtime.Rendering.Targets
         /// <summary>底层 GPU 表面是否已触发内容丢失。</summary>
         public bool IsContentLost { get { lock (_sync) return _target is { IsContentLost: true }; } }
 
+        /// <summary>持久渲染目标是否已释放。</summary>
+        public bool IsDisposed { get { lock (_sync) return _disposed; } }
+
         /// <summary>当前底层纹理（尚未创建或已释放时返回 <c>null</c>）。</summary>
         public RenderTarget2D? CurrentTexture
         {

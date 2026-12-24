@@ -5,7 +5,9 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Collections;
+using Apotheosis.Runtime.Rendering.Atlas;
 using Apotheosis.Runtime.Rendering.Shaders;
+using Apotheosis.Runtime.Rendering.Targets;
 using Apotheosis.Shaders;
 using Microsoft.Xna.Framework.Graphics;
 
@@ -21,15 +23,15 @@ namespace Apotheosis.Runtime.Rendering.Materials
 
         private readonly struct SpriteMaterialKey
         {
-            public readonly Texture2D Texture;
+            public readonly object TextureSource;
             public readonly BlendState Blend;
             public readonly SamplerState Sampler;
             public readonly bool IsInstanced;
             public readonly bool IsLit;
 
-            public SpriteMaterialKey(Texture2D texture, BlendState blend, SamplerState sampler, bool isInstanced, bool isLit)
+            public SpriteMaterialKey(object textureSource, BlendState blend, SamplerState sampler, bool isInstanced, bool isLit)
             {
-                Texture = texture;
+                TextureSource = textureSource;
                 Blend = blend;
                 Sampler = sampler;
                 IsInstanced = isInstanced;
@@ -42,10 +44,11 @@ namespace Apotheosis.Runtime.Rendering.Materials
             public static readonly SpriteMaterialKeyComparer Instance = new();
 
             public bool Equals(SpriteMaterialKey x, SpriteMaterialKey y)
-                => x.IsInstanced == y.IsInstanced && x.IsLit == y.IsLit && ReferenceEquals(x.Texture, y.Texture) && ReferenceEquals(x.Blend, y.Blend) && ReferenceEquals(x.Sampler, y.Sampler);
+                => x.IsInstanced == y.IsInstanced && x.IsLit == y.IsLit &&
+                   ReferenceEquals(x.TextureSource, y.TextureSource) && ReferenceEquals(x.Blend, y.Blend) && ReferenceEquals(x.Sampler, y.Sampler);
 
             public int GetHashCode(SpriteMaterialKey obj)
-                => HashCode.Combine(RuntimeHelpers.GetHashCode(obj.Texture), RuntimeHelpers.GetHashCode(obj.Blend), RuntimeHelpers.GetHashCode(obj.Sampler), obj.IsInstanced, obj.IsLit);
+                => HashCode.Combine(RuntimeHelpers.GetHashCode(obj.TextureSource), RuntimeHelpers.GetHashCode(obj.Blend), RuntimeHelpers.GetHashCode(obj.Sampler), obj.IsInstanced, obj.IsLit);
         }
 
         private readonly object _lock = new();
@@ -105,25 +108,71 @@ namespace Apotheosis.Runtime.Rendering.Materials
         public MaterialHandle GetOrCreateSpriteMaterial(Texture2D texture, BlendState? blendState = null, SamplerState? samplerState = null)
             => GetOrCreateDefaultBatchMaterial(texture, blendState, samplerState, isInstanced: false, isLit: false);
 
+        /// <summary>获取或创建指定持久渲染目标与采样/混合状态对应的 2D 精灵材质。</summary>
+        public MaterialHandle GetOrCreateSpriteMaterial(PersistentRenderTarget target, BlendState? blendState = null, SamplerState? samplerState = null)
+            => GetOrCreateDefaultBatchMaterial(target, blendState, samplerState, isInstanced: false, isLit: false);
+
+        /// <summary>获取或创建指定动态纹理图集与采样/混合状态对应的 2D 精灵材质。</summary>
+        public MaterialHandle GetOrCreateSpriteMaterial(DynamicTextureAtlas atlas, BlendState? blendState = null, SamplerState? samplerState = null)
+        {
+            ArgumentNullException.ThrowIfNull(atlas);
+            return atlas.Target is PersistentRenderTarget target ? GetOrCreateSpriteMaterial(target, blendState, samplerState) : MaterialHandle.Invalid;
+        }
+
         /// <summary>获取或创建指定贴图与采样/混合状态对应的硬件实例化材质。</summary>
         public MaterialHandle GetOrCreateInstancedMaterial(Texture2D texture, BlendState? blendState = null, SamplerState? samplerState = null)
             => GetOrCreateDefaultBatchMaterial(texture, blendState, samplerState, isInstanced: true, isLit: false);
+
+        /// <summary>获取或创建指定持久渲染目标与采样/混合状态对应的硬件实例化材质。</summary>
+        public MaterialHandle GetOrCreateInstancedMaterial(PersistentRenderTarget target, BlendState? blendState = null, SamplerState? samplerState = null)
+            => GetOrCreateDefaultBatchMaterial(target, blendState, samplerState, isInstanced: true, isLit: false);
+
+        /// <summary>获取或创建指定动态纹理图集与采样/混合状态对应的硬件实例化材质。</summary>
+        public MaterialHandle GetOrCreateInstancedMaterial(DynamicTextureAtlas atlas, BlendState? blendState = null, SamplerState? samplerState = null)
+        {
+            ArgumentNullException.ThrowIfNull(atlas);
+            return atlas.Target is PersistentRenderTarget target ? GetOrCreateInstancedMaterial(target, blendState, samplerState) : MaterialHandle.Invalid;
+        }
 
         /// <summary>获取或创建指定贴图与采样/混合状态对应的受世界光照 2D 精灵材质。</summary>
         public MaterialHandle GetOrCreateLitSpriteMaterial(Texture2D texture, BlendState? blend = null, SamplerState? sampler = null)
             => GetOrCreateDefaultBatchMaterial(texture, blend, sampler, isInstanced: false, isLit: true);
 
+        /// <summary>获取或创建指定持久渲染目标与采样/混合状态对应的受世界光照 2D 精灵材质。</summary>
+        public MaterialHandle GetOrCreateLitSpriteMaterial(PersistentRenderTarget target, BlendState? blend = null, SamplerState? sampler = null)
+            => GetOrCreateDefaultBatchMaterial(target, blend, sampler, isInstanced: false, isLit: true);
+
+        /// <summary>获取或创建指定动态纹理图集与采样/混合状态对应的受世界光照 2D 精灵材质。</summary>
+        public MaterialHandle GetOrCreateLitSpriteMaterial(DynamicTextureAtlas atlas, BlendState? blend = null, SamplerState? sampler = null)
+        {
+            ArgumentNullException.ThrowIfNull(atlas);
+            return atlas.Target is PersistentRenderTarget target ? GetOrCreateLitSpriteMaterial(target, blend, sampler) : MaterialHandle.Invalid;
+        }
+
         /// <summary>获取或创建指定贴图与采样/混合状态对应的受世界光照硬件实例化材质。</summary>
         public MaterialHandle GetOrCreateLitInstancedMaterial(Texture2D texture, BlendState? blend = null, SamplerState? sampler = null)
             => GetOrCreateDefaultBatchMaterial(texture, blend, sampler, isInstanced: true, isLit: true);
 
-        private MaterialHandle GetOrCreateDefaultBatchMaterial(Texture2D texture, BlendState? blendState, SamplerState? samplerState, bool isInstanced, bool isLit)
+        /// <summary>获取或创建指定持久渲染目标与采样/混合状态对应的受世界光照硬件实例化材质。</summary>
+        public MaterialHandle GetOrCreateLitInstancedMaterial(PersistentRenderTarget target, BlendState? blend = null, SamplerState? sampler = null)
+            => GetOrCreateDefaultBatchMaterial(target, blend, sampler, isInstanced: true, isLit: true);
+
+        /// <summary>获取或创建指定动态纹理图集与采样/混合状态对应的受世界光照硬件实例化材质。</summary>
+        public MaterialHandle GetOrCreateLitInstancedMaterial(DynamicTextureAtlas atlas, BlendState? blend = null, SamplerState? sampler = null)
         {
-            ArgumentNullException.ThrowIfNull(texture);
+            ArgumentNullException.ThrowIfNull(atlas);
+            return atlas.Target is PersistentRenderTarget target ? GetOrCreateLitInstancedMaterial(target, blend, sampler) : MaterialHandle.Invalid;
+        }
+
+        private MaterialHandle GetOrCreateDefaultBatchMaterial(object textureSource, BlendState? blendState, SamplerState? samplerState, bool isInstanced, bool isLit)
+        {
+            ArgumentNullException.ThrowIfNull(textureSource);
+            if (textureSource is PersistentRenderTarget persistent && persistent.IsDisposed)
+                return MaterialHandle.Invalid;
 
             BlendState blend = blendState ?? BlendState.AlphaBlend;
             SamplerState sampler = samplerState ?? SamplerState.LinearClamp;
-            var key = new SpriteMaterialKey(texture, blend, sampler, isInstanced, isLit);
+            var key = new SpriteMaterialKey(textureSource, blend, sampler, isInstanced, isLit);
 
             lock (_lock)
             {
@@ -156,7 +205,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
                 MaterialHandle handle = CreateLocked(shader, techIndex, passIndex,
                     blend, DepthStencilState.None, RasterizerState.CullNone, sampler,
                     fallbackToMagicPixel: true, protectFromExternalRelease: true,
-                    initialTextureSlot: imageSlot, initialTexture: texture);
+                    initialTextureSlot: imageSlot, initialTextureSource: textureSource);
 
                 if (handle.IsValid)
                     _spriteMaterialCache[key] = handle;
@@ -246,7 +295,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
                     // .NET Core 3.0+ 保证遍历 Dictionary 期间直接 Remove 不使枚举器失效
                     foreach (KeyValuePair<SpriteMaterialKey, MaterialHandle> kvp in _spriteMaterialCache)
                     {
-                        if (kvp.Key.Texture.IsDisposed && _spriteMaterialCache.Remove(kvp.Key))
+                        if (IsTextureSourceDisposed(kvp.Key.TextureSource) && _spriteMaterialCache.Remove(kvp.Key))
                         {
                             _table.UnprotectLocked(kvp.Value.Id);
                             RecycleSlotLocked(kvp.Value.Id);
@@ -281,7 +330,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
 
         private MaterialHandle CreateLocked(ShaderHandle shader, int techniqueIndex, int passIndex,
             BlendState? blendState, DepthStencilState? depthStencilState, RasterizerState? rasterizerState, SamplerState? sampler0,
-            bool fallbackToMagicPixel, bool protectFromExternalRelease, int initialTextureSlot = -1, Texture? initialTexture = null)
+            bool fallbackToMagicPixel, bool protectFromExternalRelease, int initialTextureSlot = -1, object? initialTextureSource = null)
         {
             if (RenderManager.IsUnloading)
                 return MaterialHandle.Invalid;
@@ -294,8 +343,13 @@ namespace Apotheosis.Runtime.Rendering.Materials
                 var handle = new MaterialHandle(id);
                 mat.Reset(handle, shader, techniqueIndex, passIndex, blendState, depthStencilState, rasterizerState, sampler0, fallbackToMagicPixel);
 
-                if (initialTextureSlot >= 0 && initialTexture is not null)
-                    mat.SetTexture(initialTextureSlot, initialTexture);
+                if (initialTextureSlot >= 0 && initialTextureSource is not null)
+                {
+                    if (initialTextureSource is Texture initialTexture)
+                        mat.SetTexture(initialTextureSlot, initialTexture);
+                    else if (initialTextureSource is PersistentRenderTarget initialPersistentTarget)
+                        mat.SetTexture(initialTextureSlot, initialPersistentTarget);
+                }
 
                 _table.PublishLocked(id, mat, protectFromExternalRelease);
                 return handle;
@@ -349,6 +403,16 @@ namespace Apotheosis.Runtime.Rendering.Materials
                 mat.ClearForPool();
                 _materialPool.Return(mat);
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsTextureSourceDisposed(object textureSource)
+        {
+            if (textureSource is Texture2D texture)
+                return texture.IsDisposed;
+            if (textureSource is PersistentRenderTarget persistent)
+                return persistent.IsDisposed;
+            return false;
         }
     }
 }
