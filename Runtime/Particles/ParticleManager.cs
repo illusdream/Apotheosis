@@ -6,6 +6,7 @@ using Apotheosis.Runtime.Particles.Core;
 using Apotheosis.Runtime.Particles.Emitters;
 using Apotheosis.Runtime.Particles.Fields;
 using Apotheosis.Runtime.Particles.Fragments;
+using Apotheosis.Runtime.Particles.Params;
 using Apotheosis.Runtime.Particles.Systems;
 using Apotheosis.Runtime.Rendering.Targets;
 using Microsoft.Xna.Framework;
@@ -70,6 +71,31 @@ namespace Apotheosis.Runtime.Particles
             return handle;
         }
 
+        /// <summary>一步创建小型独立粒子子系统、写入初始动态参数并立即挂载不可变 <see cref="ParticleEmitter"/> 蓝图。</summary>
+        public static ParticleSystemHandle PlayInstance(in ParticleInstanceConfig config, ParticleEmitter emitter, in ParticleParamSet initialParams, bool autoStopWhenComplete = true)
+            => PlayInstance(in config, emitter, in initialParams, out _, autoStopWhenComplete);
+
+        /// <summary>一步创建小型独立粒子子系统、写入初始动态参数并挂载不可变 <see cref="ParticleEmitter"/> 蓝图，同时输出发射器实例句柄。</summary>
+        public static ParticleSystemHandle PlayInstance(in ParticleInstanceConfig config, ParticleEmitter emitter, in ParticleParamSet initialParams, out ParticleEmitterHandle emitterHandle,
+            bool autoStopWhenComplete = true)
+        {
+            ArgumentNullException.ThrowIfNull(emitter);
+            if (!emitter.IsBaked)
+                throw new InvalidOperationException($"粒子发射器 '{emitter.Name}' 尚未调用 Bake()，无法挂载。");
+
+            emitterHandle = ParticleEmitterHandle.Invalid;
+            ParticleRuntime? rt = ParticleWorldSystem.Runtime;
+            if (rt is null)
+                return ParticleSystemHandle.Invalid;
+
+            ParticleSystemHandle handle = rt.CreateInstance(in config, initialParams.AsReadOnlySpan());
+            if (!handle.IsValid)
+                return ParticleSystemHandle.Invalid;
+
+            emitterHandle = rt.AttachEmitter(handle, emitter, autoStopWhenComplete);
+            return handle;
+        }
+
         /// <summary>一步创建小型独立粒子子系统并挂载底层自定义 <see cref="IParticleEmitter"/> 实例。</summary>
         public static ParticleSystemHandle PlayInstance(in ParticleInstanceConfig config, IParticleEmitter emitter, out ParticleEmitterHandle emitterHandle, bool autoStopWhenComplete = true)
         {
@@ -97,6 +123,18 @@ namespace Apotheosis.Runtime.Particles
         /// <summary>动态调整整个小型独立粒子子系统的时间流速倍率（不影响全局世界存储）。</summary>
         public static void SetInstanceTimeScale(ParticleSystemHandle handle, float timeScale)
             => ParticleWorldSystem.Runtime?.SetInstanceTimeScale(handle, timeScale);
+
+        /// <summary>向运行中的持续粒子子系统写入单个常驻动态参数。</summary>
+        public static void SetInstanceParam<T>(ParticleSystemHandle handle, ParticleParamKey<T> key, in T value) where T : unmanaged
+            => ParticleWorldSystem.Runtime?.SetInstanceParam(handle, key, in value);
+
+        /// <summary>向运行中的持续粒子子系统批量写入或覆写常驻动态参数。</summary>
+        public static void SetInstanceParams(ParticleSystemHandle handle, in ParticleParamSet @params)
+            => ParticleWorldSystem.Runtime?.SetInstanceParams(handle, @params.AsReadOnlySpan());
+
+        /// <summary>清空运行中的持续粒子子系统的全部常驻动态参数。</summary>
+        public static void ClearInstanceParams(ParticleSystemHandle handle)
+            => ParticleWorldSystem.Runtime?.ClearInstanceParams(handle);
 
         /// <summary>请求停止指定子系统继续发射（残留粒子将按生命周期自然消亡后自动回收）。</summary>
         public static void StopInstance(ParticleSystemHandle handle)
@@ -138,6 +176,10 @@ namespace Apotheosis.Runtime.Particles
         /// <summary>让单个已挂载发射器在所属子系统中立即额外爆发指定数量的粒子。</summary>
         public static void TriggerEmitterBurst(ParticleEmitterHandle emitterHandle, int count)
             => ParticleWorldSystem.Runtime?.TriggerEmitterBurst(emitterHandle, count);
+
+        /// <summary>让单个已挂载发射器携带本次临时覆盖参数在所属子系统中立即爆发指定数量的粒子。</summary>
+        public static void TriggerEmitterBurst(ParticleEmitterHandle emitterHandle, int count, in ParticleParamSet @params)
+            => ParticleWorldSystem.Runtime?.TriggerEmitterBurst(emitterHandle, count, @params.AsReadOnlySpan());
 
         /// <summary>从所属子系统中独立摘除单个已挂载发射器。</summary>
         public static void DetachEmitter(ParticleEmitterHandle emitterHandle)
@@ -185,6 +227,44 @@ namespace Apotheosis.Runtime.Particles
 
             ParticleOriginSnapshot origin = ParticleOriginSnapshot.FromTransform(in worldTransform);
             rt.EmitGlobal(emitter, count, in origin);
+        }
+
+        /// <summary>在全局世界存储中于指定 3D 坐标处携带动态参数通过不可变 <see cref="ParticleEmitter"/> 蓝图爆发指定数量粒子。</summary>
+        public static void EmitGlobal(ParticleEmitter emitter, int count, Vector3 worldPosition, in ParticleParamSet @params)
+        {
+            ArgumentNullException.ThrowIfNull(emitter);
+            if (!emitter.IsBaked)
+                throw new InvalidOperationException($"粒子发射器 '{emitter.Name}' 尚未调用 Bake()，无法发射粒子。");
+            if (count <= 0)
+                return;
+
+            ParticleRuntime? rt = ParticleWorldSystem.Runtime;
+            if (rt is null)
+                return;
+
+            ParticleOriginSnapshot origin = ParticleOriginSnapshot.FromPosition(worldPosition);
+            rt.EmitGlobal(emitter, count, in origin, @params.AsReadOnlySpan());
+        }
+
+        /// <summary>在全局世界存储中于指定 2D 坐标处携带动态参数通过不可变 <see cref="ParticleEmitter"/> 蓝图爆发指定数量粒子。</summary>
+        public static void EmitGlobal(ParticleEmitter emitter, int count, Vector2 worldPosition, in ParticleParamSet @params, float depthZ = 0f)
+            => EmitGlobal(emitter, count, new Vector3(worldPosition, depthZ), in @params);
+
+        /// <summary>在全局世界存储中于指定 3D 变换原点处携带动态参数通过不可变 <see cref="ParticleEmitter"/> 蓝图爆发指定数量粒子。</summary>
+        public static void EmitGlobal(ParticleEmitter emitter, int count, in Transform3D worldTransform, in ParticleParamSet @params)
+        {
+            ArgumentNullException.ThrowIfNull(emitter);
+            if (!emitter.IsBaked)
+                throw new InvalidOperationException($"粒子发射器 '{emitter.Name}' 尚未调用 Bake()，无法发射粒子。");
+            if (count <= 0)
+                return;
+
+            ParticleRuntime? rt = ParticleWorldSystem.Runtime;
+            if (rt is null)
+                return;
+
+            ParticleOriginSnapshot origin = ParticleOriginSnapshot.FromTransform(in worldTransform);
+            rt.EmitGlobal(emitter, count, in origin, @params.AsReadOnlySpan());
         }
 
         /// <summary>在全局世界存储中于指定 3D 坐标处通过底层 <see cref="IParticleEmitter"/> 爆发指定数量粒子。</summary>
@@ -286,6 +366,18 @@ namespace Apotheosis.Runtime.Particles
                 return;
 
             ParticleWorldSystem.Runtime?.EmitToInstance(handle, emitter, count);
+        }
+
+        /// <summary>向指定活跃小型粒子子系统携带本次临时覆盖参数通过不可变 <see cref="ParticleEmitter"/> 蓝图立即爆发指定数量粒子。</summary>
+        public static void EmitTo(ParticleSystemHandle handle, ParticleEmitter emitter, int count, in ParticleParamSet @params)
+        {
+            ArgumentNullException.ThrowIfNull(emitter);
+            if (!emitter.IsBaked)
+                throw new InvalidOperationException($"粒子发射器 '{emitter.Name}' 尚未调用 Bake()，无法发射粒子。");
+            if (count <= 0)
+                return;
+
+            ParticleWorldSystem.Runtime?.EmitToInstance(handle, emitter, count, @params.AsReadOnlySpan());
         }
 
         /// <summary>向指定活跃小型粒子子系统通过底层 <see cref="IParticleEmitter"/> 立即爆发指定数量粒子。</summary>

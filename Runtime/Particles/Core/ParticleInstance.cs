@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using Apotheosis.Runtime.Foundation.Collections;
 using Apotheosis.Runtime.Particles.Emitters;
 using Apotheosis.Runtime.Particles.Fields;
+using Apotheosis.Runtime.Particles.Params;
 using Apotheosis.Runtime.Rendering.Targets;
 
 namespace Apotheosis.Runtime.Particles.Core
@@ -122,6 +123,9 @@ namespace Apotheosis.Runtime.Particles.Core
         private ValueBuffer<ForceFieldData> _localFieldDataCache = new(4, 4);
         private bool _localFieldsDirty;
 
+        // 仅由粒子工作线程独占访问的常驻动态参数表（未设置参数时保持 null 零开销）
+        internal ParticleParamStore? ParamStore;
+
         /// <summary>对外公开的代际安全句柄。</summary>
         public ParticleSystemHandle Handle { get; private set; }
 
@@ -186,7 +190,34 @@ namespace Apotheosis.Runtime.Particles.Core
             _stopIfNoEmittersRemain = false;
             _emitters.Clear();
             ClearLocalFieldsOnWorker();
+            if (ParamStore is not null)
+            {
+                ParamStore.Clear();
+                ParamStore = null;
+            }
             State = ParticleInstanceState.Active;
+        }
+
+        internal ReadOnlySpan<byte> GetParamBytesOnWorker()
+            => ParamStore is null ? ReadOnlySpan<byte>.Empty : ParamStore.AsReadOnlySpan();
+
+        internal void ApplyParamsOnWorker(ReadOnlySpan<byte> incomingBytes, BoundedObjectPool<ParticleParamStore> pool)
+        {
+            if (incomingBytes.IsEmpty)
+                return;
+
+            ParamStore ??= pool.Rent();
+            ParamStore.Apply(incomingBytes);
+        }
+
+        internal void ClearParamsOnWorker(BoundedObjectPool<ParticleParamStore> pool)
+        {
+            if (ParamStore is null)
+                return;
+
+            ParamStore.Clear();
+            pool.Return(ParamStore);
+            ParamStore = null;
         }
 
         internal void UpdateOriginSnapshot(in ParticleOriginSnapshot snapshot) => OriginSnapshot = snapshot;
@@ -268,7 +299,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 State = ParticleInstanceState.Stopping;
         }
 
-        internal void TriggerEmitterBurstOnWorker(uint emitterId, int count, ref ParticleRandom rng, Action<string, Exception>? onError)
+        internal void TriggerEmitterBurstOnWorker(uint emitterId, int count, ref ParticleRandom rng, Action<string, Exception>? onError, ReadOnlySpan<byte> overrideParams = default)
         {
             if (State != ParticleInstanceState.Active || StoreSlot is null || count <= 0)
                 return;
@@ -280,7 +311,7 @@ namespace Apotheosis.Runtime.Particles.Core
 
                 try
                 {
-                    ParticleEmitContext ctx = ParticleEmitContext.ForInstance(this, _emitters[i].RateScale);
+                    ParticleEmitContext ctx = ParticleEmitContext.ForInstance(this, 1f, overrideParams);
                     _emitters[i].Playback.EmitBurst(in ctx, count, ref rng);
                 }
                 catch (Exception ex)
@@ -451,7 +482,7 @@ namespace Apotheosis.Runtime.Particles.Core
             _localFieldsDirty = false;
         }
 
-        internal void ResetForPool()
+        internal void ResetForPool(BoundedObjectPool<ParticleParamStore>? paramStorePool = null)
         {
             Handle = ParticleSystemHandle.Invalid;
             StoreSlot = null;
@@ -465,6 +496,15 @@ namespace Apotheosis.Runtime.Particles.Core
             TargetOverride = null;
             ClearEmittersOnWorker();
             ClearLocalFieldsOnWorker();
+            if (paramStorePool is not null)
+            {
+                ClearParamsOnWorker(paramStorePool);
+            }
+            else if (ParamStore is not null)
+            {
+                ParamStore.Clear();
+                ParamStore = null;
+            }
             State = ParticleInstanceState.Disposing;
         }
     }

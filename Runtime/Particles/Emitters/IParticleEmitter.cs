@@ -3,6 +3,7 @@
 using System;
 using Apotheosis.Runtime.Particles.Core;
 using Apotheosis.Runtime.Particles.Fragments;
+using Apotheosis.Runtime.Particles.Params;
 
 namespace Apotheosis.Runtime.Particles.Emitters
 {
@@ -20,23 +21,28 @@ namespace Apotheosis.Runtime.Particles.Emitters
         /// <summary>当前已挂载发射器的独立发射速率倍率（单次爆发时固定为 <c>1.0</c>）。</summary>
         public readonly float EmissionRateScale;
 
+        /// <summary>本次发射可见的只读动态参数视图（单次覆盖优先于实例常驻参数）。</summary>
+        public readonly ParticleParamView Params;
+
         /// <summary>目标存储当前已存活的粒子实体数量。</summary>
         public int CurrentParticleCount => _slot.EntityCount;
 
-        internal ParticleEmitContext(ParticleStoreSlot slot, bool isLocalSpace, scoped in ParticleOriginSnapshot origin, float emissionRateScale = 1f)
+        internal ParticleEmitContext(ParticleStoreSlot slot, bool isLocalSpace, scoped in ParticleOriginSnapshot origin, float emissionRateScale = 1f, ParticleParamView paramsView = default)
         {
             _slot = slot;
             IsLocalSpace = isLocalSpace;
             Origin = origin;
             EmissionRateScale = float.IsFinite(emissionRateScale) && emissionRateScale >= 0f ? emissionRateScale : 1f;
+            Params = paramsView;
         }
 
         /// <summary>构造指向指定小型独立粒子子系统的发射上下文。</summary>
-        internal static ParticleEmitContext ForInstance(ParticleInstance instance, float emissionRateScale = 1f)
+        internal static ParticleEmitContext ForInstance(ParticleInstance instance, float emissionRateScale = 1f, ReadOnlySpan<byte> overrideParams = default)
         {
             ParticleStoreSlot slot = instance.StoreSlot ?? throw new InvalidOperationException("目标粒子子系统尚未绑定底层存储槽。");
             ParticleOriginSnapshot origin = instance.OriginSnapshot;
-            return new ParticleEmitContext(slot, instance.IsLocalSpace, in origin, emissionRateScale);
+            var paramsView = new ParticleParamView(overrideParams, instance.GetParamBytesOnWorker());
+            return new ParticleEmitContext(slot, instance.IsLocalSpace, in origin, emissionRateScale, paramsView);
         }
 
         /// <summary>按已烘焙模板在目标存储中一次性连续分配 <paramref name="count"/> 个粒子，返回原始组件切片供模块单遍初始化。</summary>

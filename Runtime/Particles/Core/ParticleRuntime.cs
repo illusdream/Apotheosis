@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using Apotheosis.Runtime.Foundation;
@@ -10,6 +11,7 @@ using Apotheosis.Runtime.Foundation.Collections;
 using Apotheosis.Runtime.Particles.Emitters;
 using Apotheosis.Runtime.Particles.Fields;
 using Apotheosis.Runtime.Particles.Fragments;
+using Apotheosis.Runtime.Particles.Params;
 using log4net;
 
 namespace Apotheosis.Runtime.Particles.Core
@@ -103,6 +105,10 @@ namespace Apotheosis.Runtime.Particles.Core
             RemoveForceField = 15,
             /// <summary>清除全部全局力场。</summary>
             ClearGlobalForceFields = 16,
+            /// <summary>向运行中实例增量写入或覆写动态参数。</summary>
+            SetInstanceParams = 17,
+            /// <summary>清空运行中实例的全部动态参数。</summary>
+            ClearInstanceParams = 18,
         }
 
         private struct ControlCommand
@@ -124,6 +130,8 @@ namespace Apotheosis.Runtime.Particles.Core
             public ParticleTemplate? Template;
             public ParticleBatchInitializer? Initializer;
             public Action<ParticleRuntime>? CustomAction;
+            public int ParamOffset;
+            public int ParamLength;
         }
 
         private struct OriginUpdateItem
@@ -173,6 +181,9 @@ namespace Apotheosis.Runtime.Particles.Core
         private readonly object _commandLock = new();
         private ValueBuffer<ControlCommand> _pendingCommands = new(64, 64);
         private ValueBuffer<ControlCommand> _workerCommands = new(64, 64);
+        // 跨线程 TLV 参数字节双缓冲（与指令队列共用 _commandLock 同步交接）
+        private ValueBuffer<byte> _pendingParamBytes = new(256, 256);
+        private ValueBuffer<byte> _workerParamBytes = new(256, 256);
 
         // 三帧包轮换：主线程写 _stagingPacket 后与 _submittedPacket 互换，工作线程换出到 _workerPacket 消费
         private readonly object _framePacketLock = new();
@@ -185,6 +196,7 @@ namespace Apotheosis.Runtime.Particles.Core
         private readonly ParticleStoreSlot _globalWorldSlot = new(initialEntityCapacity: 512);
         private readonly BoundedObjectPool<ParticleStoreSlot> _storeSlotPool = new(8, MaxPooledStoreSlots, static () => new ParticleStoreSlot(64));
         private readonly BoundedObjectPool<ParticleInstance> _instancePool = new(8, MaxPooledInstances, static () => new ParticleInstance());
+        private readonly BoundedObjectPool<ParticleParamStore> _paramStorePool = new(8, MaxPooledInstances, static () => new ParticleParamStore());
         private readonly Dictionary<ushort, ParticleInstance> _workerInstanceMap = new(32);
         private readonly List<ParticleInstance> _activeInstances = new(32);
         private readonly List<ActiveForceFieldEntry> _globalFields = new(8);
@@ -266,6 +278,10 @@ namespace Apotheosis.Runtime.Particles.Core
 
         /// <summary>创建小型独立粒子系统并同步返回代际安全句柄（绑定 <see cref="ParticleOriginKind.TransformNode"/> 或 <see cref="ParticleOriginKind.Custom"/> 时须在主线程调用）。</summary>
         public ParticleSystemHandle CreateInstance(in ParticleInstanceConfig config)
+            => CreateInstance(in config, ReadOnlySpan<byte>.Empty);
+
+        /// <summary>创建小型独立粒子系统并附带初始常驻动态参数。</summary>
+        public ParticleSystemHandle CreateInstance(in ParticleInstanceConfig config, ReadOnlySpan<byte> initialParams)
         {
             if (!_started || _stopRequested || _disposed)
                 return ParticleSystemHandle.Invalid;
@@ -321,7 +337,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 Handle = handle,
                 Config = config,
                 InitialSnapshot = initialSnapshot,
-            });
+            }, initialParams);
 
             if (!enqueued)
             {
@@ -390,6 +406,48 @@ namespace Apotheosis.Runtime.Particles.Core
                 Domain = domain,
                 Handle = handle,
                 FloatValue = timeScale,
+            });
+        }
+
+        /// <summary>向运行中小型独立粒子子系统写入单个常驻动态参数（零中转直写跨线程字节旁路）。</summary>
+        public void SetInstanceParam<T>(ParticleSystemHandle handle, ParticleParamKey<T> key, in T value) where T : unmanaged
+        {
+            if (!key.IsValid || !TryGetRegisteredDomain(handle, out ParticleUpdateDomain domain) || _stopRequested || _disposed)
+                return;
+
+            EnqueueControlCommandWithSingleParam(new ControlCommand
+            {
+                Kind = ControlCommandKind.SetInstanceParams,
+                Domain = domain,
+                Handle = handle,
+            }, key, in value);
+        }
+
+        /// <summary>向运行中小型独立粒子子系统批量写入或覆写常驻动态参数。</summary>
+        public void SetInstanceParams(ParticleSystemHandle handle, ReadOnlySpan<byte> paramBytes)
+        {
+            if (paramBytes.IsEmpty || !TryGetRegisteredDomain(handle, out ParticleUpdateDomain domain) || _stopRequested || _disposed)
+                return;
+
+            EnqueueControlCommand(new ControlCommand
+            {
+                Kind = ControlCommandKind.SetInstanceParams,
+                Domain = domain,
+                Handle = handle,
+            }, paramBytes);
+        }
+
+        /// <summary>清空运行中小型独立粒子子系统的全部常驻动态参数。</summary>
+        public void ClearInstanceParams(ParticleSystemHandle handle)
+        {
+            if (!TryGetRegisteredDomain(handle, out ParticleUpdateDomain domain) || _stopRequested || _disposed)
+                return;
+
+            EnqueueControlCommand(new ControlCommand
+            {
+                Kind = ControlCommandKind.ClearInstanceParams,
+                Domain = domain,
+                Handle = handle,
             });
         }
 
@@ -488,7 +546,7 @@ namespace Apotheosis.Runtime.Particles.Core
         }
 
         /// <summary>触发单个已挂载发射器在所属子系统中立即额外爆发指定数量的粒子。</summary>
-        public void TriggerEmitterBurst(ParticleEmitterHandle emitterHandle, int count)
+        public void TriggerEmitterBurst(ParticleEmitterHandle emitterHandle, int count, ReadOnlySpan<byte> overrideParams = default)
         {
             if (count <= 0 || !emitterHandle.IsValid || !TryGetRegisteredDomain(emitterHandle.SystemHandle, out ParticleUpdateDomain domain) || _stopRequested || _disposed)
                 return;
@@ -500,7 +558,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 Handle = emitterHandle.SystemHandle,
                 EmitterId = emitterHandle.EmitterId,
                 EmitCount = count,
-            });
+            }, overrideParams);
         }
 
         /// <summary>清空指定子系统上已挂载的全部发射器。</summary>
@@ -518,7 +576,7 @@ namespace Apotheosis.Runtime.Particles.Core
         }
 
         /// <summary>向常驻全局世界存储投递一次基于不可变 <see cref="ParticleEmitter"/> 蓝图的爆发指令（零闭包分配）。</summary>
-        public void EmitGlobal(ParticleEmitter blueprint, int count, in ParticleOriginSnapshot origin)
+        public void EmitGlobal(ParticleEmitter blueprint, int count, in ParticleOriginSnapshot origin, ReadOnlySpan<byte> paramBytes = default)
         {
             ArgumentNullException.ThrowIfNull(blueprint);
             if (!blueprint.IsBaked)
@@ -533,7 +591,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 Blueprint = blueprint,
                 EmitCount = count,
                 InitialSnapshot = origin,
-            });
+            }, paramBytes);
         }
 
         /// <summary>向常驻全局世界存储投递一次基于底层 <see cref="IParticleEmitter"/> 的爆发指令（零闭包分配）。</summary>
@@ -575,7 +633,7 @@ namespace Apotheosis.Runtime.Particles.Core
         }
 
         /// <summary>向指定小型独立粒子子系统投递一次基于不可变 <see cref="ParticleEmitter"/> 蓝图的爆发指令（零闭包分配）。</summary>
-        public void EmitToInstance(ParticleSystemHandle handle, ParticleEmitter blueprint, int count)
+        public void EmitToInstance(ParticleSystemHandle handle, ParticleEmitter blueprint, int count, ReadOnlySpan<byte> paramBytes = default)
         {
             ArgumentNullException.ThrowIfNull(blueprint);
             if (!blueprint.IsBaked)
@@ -590,7 +648,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 Handle = handle,
                 Blueprint = blueprint,
                 EmitCount = count,
-            });
+            }, paramBytes);
         }
 
         /// <summary>向指定小型独立粒子子系统投递一次基于底层 <see cref="IParticleEmitter"/> 的爆发指令（零闭包分配）。</summary>
@@ -919,6 +977,8 @@ namespace Apotheosis.Runtime.Particles.Core
             {
                 _pendingCommands.Clear(clearReferences: true);
                 _workerCommands.Clear(clearReferences: true);
+                _pendingParamBytes.Clear(clearReferences: false);
+                _workerParamBytes.Clear(clearReferences: false);
             }
         }
 
@@ -1081,6 +1141,7 @@ namespace Apotheosis.Runtime.Particles.Core
         private bool DrainPendingCommands()
         {
             _workerCommands.Clear(clearReferences: true);
+            _workerParamBytes.Clear(clearReferences: false);
             lock (_commandLock)
             {
                 if (_pendingCommands.Count == 0)
@@ -1088,9 +1149,20 @@ namespace Apotheosis.Runtime.Particles.Core
 
                 _workerCommands.AddRange(_pendingCommands.AsReadOnlySpan());
                 _pendingCommands.Clear(clearReferences: true);
+
+                if (_pendingParamBytes.Count > 0)
+                {
+                    _workerParamBytes.AddRange(_pendingParamBytes.AsReadOnlySpan());
+                    _pendingParamBytes.Clear(clearReferences: false);
+                }
+
                 return true;
             }
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ReadOnlySpan<byte> GetWorkerParamBytes(in ControlCommand cmd)
+            => cmd.ParamLength > 0 ? _workerParamBytes.AsReadOnlySpan().Slice(cmd.ParamOffset, cmd.ParamLength) : ReadOnlySpan<byte>.Empty;
 
         private void ProcessWorkerCommands(bool skipWorldDomain)
         {
@@ -1121,7 +1193,16 @@ namespace Apotheosis.Runtime.Particles.Core
 
                             // 若传入的绑定原点在创建瞬间即已失活，立即按策略切换状态，避免首帧在 (0,0,0) 误发射
                             if (!cmd.InitialSnapshot.IsAlive)
+                            {
                                 ApplyDestroyPolicyOnWorker(inst, inst.HostLostPolicy);
+                            }
+                            else
+                            {
+                                ReadOnlySpan<byte> initialParams = GetWorkerParamBytes(in cmd);
+                                if (!initialParams.IsEmpty)
+                                    inst.ApplyParamsOnWorker(initialParams, _paramStorePool);
+                            }
+
                             break;
                         }
 
@@ -1151,6 +1232,20 @@ namespace Apotheosis.Runtime.Particles.Core
                                 inst.TimeScale = cmd.FloatValue;
                             }
 
+                            break;
+                        }
+
+                        case ControlCommandKind.SetInstanceParams:
+                        {
+                            if (TryGetWorkerInstance(cmd.Handle, out ParticleInstance? inst) && inst is not null && inst.State == ParticleInstanceState.Active)
+                                inst.ApplyParamsOnWorker(GetWorkerParamBytes(in cmd), _paramStorePool);
+                            break;
+                        }
+
+                        case ControlCommandKind.ClearInstanceParams:
+                        {
+                            if (TryGetWorkerInstance(cmd.Handle, out ParticleInstance? inst) && inst is not null)
+                                inst.ClearParamsOnWorker(_paramStorePool);
                             break;
                         }
 
@@ -1200,7 +1295,7 @@ namespace Apotheosis.Runtime.Particles.Core
                         case ControlCommandKind.TriggerEmitterBurst:
                         {
                             if (TryGetWorkerInstance(cmd.Handle, out ParticleInstance? inst) && inst is not null)
-                                inst.TriggerEmitterBurstOnWorker(cmd.EmitterId, cmd.EmitCount, ref _workerRng, _logWorkerExceptionCallback);
+                                inst.TriggerEmitterBurstOnWorker(cmd.EmitterId, cmd.EmitCount, ref _workerRng, _logWorkerExceptionCallback, GetWorkerParamBytes(in cmd));
                             break;
                         }
 
@@ -1261,7 +1356,7 @@ namespace Apotheosis.Runtime.Particles.Core
 
                         case ControlCommandKind.EmitGlobal:
                         {
-                            ExecuteEmitCommandOnWorker(_globalWorldSlot, isLocalSpace: false, in cmd.InitialSnapshot, in cmd, "EmitGlobal");
+                            ExecuteEmitGlobalCommandOnWorker(in cmd);
                             break;
                         }
 
@@ -1272,8 +1367,7 @@ namespace Apotheosis.Runtime.Particles.Core
                                 && inst.State == ParticleInstanceState.Active
                                 && inst.StoreSlot is not null)
                             {
-                                ParticleOriginSnapshot origin = inst.OriginSnapshot;
-                                ExecuteEmitCommandOnWorker(inst.StoreSlot, inst.IsLocalSpace, in origin, in cmd, "EmitToInstance");
+                                ExecuteEmitToInstanceOnWorker(inst, in cmd);
                             }
 
                             break;
@@ -1299,6 +1393,7 @@ namespace Apotheosis.Runtime.Particles.Core
             finally
             {
                 _workerCommands.Clear(clearReferences: true);
+                _workerParamBytes.Clear(clearReferences: false);
             }
         }
 
@@ -1316,31 +1411,53 @@ namespace Apotheosis.Runtime.Particles.Core
             }
         }
 
-        private void ExecuteEmitCommandOnWorker(ParticleStoreSlot slot, bool isLocalSpace, in ParticleOriginSnapshot origin, in ControlCommand cmd, string stage)
+        private void ExecuteEmitGlobalCommandOnWorker(in ControlCommand cmd)
         {
             if (cmd.EmitCount <= 0)
                 return;
 
             try
             {
-                var ctx = new ParticleEmitContext(slot, isLocalSpace, in origin);
-                if (cmd.Blueprint is not null)
-                {
-                    cmd.Blueprint.EmitBurstOnWorker(in ctx, cmd.EmitCount, ref _workerRng);
-                }
-                else if (cmd.Emitter is not null)
-                {
-                    cmd.Emitter.EmitBurst(in ctx, cmd.EmitCount, ref _workerRng);
-                }
-                else if (cmd.Template is not null && cmd.Initializer is not null)
-                {
-                    ParticleSpawnBatch batch = ctx.Allocate(cmd.Template, cmd.EmitCount);
-                    cmd.Initializer(in batch, in ctx, ref _workerRng);
-                }
+                var paramsView = new ParticleParamView(GetWorkerParamBytes(in cmd));
+                var ctx = new ParticleEmitContext(_globalWorldSlot, isLocalSpace: false, in cmd.InitialSnapshot, paramsView: paramsView);
+                DispatchEmitOnWorker(in ctx, in cmd);
             }
             catch (Exception ex)
             {
-                LogWorkerException(stage, ex);
+                LogWorkerException("EmitGlobal", ex);
+            }
+        }
+
+        private void ExecuteEmitToInstanceOnWorker(ParticleInstance inst, in ControlCommand cmd)
+        {
+            if (cmd.EmitCount <= 0)
+                return;
+
+            try
+            {
+                ParticleEmitContext ctx = ParticleEmitContext.ForInstance(inst, 1f, GetWorkerParamBytes(in cmd));
+                DispatchEmitOnWorker(in ctx, in cmd);
+            }
+            catch (Exception ex)
+            {
+                LogWorkerException("EmitToInstance", ex);
+            }
+        }
+
+        private void DispatchEmitOnWorker(in ParticleEmitContext ctx, in ControlCommand cmd)
+        {
+            if (cmd.Blueprint is not null)
+            {
+                cmd.Blueprint.EmitBurstOnWorker(in ctx, cmd.EmitCount, ref _workerRng);
+            }
+            else if (cmd.Emitter is not null)
+            {
+                cmd.Emitter.EmitBurst(in ctx, cmd.EmitCount, ref _workerRng);
+            }
+            else if (cmd.Template is not null && cmd.Initializer is not null)
+            {
+                ParticleSpawnBatch batch = ctx.Allocate(cmd.Template, cmd.EmitCount);
+                cmd.Initializer(in batch, in ctx, ref _workerRng);
             }
         }
 
@@ -1386,6 +1503,7 @@ namespace Apotheosis.Runtime.Particles.Core
             {
                 case ParticleHostLostPolicy.ClearImmediate:
                     inst.ClearLocalFieldsOnWorker();
+                    inst.ClearParamsOnWorker(_paramStorePool);
                     inst.StoreSlot?.ClearEntities();
                     inst.State = ParticleInstanceState.Disposing;
                     break;
@@ -1408,6 +1526,7 @@ namespace Apotheosis.Runtime.Particles.Core
                         {
                             inst.StoreSlot?.ClearEntities();
                             inst.ClearLocalFieldsOnWorker();
+                            inst.ClearParamsOnWorker(_paramStorePool);
                             inst.State = ParticleInstanceState.Disposing;
                         }
                     }
@@ -1596,7 +1715,7 @@ namespace Apotheosis.Runtime.Particles.Core
                 _storeSlotPool.Return(slot);
             }
 
-            inst.ResetForPool();
+            inst.ResetForPool(_paramStorePool);
             _instancePool.Return(inst);
             ReleaseRegistrySlot(handle);
         }
@@ -1656,6 +1775,7 @@ namespace Apotheosis.Runtime.Particles.Core
             _workerInstanceMap.Clear();
             _storeSlotPool.Clear();
             _instancePool.Clear();
+            _paramStorePool.Clear();
         }
 
         private bool TryGetRegisteredDomain(ParticleSystemHandle handle, out ParticleUpdateDomain domain)
@@ -1684,11 +1804,45 @@ namespace Apotheosis.Runtime.Particles.Core
         }
 
         private bool EnqueueControlCommand(in ControlCommand cmd)
+            => EnqueueControlCommand(cmd, ReadOnlySpan<byte>.Empty);
+
+        private bool EnqueueControlCommand(ControlCommand cmd, ReadOnlySpan<byte> paramBytes)
         {
             lock (_commandLock)
             {
                 if (_stopRequested || _disposed)
                     return false;
+
+                if (!paramBytes.IsEmpty)
+                {
+                    cmd.ParamOffset = _pendingParamBytes.Count;
+                    cmd.ParamLength = paramBytes.Length;
+                    _pendingParamBytes.AddRange(paramBytes);
+                }
+
+                _pendingCommands.Add(in cmd);
+            }
+
+            WakeWorkerSafe();
+            return true;
+        }
+
+        private bool EnqueueControlCommandWithSingleParam<T>(ControlCommand cmd, ParticleParamKey<T> key, in T value) where T : unmanaged
+        {
+            int valueSize = Unsafe.SizeOf<T>();
+            if (valueSize > ushort.MaxValue)
+                throw new ArgumentOutOfRangeException(nameof(value), $"参数类型 '{typeof(T).Name}' 尺寸 ({valueSize}B) 超过 TLV 上限 ({ushort.MaxValue}B)。");
+
+            int entrySize = ParticleParamCodec.HeaderSize + valueSize;
+            lock (_commandLock)
+            {
+                if (_stopRequested || _disposed)
+                    return false;
+
+                cmd.ParamOffset = _pendingParamBytes.Count;
+                cmd.ParamLength = entrySize;
+                Span<byte> dst = _pendingParamBytes.AllocateSpan(entrySize);
+                ParticleParamCodec.WriteEntry(dst, key.Id, in value);
                 _pendingCommands.Add(in cmd);
             }
 
