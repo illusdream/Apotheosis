@@ -10,17 +10,20 @@ import {
 import { useEditorStore } from '../../store/editorStore';
 import type {
   BlendEnvelopeData, PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData,
-  TimelineData, TimelineEventNodeData, TimelinePropertyTrackData, TimelineTrackData, TimelineWindowNodeData,
+  TimelineData, TimelineEventNodeData, TimelinePolymorphicNodeSchema, TimelinePropertyTrackData,
+  TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import { TimelineAddPropertyModal, type PropertyTrackRequest } from './TimelineAddPropertyModal';
 import {
-  addItemToTrack, deleteSelectedItem, MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack,
-  TIMELINE_FPS, TIMELINE_FRAME_SEC, updateTimelineDoc, useTimelineStore,
+  addAnimationClip, addItemToTrack, deleteSelectedItem, deleteTrackItem, insertPolymorphicNode,
+  MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack, TIMELINE_FPS, TIMELINE_FRAME_SEC,
+  updateTimelineDoc, useTimelineStore,
 } from './timelineStore';
 import {
   basenameOf, clampTime, collectAnimNodes, computeTimelineDuration, createSlot, createTrack, ensureEnvelope,
-  normalizeWrapMode, PLAYBACK_SPEEDS, resolveSlotSchema, roundTime, snapTime, toCanonicalAssetPath, TRACK_META, type TrackKind,
+  normalizeWrapMode, partitionCompatibleNodes, PLAYBACK_SPEEDS, resolveSlotSchema, roundTime, snapTime,
+  toCanonicalAssetPath, TRACK_META, type TrackKind,
 } from './timelineTypes';
 import { useTimelineLiveLink } from './useTimelineLiveLink';
 
@@ -74,20 +77,49 @@ function snapStepToOptionValue(step: number): string {
   return '0.05';
 }
 
-function bindDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent) => void): void {
-  const handleUp = (ev: PointerEvent) => {
+function bindDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent | null) => void): () => void {
+  let settled = false;
+  const teardown = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', handleUp);
     window.removeEventListener('pointercancel', handleUp);
+    window.removeEventListener('blur', handleAbort);
+  };
+  const handleUp = (ev: PointerEvent) => {
+    if (settled) return;
+    settled = true;
+    teardown();
     onUp?.(ev);
+  };
+  const handleAbort = () => {
+    if (settled) return;
+    settled = true;
+    teardown();
+    onUp?.(null);
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', handleUp);
   window.addEventListener('pointercancel', handleUp);
+  window.addEventListener('blur', handleAbort);
+  return handleAbort;
 }
 
 type DragItemKind = 'propertyClip' | 'animationClip' | 'window' | 'event';
 type DragMode = 'move' | 'resize-left' | 'resize-right';
+type LaneItemRef = PropertyClipData | TimelineAnimationClipData | TimelineWindowNodeData | TimelineEventNodeData;
+
+type LaneContextTarget =
+  | { kind: 'item'; itemKind: DragItemKind; slotIdx: number; trackIdx: number; itemIdx: number; itemRef: LaneItemRef }
+  | { kind: 'track'; slotIdx: number; trackIdx: number; clickTime: number };
+
+interface LaneContextMenuState {
+  x: number;
+  y: number;
+  target: LaneContextTarget;
+}
+
+const RIGHT_DRAG_THRESHOLD_PX = 4;
+const CTX_MENU_LIST_MAX_HEIGHT = 'min(60vh, 360px)';
 
 interface DragPreview {
   kind: DragItemKind;
@@ -133,6 +165,8 @@ export function TimelineSequencerPanel() {
 
   const rulerHostRef = useRef<HTMLDivElement | null>(null);
   const lanesHostRef = useRef<HTMLDivElement | null>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const isMountedRef = useRef(true);
 
   const [rulerWidth, setRulerWidth] = useState(800);
   const [lanesWidth, setLanesWidth] = useState(800);
@@ -145,11 +179,15 @@ export function TimelineSequencerPanel() {
   const [renamingSlot, setRenamingSlot] = useState<{ idx: number; value: string } | null>(null);
   const [addMenuSlotIdx, setAddMenuSlotIdx] = useState<number | null>(null);
   const [propModalSlotIdx, setPropModalSlotIdx] = useState<number | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<LaneContextMenuState | null>(null);
+  const ctxMenuRef = useRef(ctxMenu);
+  ctxMenuRef.current = ctxMenu;
 
   const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
   const hasDoc = doc !== null;
   const slots = doc?.slots ?? [];
-  const firstAnimPath = useMemo(() => collectAnimNodes(assetTree)[0]?.path ?? '', [assetTree]);
+  const animNodes = useMemo(() => collectAnimNodes(assetTree), [assetTree]);
+  const firstAnimPath = animNodes[0]?.path ?? '';
   const isLive = liveLink.connectionState === 'connected';
   const schemaSnap = timelineSchema.snapshot;
   const editorSchema = schemaSnap?.status === 'ready' ? schemaSnap.schema : null;
@@ -166,7 +204,31 @@ export function TimelineSequencerPanel() {
     setRenamingSlot(null);
     setAddMenuSlotIdx(null);
     setPropModalSlotIdx(null);
+    setCtxMenu(null);
   }, [activeAssetPath]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Auto-close context menu whenever timeline document mutates (Undo/Redo, slot/track/item edits)
+  useEffect(() => {
+    setCtxMenu(null);
+  }, [doc]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [ctxMenu]);
 
   // Track ruler & lanes viewport widths for tick rendering and Fit View
   useEffect(() => {
@@ -211,6 +273,7 @@ export function TimelineSequencerPanel() {
   useEffect(() => {
     const onTimeWheel = (e: WheelEvent) => {
       e.preventDefault();
+      setCtxMenu(null);
       const target = e.currentTarget as HTMLElement | null;
       if (!target) return;
       const rect = target.getBoundingClientRect();
@@ -272,6 +335,13 @@ export function TimelineSequencerPanel() {
     if (!doc) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (useEditorStore.getState().activeKind !== 'timeline') return;
+      if (ctxMenuRef.current) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setCtxMenu(null);
+        }
+        return;
+      }
       const el = e.target as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
 
@@ -302,22 +372,88 @@ export function TimelineSequencerPanel() {
   const startHorizontalPan = useCallback((e: React.PointerEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
+    setCtxMenu(null);
     const startX = e.clientX;
     const startScroll = useTimelineStore.getState().scrollX;
     const preventCtx = (ev: MouseEvent) => ev.preventDefault();
+    let ctxRemoveTimer: number | null = null;
     window.addEventListener('contextmenu', preventCtx, true);
     window.document.body.style.cursor = 'grabbing';
     window.document.body.style.userSelect = 'none';
     setIsPanning(true);
-    bindDrag(
+    const cleanup = bindDrag(
       (ev) => useTimelineStore.getState().setScrollX(startScroll - (ev.clientX - startX)),
-      () => {
+      (ev) => {
+        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
         window.document.body.style.cursor = '';
         window.document.body.style.userSelect = '';
-        setIsPanning(false);
-        window.setTimeout(() => window.removeEventListener('contextmenu', preventCtx, true), 0);
+        if (isMountedRef.current) setIsPanning(false);
+        if (ev === null) {
+          if (ctxRemoveTimer !== null) window.clearTimeout(ctxRemoveTimer);
+          window.removeEventListener('contextmenu', preventCtx, true);
+        } else {
+          ctxRemoveTimer = window.setTimeout(() => window.removeEventListener('contextmenu', preventCtx, true), 0);
+        }
       },
     );
+    activeDragCleanupRef.current = cleanup;
+  }, []);
+
+  const startRightPanOrContextMenu = useCallback((e: React.PointerEvent, target: LaneContextTarget | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    activeDragCleanupRef.current?.();
+    setCtxMenu(null);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startScroll = useTimelineStore.getState().scrollX;
+    let panning = false;
+    let ctxRemoveTimer: number | null = null;
+
+    const preventCtx = (ev: MouseEvent) => ev.preventDefault();
+    window.addEventListener('contextmenu', preventCtx, true);
+
+    const cleanup = bindDrag(
+      (ev) => {
+        const dx = ev.clientX - startX;
+        const dy = ev.clientY - startY;
+        if (!panning) {
+          if (Math.hypot(dx, dy) <= RIGHT_DRAG_THRESHOLD_PX) return;
+          panning = true;
+          window.document.body.style.cursor = 'grabbing';
+          window.document.body.style.userSelect = 'none';
+          if (isMountedRef.current) setIsPanning(true);
+        }
+        useTimelineStore.getState().setScrollX(startScroll - dx);
+      },
+      (ev) => {
+        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+        if (panning) {
+          window.document.body.style.cursor = '';
+          window.document.body.style.userSelect = '';
+          if (isMountedRef.current) setIsPanning(false);
+        }
+        if (ev === null) {
+          if (ctxRemoveTimer !== null) window.clearTimeout(ctxRemoveTimer);
+          window.removeEventListener('contextmenu', preventCtx, true);
+          return;
+        }
+        ctxRemoveTimer = window.setTimeout(() => window.removeEventListener('contextmenu', preventCtx, true), 0);
+        const dragged = panning || Math.hypot(ev.clientX - startX, ev.clientY - startY) > RIGHT_DRAG_THRESHOLD_PX;
+        if (!dragged && ev.type === 'pointerup' && target && isMountedRef.current) {
+          if (target.kind === 'item') {
+            useTimelineStore.getState().setSelection({
+              kind: target.itemKind, slotIdx: target.slotIdx, trackIdx: target.trackIdx, itemIdx: target.itemIdx,
+            });
+          }
+          const x = Math.max(8, Math.min(window.innerWidth - 8, ev.clientX));
+          const y = Math.max(8, Math.min(window.innerHeight - 8, ev.clientY));
+          setCtxMenu({ x, y, target });
+        }
+      },
+    );
+    activeDragCleanupRef.current = cleanup;
   }, []);
 
   // Collect snap candidate edges across the timeline, excluding the active dragged item
@@ -528,6 +664,7 @@ export function TimelineSequencerPanel() {
     updateTimelineDoc((prev) => ({ ...prev, slots: (prev.slots ?? []).filter((_, i) => i !== slotIdx) }));
     if (addMenuSlotIdx === slotIdx) setAddMenuSlotIdx(null);
     if (propModalSlotIdx === slotIdx) setPropModalSlotIdx(null);
+    setCtxMenu(null);
     if ('slotIdx' in sel) {
       if (sel.slotIdx === slotIdx) tl.setSelection({ kind: 'timeline' });
       else if (sel.slotIdx > slotIdx) tl.setSelection({ ...sel, slotIdx: sel.slotIdx - 1 });
@@ -558,6 +695,7 @@ export function TimelineSequencerPanel() {
   const handleDeleteTrack = (slotIdx: number, trackIdx: number) => {
     const sel = useTimelineStore.getState().selection;
     mutateSlot(slotIdx, (slot) => ({ ...slot, tracks: (slot.tracks ?? []).filter((_, i) => i !== trackIdx) }));
+    setCtxMenu(null);
     if ('slotIdx' in sel && sel.slotIdx === slotIdx && 'trackIdx' in sel) {
       if (sel.trackIdx === trackIdx) tl.setSelection({ kind: 'slot', slotIdx });
       else if (sel.trackIdx > trackIdx) tl.setSelection({ ...sel, trackIdx: sel.trackIdx - 1 });
@@ -647,10 +785,14 @@ export function TimelineSequencerPanel() {
     );
   };
 
+  const clientXToLaneTime = (clientX: number, laneEl: HTMLElement): number => {
+    const rect = laneEl.getBoundingClientRect();
+    const rawT = Math.max(0, xToTime(clientX - rect.left));
+    return tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
+  };
+
   const onTrackDoubleClick = (e: React.MouseEvent<HTMLDivElement>, slotIdx: number, trackIdx: number, track: TimelineTrackData) => {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const rawT = xToTime(e.clientX - rect.left);
-    const t = tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
+    const t = clientXToLaneTime(e.clientX, e.currentTarget);
     addItemToTrack(slotIdx, trackIdx, track, t, firstAnimPath, 'sequencer');
   };
 
@@ -1007,7 +1149,7 @@ export function TimelineSequencerPanel() {
       </div>
 
       {/* Single Unified Vertical Scroll Area — guarantees 0px horizontal line alignment */}
-      <div className="tl-scroll-body">
+      <div className="tl-scroll-body" onScroll={() => { if (ctxMenu) setCtxMenu(null); }}>
         {slots.length === 0 ? (
           <div className="panel-empty" style={{ minHeight: 140 }}>
             <Text size="xs" c="dimmed">暂无对象槽位，新增槽位后即可添加属性 / 动画 / 事件 / 窗口轨道</Text>
@@ -1239,7 +1381,8 @@ export function TimelineSequencerPanel() {
               style={{ cursor: isPanning ? 'grabbing' : undefined }}
               onContextMenu={(e) => e.preventDefault()}
               onPointerDown={(e) => {
-                if (e.button === 2 || e.button === 1) startHorizontalPan(e);
+                if (e.button === 1) startHorizontalPan(e);
+                else if (e.button === 2) startRightPanOrContextMenu(e, null);
               }}
             >
               {/* Shared Vertical 60fps Frame Gridlines */}
@@ -1290,6 +1433,11 @@ export function TimelineSequencerPanel() {
                           style={{ height: ROW_H }}
                           onClick={() => tl.setSelection({ kind: 'track', slotIdx, trackIdx })}
                           onDoubleClick={(e) => onTrackDoubleClick(e, slotIdx, trackIdx, track)}
+                          onPointerDown={(e) => {
+                            if (e.button !== 2) return;
+                            const clickTime = clientXToLaneTime(e.clientX, e.currentTarget);
+                            startRightPanOrContextMenu(e, { kind: 'track', slotIdx, trackIdx, clickTime });
+                          }}
                         >
                           {track.kind === 'property' && (track.clips?.items ?? []).map((clip: PropertyClipData, itemIdx) => {
                             const origStart = Math.max(0, clip.start || 0);
@@ -1307,7 +1455,13 @@ export function TimelineSequencerPanel() {
                                 style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
                                 onClick={(e) => e.stopPropagation()}
                                 onDoubleClick={(e) => e.stopPropagation()}
-                                onPointerDown={(e) => startItemDrag(e, itemRef, 'move')}
+                                onPointerDown={(e) => {
+                                  if (e.button === 2) {
+                                    startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'propertyClip', slotIdx, trackIdx, itemIdx, itemRef: clip });
+                                    return;
+                                  }
+                                  startItemDrag(e, itemRef, 'move');
+                                }}
                               >
                                 <div
                                   className={`tl-action-card tl-action-prop${isAdd ? ' additive' : ''}${selected ? ' selected' : ''}`}
@@ -1347,7 +1501,13 @@ export function TimelineSequencerPanel() {
                                 style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
                                 onClick={(e) => e.stopPropagation()}
                                 onDoubleClick={(e) => e.stopPropagation()}
-                                onPointerDown={(e) => startItemDrag(e, itemRef, 'move')}
+                                onPointerDown={(e) => {
+                                  if (e.button === 2) {
+                                    startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'animationClip', slotIdx, trackIdx, itemIdx, itemRef: clip });
+                                    return;
+                                  }
+                                  startItemDrag(e, itemRef, 'move');
+                                }}
                               >
                                 <div
                                   className={`tl-action-card tl-action-anim${selected ? ' selected' : ''}`}
@@ -1381,7 +1541,13 @@ export function TimelineSequencerPanel() {
                                 style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
                                 onClick={(e) => e.stopPropagation()}
                                 onDoubleClick={(e) => e.stopPropagation()}
-                                onPointerDown={(e) => startItemDrag(e, itemRef, 'move')}
+                                onPointerDown={(e) => {
+                                  if (e.button === 2) {
+                                    startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'window', slotIdx, trackIdx, itemIdx, itemRef: win });
+                                    return;
+                                  }
+                                  startItemDrag(e, itemRef, 'move');
+                                }}
                               >
                                 <div
                                   className={`tl-action-win${selected ? ' selected' : ''}`}
@@ -1410,7 +1576,13 @@ export function TimelineSequencerPanel() {
                                 title={`${label} @ ${t.toFixed(3)}s`}
                                 onClick={(e) => e.stopPropagation()}
                                 onDoubleClick={(e) => e.stopPropagation()}
-                                onPointerDown={(e) => startItemDrag(e, itemRef, 'move')}
+                                onPointerDown={(e) => {
+                                  if (e.button === 2) {
+                                    startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'event', slotIdx, trackIdx, itemIdx, itemRef: ev });
+                                    return;
+                                  }
+                                  startItemDrag(e, itemRef, 'move');
+                                }}
                               >
                                 <span className="tl-event-diamond" />
                                 <span className="tl-event-pill">{label}</span>
@@ -1435,6 +1607,190 @@ export function TimelineSequencerPanel() {
           </div>
         )}
       </div>
+
+      <Menu
+        opened={ctxMenu !== null}
+        onChange={(open) => { if (!open) setCtxMenu(null); }}
+        position="bottom-start"
+        offset={2}
+        withinPortal
+        zIndex={1400}
+        middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+      >
+        <Menu.Target>
+          <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 1, height: 1, pointerEvents: 'none' }} />
+        </Menu.Target>
+        <Menu.Dropdown style={{ minWidth: 204 }} onContextMenu={(e) => e.preventDefault()}>
+          {ctxMenu && (() => {
+            const target = ctxMenu.target;
+            if (target.kind === 'item') {
+              return (
+                <Menu.Item
+                  color="red"
+                  leftSection={<Trash2 size={12} />}
+                  onClick={() => {
+                    deleteTrackItem(target.itemKind, target.slotIdx, target.trackIdx, target.itemIdx, target.itemRef);
+                    setCtxMenu(null);
+                  }}
+                >
+                  删除
+                </Menu.Item>
+              );
+            }
+
+            const slot = slots[target.slotIdx];
+            const track = slot?.tracks?.[target.trackIdx];
+            if (!slot || !track) return null;
+
+            const timeLabel = `${target.clickTime.toFixed(2)}s`;
+
+            if (track.kind === 'property') {
+              return (
+                <>
+                  <Menu.Label>属性轨 · {timeLabel}</Menu.Label>
+                  <Menu.Item
+                    leftSection={<Plus size={12} />}
+                    onClick={() => {
+                      addItemToTrack(target.slotIdx, target.trackIdx, track, target.clickTime, '', 'sequencer');
+                      setCtxMenu(null);
+                    }}
+                  >
+                    添加属性片段
+                  </Menu.Item>
+                </>
+              );
+            }
+
+            if (track.kind === 'animation') {
+              return (
+                <>
+                  <Menu.Label>动画轨 · {timeLabel}</Menu.Label>
+                  <Menu.Item
+                    leftSection={<Plus size={12} />}
+                    onClick={() => {
+                      addAnimationClip(target.slotIdx, target.trackIdx, target.clickTime, '');
+                      setCtxMenu(null);
+                    }}
+                  >
+                    添加空白动画片段
+                  </Menu.Item>
+                  {animNodes.length > 0 && (
+                    <Menu.Sub
+                      position="right-start"
+                      offset={4}
+                      closeDelay={120}
+                      middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+                    >
+                      <Menu.Sub.Target>
+                        <Menu.Sub.Item leftSection={<Plus size={12} />} rightSection={<ChevronRight size={11} />}>
+                          添加动画片段
+                        </Menu.Sub.Item>
+                      </Menu.Sub.Target>
+                      <Menu.Sub.Dropdown
+                        style={{ minWidth: 220, maxWidth: 340, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
+                        onContextMenu={(e) => e.preventDefault()}
+                      >
+                        {animNodes.map((anim) => (
+                          <Menu.Item
+                            key={anim.path}
+                            title={anim.path}
+                            onClick={() => {
+                              addAnimationClip(target.slotIdx, target.trackIdx, target.clickTime, anim.path);
+                              setCtxMenu(null);
+                            }}
+                          >
+                            <div className="tl-ctx-item-stack">
+                              <span className="tl-ctx-item-title">{basenameOf(anim.path)}</span>
+                              <span className="tl-ctx-item-sub">{anim.path}</span>
+                            </div>
+                          </Menu.Item>
+                        ))}
+                      </Menu.Sub.Dropdown>
+                    </Menu.Sub>
+                  )}
+                </>
+              );
+            }
+
+            const isEvent = track.kind === 'event';
+            if (!editorSchema) {
+              return (
+                <>
+                  <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
+                  <Menu.Item disabled>
+                    未检测到编译期 Schema，请先构建主 Mod
+                  </Menu.Item>
+                </>
+              );
+            }
+
+            const defs = isEvent ? editorSchema.events : editorSchema.windows;
+            if (defs.length === 0) {
+              return (
+                <>
+                  <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
+                  <Menu.Item disabled>
+                    {isEvent ? 'Schema 已就绪，当前无已注册事件' : 'Schema 已就绪，当前无已注册窗口'}
+                  </Menu.Item>
+                </>
+              );
+            }
+
+            const renderNodeMenuItem = (def: TimelinePolymorphicNodeSchema) => (
+              <Menu.Item
+                key={def.typeId}
+                title={def.summary ? `${def.typeName} (${def.typeId}) — ${def.summary}` : `${def.typeName} (${def.typeId})`}
+                onClick={() => {
+                  insertPolymorphicNode(track.kind, target.slotIdx, target.trackIdx, target.clickTime, def);
+                  setCtxMenu(null);
+                }}
+              >
+                <div className="tl-ctx-item-stack">
+                  <span className="tl-ctx-item-title">{def.typeName}</span>
+                  <span className="tl-ctx-item-sub">{def.typeId}</span>
+                </div>
+              </Menu.Item>
+            );
+
+            const { compatible, others } = partitionCompatibleNodes(defs, slot.targetType);
+            return (
+              <>
+                <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
+                {compatible.length > 0 ? (
+                  <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
+                    {compatible.map(renderNodeMenuItem)}
+                  </div>
+                ) : (
+                  <Menu.Item disabled>
+                    {isEvent ? '当前槽位无兼容事件' : '当前槽位无兼容窗口'}
+                  </Menu.Item>
+                )}
+                {others.length > 0 && <Menu.Divider />}
+                {others.length > 0 && (
+                  <Menu.Sub
+                    position="right-start"
+                    offset={4}
+                    closeDelay={120}
+                    middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+                  >
+                    <Menu.Sub.Target>
+                      <Menu.Sub.Item rightSection={<ChevronRight size={11} />}>
+                        {isEvent ? '其他事件' : '其他窗口'}
+                      </Menu.Sub.Item>
+                    </Menu.Sub.Target>
+                    <Menu.Sub.Dropdown
+                      style={{ minWidth: 210, maxWidth: 320, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
+                      onContextMenu={(e) => e.preventDefault()}
+                    >
+                      {others.map(renderNodeMenuItem)}
+                    </Menu.Sub.Dropdown>
+                  </Menu.Sub>
+                )}
+              </>
+            );
+          })()}
+        </Menu.Dropdown>
+      </Menu>
 
       <TimelineAddPropertyModal
         opened={propModalSlotIdx !== null && propModalSlot !== null}

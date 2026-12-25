@@ -190,6 +190,31 @@ export function insertPolymorphicNode(
   }
 }
 
+export function addAnimationClip(
+  slotIdx: number,
+  trackIdx: number,
+  time: number,
+  clipPath = '',
+): boolean {
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  if (!doc) return false;
+  const slots = doc.slots ?? [];
+  if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= slots.length) return false;
+  const tracks = slots[slotIdx]?.tracks ?? [];
+  if (!Number.isInteger(trackIdx) || trackIdx < 0 || trackIdx >= tracks.length) return false;
+  const track = tracks[trackIdx];
+  if (!track || track.kind !== 'animation') return false;
+
+  const itemIdx = (track.clips ?? []).length;
+  mutateTrack<TimelineAnimationTrackData>(slotIdx, trackIdx, (tr) => ({
+    ...tr,
+    clips: [...(tr.clips ?? []), createAnimationClip(time, 0.5, clipPath)],
+  }));
+  useTimelineStore.getState().setSelection({ kind: 'animationClip', slotIdx, trackIdx, itemIdx });
+  return true;
+}
+
 export function addItemToTrack(
   slotIdx: number,
   trackIdx: number,
@@ -210,12 +235,7 @@ export function addItemToTrack(
     return;
   }
   if (track.kind === 'animation') {
-    const itemIdx = (track.clips ?? []).length;
-    mutateTrack<TimelineAnimationTrackData>(slotIdx, trackIdx, (tr) => ({
-      ...tr,
-      clips: [...(tr.clips ?? []), createAnimationClip(time, 0.5, defaultAnimPath)],
-    }));
-    setSel({ kind: 'animationClip', slotIdx, trackIdx, itemIdx });
+    addAnimationClip(slotIdx, trackIdx, time, defaultAnimPath);
     return;
   }
 
@@ -252,16 +272,45 @@ export function addItemToTrack(
   });
 }
 
+export function deleteTrackItem(
+  kind: 'propertyClip' | 'animationClip' | 'event' | 'window',
+  slotIdx: number,
+  trackIdx: number,
+  itemIdx: number,
+  expectedItem?: unknown,
+): boolean {
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  if (!doc) return false;
+  const slots = doc.slots ?? [];
+  if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= slots.length) return false;
+  const tracks = slots[slotIdx]?.tracks ?? [];
+  if (!Number.isInteger(trackIdx) || trackIdx < 0 || trackIdx >= tracks.length) return false;
+  const track = tracks[trackIdx];
+  if (!track) return false;
+
+  let list: readonly unknown[] | null = null;
+  if (kind === 'propertyClip' && track.kind === 'property') list = track.clips?.items ?? null;
+  else if (kind === 'animationClip' && track.kind === 'animation') list = track.clips ?? null;
+  else if (kind === 'event' && track.kind === 'event') list = track.events ?? null;
+  else if (kind === 'window' && track.kind === 'window') list = track.windows ?? null;
+
+  if (!list || !Number.isInteger(itemIdx) || itemIdx < 0 || itemIdx >= list.length) return false;
+  if (expectedItem !== undefined && list[itemIdx] !== expectedItem) return false;
+
+  mutateTrack(slotIdx, trackIdx, (tr) => {
+    if (kind === 'propertyClip' && tr.kind === 'property' && tr.clips) return { ...tr, clips: { ...tr.clips, items: tr.clips.items.filter((_, i) => i !== itemIdx) } };
+    if (kind === 'animationClip' && tr.kind === 'animation') return { ...tr, clips: (tr.clips ?? []).filter((_, i) => i !== itemIdx) };
+    if (kind === 'event' && tr.kind === 'event') return { ...tr, events: (tr.events ?? []).filter((_, i) => i !== itemIdx) };
+    if (kind === 'window' && tr.kind === 'window') return { ...tr, windows: (tr.windows ?? []).filter((_, i) => i !== itemIdx) };
+    return tr;
+  });
+  useTimelineStore.getState().setSelection({ kind: 'track', slotIdx, trackIdx });
+  return true;
+}
+
 export function deleteSelectedItem(): boolean {
   const sel = useTimelineStore.getState().selection;
   if (sel.kind !== 'propertyClip' && sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
-  mutateTrack(sel.slotIdx, sel.trackIdx, (tr) => {
-    if (sel.kind === 'propertyClip' && tr.kind === 'property' && tr.clips) return { ...tr, clips: { ...tr.clips, items: tr.clips.items.filter((_, i) => i !== sel.itemIdx) } };
-    if (sel.kind === 'animationClip' && tr.kind === 'animation') return { ...tr, clips: (tr.clips ?? []).filter((_, i) => i !== sel.itemIdx) };
-    if (sel.kind === 'event' && tr.kind === 'event') return { ...tr, events: (tr.events ?? []).filter((_, i) => i !== sel.itemIdx) };
-    if (sel.kind === 'window' && tr.kind === 'window') return { ...tr, windows: (tr.windows ?? []).filter((_, i) => i !== sel.itemIdx) };
-    return tr;
-  });
-  useTimelineStore.getState().setSelection({ kind: 'track', slotIdx: sel.slotIdx, trackIdx: sel.trackIdx });
-  return true;
+  return deleteTrackItem(sel.kind, sel.slotIdx, sel.trackIdx, sel.itemIdx);
 }

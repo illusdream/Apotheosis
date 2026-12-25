@@ -321,55 +321,6 @@ export function createWindowNode(def: TimelinePolymorphicNodeSchema, start: numb
   };
 }
 
-export function switchPolymorphicNodeType<T extends TimelineEventNodeData | TimelineWindowNodeData>(
-  node: T,
-  oldDef: TimelinePolymorphicNodeSchema | null,
-  newDef: TimelinePolymorphicNodeSchema,
-  kind: 'event' | 'window',
-): T {
-  const reserved = new Set(kind === 'event' ? ['$type', 'type', 't'] : ['$type', 'type', 'start', 'end']);
-  const oldFieldMap = new Map<string, TimelineFieldSchema>();
-  for (const f of oldDef?.fields ?? []) oldFieldMap.set(f.name, f);
-
-  const newFieldNames = new Set<string>();
-  const next: Record<string, unknown> = {
-    [TIMELINE_POLYMORPHIC_TYPE_KEY]: newDef.typeId,
-  };
-  if (kind === 'event') {
-    next.t = (node as TimelineEventNodeData).t ?? 0;
-  } else {
-    const win = node as TimelineWindowNodeData;
-    next.start = win.start ?? 0;
-    next.end = win.end ?? next.start;
-  }
-
-  for (const field of newDef.fields ?? []) {
-    newFieldNames.add(field.name);
-    const oldField = oldFieldMap.get(field.name);
-    const prevVal = field.name in node ? node[field.name] : undefined;
-    let canInherit = Boolean(oldField && oldField.valueType === field.valueType && prevVal !== undefined);
-    if (canInherit && prevVal === null && !field.nullable) canInherit = false;
-    if (canInherit && field.valueType === 'enum' && prevVal !== null) {
-      canInherit = typeof prevVal === 'string' && Array.isArray(field.enumValues) && field.enumValues.includes(prevVal);
-    }
-
-    if (canInherit) {
-      next[field.name] = cloneJsonValue(prevVal);
-    } else if (hasFieldDefault(field)) {
-      const defVal = defaultValueForField(field);
-      if (defVal !== undefined) next[field.name] = defVal;
-    }
-  }
-
-  // Keep truly unknown extra fields (not belonging to old schema or new schema)
-  for (const [k, v] of Object.entries(node)) {
-    if (reserved.has(k) || oldFieldMap.has(k) || newFieldNames.has(k)) continue;
-    next[k] = cloneJsonValue(v);
-  }
-
-  return next as T;
-}
-
 export function isUniversalNode(def: TimelinePolymorphicNodeSchema): boolean {
   const target = (def.targetFullTypeName ?? '').trim();
   return !target || target === 'System.Object';
