@@ -20,6 +20,13 @@ sampler2D uSampler0 : register(s0) = sampler_state
     Texture = <uImage0>;
 };
 
+#include "../Common/WorldLighting.fxh"
+
+sampler2D uWorldLightSampler : register(s1) = sampler_state
+{
+    Texture = <uWorldLightMap>;
+};
+
 struct VSInstancedInput
 {
     // Stream 0: UnifiedVertex
@@ -46,6 +53,7 @@ struct VSOutput
     float4 FogData  : TEXCOORD1; // [x=frameIndex+seed, y=lifeStep, z=localVelX, w=localVelY]
     float4 InvAxes  : TEXCOORD2; // [xy=invU, zw=invV] 用于将对齐后的世界坐标差值反算为局部 UV
     float2 Center   : TEXCOORD3; // 粒子面片中心世界坐标
+    float2 LightUV  : TEXCOORD4; // 世界光照纹理坐标
 };
 
 float hash21(float2 p)
@@ -108,6 +116,7 @@ VSOutput VS_Instanced(VSInstancedInput input)
     output.FogData = float4(input.InstCustom.x, input.InstCustom.y, localVel.x, localVel.y);
     output.InvAxes = float4(invU, invV);
     output.Center = float2(input.TransformCol0.w, input.TransformCol1.w);
+    output.LightUV = ComputeWorldLightUV(worldPos.xy);
     return output;
 }
 
@@ -200,9 +209,11 @@ float4 PS_Fog(VSOutput input) : COLOR0
     mask = lerp(mask, floor(mask * safeSteps + 0.5) / safeSteps, usePosterize);
 
     clip(mask - 0.001);
-    // 额外寿命透明度乘数：按 lerp(lifeStep, 1.0, 0.3) 叠乘到最终 Alpha/预乘颜色上
+    // 额外寿命透明度乘数：按 lerp(lifeStep, 1.0, 0.3) 叠乘到最终 Alpha/预乘颜色上，仅对 RGB 叠乘原版世界光照保持预乘 Alpha 语义
     float lifeAlpha = lerp(lifeStep, 1.0, 0.3);
-    return input.Color * (mask * lifeAlpha);
+    float4 result = input.Color * (mask * lifeAlpha);
+    result.rgb *= SampleWorldLight(uWorldLightSampler, input.LightUV);
+    return result;
 }
 
 technique InstancedTech
