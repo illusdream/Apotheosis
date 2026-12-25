@@ -164,6 +164,12 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
             }
         }
 
+        internal SurfaceFormat GetEffectiveHdrFormat(GraphicsDevice gd)
+        {
+            EnsureHdrFormatProbed(gd);
+            return _effectiveHdrFormat;
+        }
+
         internal void Unload()
         {
             lock (_lock)

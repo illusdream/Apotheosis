@@ -26,7 +26,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
             public int IntValue;
             public Vector4 Numeric;   // 存 Float / Vector2 / Vector3 / Vector4（零装箱）
             public Matrix MatrixValue;
-            public object? RefValue;  // 存 Texture / PersistentRenderTarget / float[] / Vector2[] / Vector3[] / Vector4[] / Matrix[]
+            public object? RefValue;  // 存 Texture / PersistentRenderTarget / PooledFrameRenderTarget / float[] / Vector2[] / Vector3[] / Vector4[] / Matrix[]
         }
 
         private readonly int _lockOrder = Interlocked.Increment(ref _nextLockOrder);
@@ -299,6 +299,19 @@ namespace Apotheosis.Runtime.Rendering.Materials
             return this;
         }
 
+        /// <summary>绑定命名帧通道到指定槽位，绘制时自动解析当帧租借的底层纹理。</summary>
+        public ManagedMaterial SetTexture(int slot, PooledFrameRenderTarget? channel)
+        {
+            lock (_paramLock)
+            {
+                // Texture / PersistentRenderTarget / PooledFrameRenderTarget 共用 RefValue 单槽，覆写天然互斥清空旧引用
+                ref ParamEntry entry = ref GetOrAddSlotLocked(slot);
+                entry.Kind = ShaderParamKind.Texture;
+                entry.RefValue = channel;
+            }
+            return this;
+        }
+
         /// <summary>绑定动态纹理图集到指定槽位，绘制时自动跟随图集底层持久 RT 重建。</summary>
         public ManagedMaterial SetTexture(int slot, DynamicTextureAtlas? atlas)
             => SetTexture(slot, atlas?.Target);
@@ -536,11 +549,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
                 int index = FindSlotLocked(slot);
                 if (index >= 0 && _params[index].Kind == ShaderParamKind.Texture)
                 {
-                    object? refValue = _params[index].RefValue;
-                    if (refValue is PersistentRenderTarget persistent)
-                        texture = !persistent.IsDisposed ? persistent.CurrentTexture : null;
-                    else
-                        texture = refValue as Texture;
+                    texture = ResolveTextureRef(_params[index].RefValue);
                     return true;
                 }
             }
@@ -659,12 +668,7 @@ namespace Apotheosis.Runtime.Rendering.Materials
                                 break;
                             case ShaderParamKind.Texture:
                             {
-                                Texture? tex;
-                                if (e.RefValue is PersistentRenderTarget persistent)
-                                    tex = !persistent.IsDisposed ? persistent.CurrentTexture : null;
-                                else
-                                    tex = e.RefValue as Texture;
-
+                                Texture? tex = ResolveTextureRef(e.RefValue);
                                 if (e.Slot == PrimaryTextureSlot && tex is not null)
                                     primaryTextureBound = true;
                                 shader.SetTexture(e.Slot, tex);
@@ -689,6 +693,16 @@ namespace Apotheosis.Runtime.Rendering.Materials
             }
 
             return shader.TryApply(in context, TechniqueIndex, PassIndex);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Texture? ResolveTextureRef(object? refValue)
+        {
+            if (refValue is PersistentRenderTarget persistent)
+                return !persistent.IsDisposed ? persistent.CurrentTexture : null;
+            if (refValue is PooledFrameRenderTarget channel)
+                return channel.CurrentTexture;
+            return refValue as Texture;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

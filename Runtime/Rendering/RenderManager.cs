@@ -66,6 +66,9 @@ namespace Apotheosis.Runtime.Rendering
         /// <summary>世界光照纹理采集与绑定模块。</summary>
         public static WorldLightMapModule LightMap { get; } = new();
 
+        /// <summary>法阵共享 HDR 复合渲染通道模块。</summary>
+        public static SigilChannelModule Sigil { get; } = new();
+
         /// <summary>当前帧渲染上下文快照。</summary>
         public static RenderFrameContext FrameContext => FrameContextRef;
 
@@ -130,6 +133,7 @@ namespace Apotheosis.Runtime.Rendering
 
             if (!Main.dedServ)
             {
+                Sigil.Initialize();
                 Main.RunOnMainThread(() =>
                 {
                     Shaders.EnsureMainThreadBound(Environment.CurrentManagedThreadId);
@@ -232,6 +236,7 @@ namespace Apotheosis.Runtime.Rendering
 
                 // 按依赖严格逆序卸载各渲染子模块（所有 GPU Buffer/RT 均安全派发到主线程释放）
                 PostProcess.Unload();
+                Sigil.Unload();
                 Instances.Unload();
                 PlayerLayers.Unload();
                 Commands.Unload();
@@ -339,9 +344,35 @@ namespace Apotheosis.Runtime.Rendering
             {
                 PostProcess.NotifyPreDrawViewEffects(Main.GameViewMatrix.Effects);
                 InvokePreDrawOffscreenSafe();
+                ExecuteSigilOffscreenSafe();
             }
             // PreDrawOffscreen 早于本帧 LightTiles，受光着色器此时使用上一帧光照图或纯白回退图
             FlushTimingSafe(RenderTiming.PreDrawOffscreen, invalidateAfter: true);
+        }
+
+        private static void ExecuteSigilOffscreenSafe()
+        {
+            GraphicsDevice? gd = Main.graphics?.GraphicsDevice;
+            if (gd is null || gd.IsDisposed)
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (_unloading)
+                    return;
+
+                Interlocked.Increment(ref _activePreDrawOffscreenCount);
+            }
+
+            try
+            {
+                if (!_unloading && !gd.IsDisposed)
+                    Sigil.ExecuteOffscreen(gd);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _activePreDrawOffscreenCount);
+            }
         }
 
         private static void InvokePreDrawOffscreenSafe()
