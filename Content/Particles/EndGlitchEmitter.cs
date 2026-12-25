@@ -29,6 +29,7 @@ namespace Apotheosis.Content.Particles
                 .AddModule(new InitPose2DModule(scale: new FloatRange(0.78f, 1.28f), randomRotation: false))
                 .AddModule(new InitEndGlitchRenderModule(target, size, startColor: new Vector4(1f, 1f, 1f, startAlpha)))
                 .AddModule(new InitColorOverLifeModule(endColor: new Vector4(1f, 1f, 1f, endAlpha), ease: EaseType.InCubic))
+                .AddModule(new InitLightModule(color: new Vector3(0.96f, 0.06f, 0.10f), intensity: 0.65f, fadeOverLife: true, fadeEase: EaseType.InCubic))
                 .Bake();
         }
     }

@@ -9,6 +9,7 @@ using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Materials;
 using Apotheosis.Runtime.Rendering.Targets;
+using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 using Terraria;
 
@@ -37,6 +38,8 @@ namespace Apotheosis.Content.Particles
 
         private const int MinPairedPearlCount = 5;
         private const int MaxPairedPearlCount = 6;
+        private static readonly Vector3 SlashLightColor = new(0.86f, 0.90f, 1.00f);
+        private static readonly Vector3 PearlLightColor = new(0.83f, 0.82f, 0.94f);
 
         private static readonly byte[] WarpMixShapes = InitARealmPearlRenderModule.BuildAllowedShapeArray(ARealmGeomShapeMask.DefaultWarpMix);
 
@@ -45,6 +48,7 @@ namespace Apotheosis.Content.Particles
             .With<ParticlePose2D>()
             .With<ParticleRenderBase>()
             .With<PhaseWarpRenderData>()
+            .With<ParticleLight>()
             .Bake();
 
         private static readonly ParticleTemplate PearlTemplate = ParticleTemplate.Create("PhaseWarpPearlCell")
@@ -54,6 +58,7 @@ namespace Apotheosis.Content.Particles
             .With<ParticleCellularStep>()
             .With<ParticleRenderBase>()
             .With<ARealmPearlRenderData>()
+            .With<ParticleLight>()
             .Bake();
 
         /// <summary>折跃起点空间切口 + 吸入细胞珠光微粒调试预览预设（面板名：<c>PhaseWarp_Departure</c>）。</summary>
@@ -84,7 +89,8 @@ namespace Apotheosis.Content.Particles
                 .AddModule(new InitLifeModule(safeLife))
                 .AddModule(new SpawnShapeModule(EmitterShape.Point()))
                 .AddModule(new InitPose2DModule(scale: new FloatRange(safeScale), randomRotation: false, inheritOriginRotation: true))
-                .AddModule(new InitPhaseWarpRenderModule(target, size, flowDir, startColor));
+                .AddModule(new InitPhaseWarpRenderModule(target, size, flowDir, startColor))
+                .AddModule(new InitLightModule(color: SlashLightColor, intensity: 0.95f, fadeOverLife: true, fadeEase: EaseType.OutQuad));
 
             if (emitPairedPearls)
             {
@@ -125,6 +131,7 @@ namespace Apotheosis.Content.Particles
                 .AddModule(new InitDragModule(linearDrag: drag))
                 .AddModule(new InitCellularStepModule(rule, cellSize, stepInterval, stayChance, enableDiscreteStepFade: true))
                 .AddModule(new InitARealmPearlRenderModule(target, DefaultPearlBaseSize, shapeMask, squareDiamondChance: 0.50f))
+                .AddModule(new InitLightModule(color: PearlLightColor, intensity: 0.42f, fadeOverLife: true, fadeEase: EaseType.Bell))
                 .Bake();
         }
 
@@ -193,12 +200,14 @@ namespace Apotheosis.Content.Particles
                 Span<ParticlePose2D> poses = batch.GetSpan<ParticlePose2D>();
                 Span<ParticleRenderBase> renders = batch.GetSpan<ParticleRenderBase>();
                 Span<PhaseWarpRenderData> warps = batch.GetSpan<PhaseWarpRenderData>();
+                Span<ParticleLight> lights = batch.GetSpan<ParticleLight>();
 
                 lives[0] = new ParticleLife(DurationSeconds);
                 spatials[0] = new ParticleSpatial(new Vector3(worldPos, 0f));
                 poses[0] = new ParticlePose2D(rotation, 0f, slashScale);
                 renders[0] = new ParticleRenderBase(targetHandle, MaterialHandle.Invalid, DefaultBaseSize, Vector4.One);
                 warps[0] = new PhaseWarpRenderData(rng.NextFloat(), flowDir);
+                lights[0] = new ParticleLight(SlashLightColor, intensity: 0.95f, fadeOverLife: true, fadeEase: EaseType.OutQuad);
             });
         }
 
@@ -222,6 +231,7 @@ namespace Apotheosis.Content.Particles
                 Span<ParticleCellularStep> steps = batch.GetSpan<ParticleCellularStep>();
                 Span<ParticleRenderBase> renders = batch.GetSpan<ParticleRenderBase>();
                 Span<ARealmPearlRenderData> pearls = batch.GetSpan<ARealmPearlRenderData>();
+                Span<ParticleLight> lights = batch.GetSpan<ParticleLight>();
 
                 const byte pairedStepInterval = 3;
                 const float stepPeriod = pairedStepInterval / 60f;
@@ -284,6 +294,7 @@ namespace Apotheosis.Content.Particles
                         enableDiscreteStepFade: true, initialDir: (byte)(cellSeed & 3u), rngState: cellSeed, initialAccumulator: rng.NextFloat() * stepPeriod);
                     renders[i] = new ParticleRenderBase(targetHandle, MaterialHandle.Invalid, DefaultPearlBaseSize, Vector4.One);
                     pearls[i] = new ARealmPearlRenderData(rng.NextFloat(), shape, brightness: 1f);
+                    lights[i] = new ParticleLight(PearlLightColor, intensity: 0.42f, fadeOverLife: true, fadeEase: EaseType.Bell);
                 }
             });
         }

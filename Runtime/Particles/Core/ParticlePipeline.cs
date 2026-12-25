@@ -16,6 +16,7 @@ namespace Apotheosis.Runtime.Particles.Core
         private readonly object _registerLock = new();
         private IParticleSimSystem[] _simSystems;
         private IParticleRenderSystem[] _renderSystems;
+        private readonly ParticleLightCollector _lightCollector = new();
 
         public ParticlePipeline()
         {
@@ -158,6 +159,9 @@ namespace Apotheosis.Runtime.Particles.Core
                 ExceptionDispatchInfo.Capture(firstException).Throw();
         }
 
+        public void PackLightSnapshot(ParticleStoreSlot globalSlot, ReadOnlySpan<ParticleInstance> activeInstances, in LightTileBounds lightBounds)
+            => _lightCollector.PackSnapshot(globalSlot, activeInstances, in lightBounds);
+
         /// <summary>在主线程初始化全部已注册渲染系统的贴图与受保护材质资源。</summary>
         public void InitializeRenderSystemsOnMainThread()
         {
@@ -181,10 +185,21 @@ namespace Apotheosis.Runtime.Particles.Core
                 renders[r].SubmitOnMainThread();
         }
 
+        public void SubmitLightsOnMainThread() => _lightCollector.SubmitOnMainThread();
+
         public void ResetWorldBuffers()
         {
             IParticleRenderSystem[] renders = Volatile.Read(ref _renderSystems);
             Exception? firstException = null;
+
+            try
+            {
+                _lightCollector.PublishClearedSnapshot();
+            }
+            catch (Exception ex)
+            {
+                firstException ??= ex;
+            }
 
             for (int r = 0; r < renders.Length; r++)
             {
@@ -204,6 +219,14 @@ namespace Apotheosis.Runtime.Particles.Core
 
         public void DisposeResources()
         {
+            try
+            {
+                _lightCollector.Dispose();
+            }
+            catch
+            {
+            }
+
             IParticleRenderSystem[] renders = Volatile.Read(ref _renderSystems);
             for (int r = 0; r < renders.Length; r++)
             {

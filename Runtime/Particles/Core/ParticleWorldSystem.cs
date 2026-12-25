@@ -3,6 +3,7 @@
 using System;
 using System.Threading;
 using Apotheosis.Runtime.Rendering;
+using Microsoft.Xna.Framework;
 using Terraria;
 using Terraria.ModLoader;
 
@@ -12,6 +13,7 @@ namespace Apotheosis.Runtime.Particles.Core
     public sealed class ParticleWorldSystem : ModSystem
     {
         private const float FixedLogicDeltaSeconds = 1f / 60f;
+        private const int LightViewportPaddingTiles = 24;
 
         private static readonly object _lifecycleLock = new();
         private static volatile bool _unloading;
@@ -106,7 +108,11 @@ namespace Apotheosis.Runtime.Particles.Core
 
             try
             {
-                rt.TickFromMainThread(FixedLogicDeltaSeconds, Main.gamePaused, Main.gameMenu);
+                if (!Main.gamePaused && !Main.gameMenu)
+                    rt.SubmitLightsOnMainThread();
+
+                LightTileBounds lightBounds = CaptureLightTileBoundsOnMainThread(Main.gameMenu);
+                rt.TickFromMainThread(FixedLogicDeltaSeconds, Main.gamePaused, Main.gameMenu, in lightBounds);
             }
             finally
             {
@@ -154,6 +160,35 @@ namespace Apotheosis.Runtime.Particles.Core
 
             // 锁外等待工作线程退出并释放资源，避免持锁 Join 引发潜在死锁
             toShutdown?.ShutdownAndWait();
+        }
+
+        private static LightTileBounds CaptureLightTileBoundsOnMainThread(bool isGameMenu)
+        {
+            if (isGameMenu || Main.dedServ)
+                return default;
+
+            int maxTilesX = Main.maxTilesX;
+            int maxTilesY = Main.maxTilesY;
+            if (maxTilesX <= 0 || maxTilesY <= 0)
+                return default;
+
+            Vector2 viewPos = Main.Camera.ScaledPosition;
+            Vector2 viewSize = Main.Camera.ScaledSize;
+            if (!float.IsFinite(viewPos.X) || !float.IsFinite(viewPos.Y)
+                || !float.IsFinite(viewSize.X) || !float.IsFinite(viewSize.Y)
+                || !(viewSize.X > 0f) || !(viewSize.Y > 0f))
+            {
+                return default;
+            }
+
+            const float invTileSize = 1f / 16f;
+            int minX = Math.Clamp((int)MathF.Floor(viewPos.X * invTileSize) - LightViewportPaddingTiles, 0, maxTilesX);
+            int minY = Math.Clamp((int)MathF.Floor(viewPos.Y * invTileSize) - LightViewportPaddingTiles, 0, maxTilesY);
+            int maxX = Math.Clamp((int)MathF.Ceiling((viewPos.X + viewSize.X) * invTileSize) + LightViewportPaddingTiles, 0, maxTilesX);
+            int maxY = Math.Clamp((int)MathF.Ceiling((viewPos.Y + viewSize.Y) * invTileSize) + LightViewportPaddingTiles, 0, maxTilesY);
+            int width = maxX - minX;
+            int height = maxY - minY;
+            return width > 0 && height > 0 ? new LightTileBounds(minX, minY, width, height) : default;
         }
 
         private static void OnPreDrawSubmit()

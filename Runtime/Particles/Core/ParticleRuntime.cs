@@ -49,8 +49,14 @@ namespace Apotheosis.Runtime.Particles.Core
         /// <summary>在工作线程中打包最新渲染数据并发布至三缓冲。</summary>
         void PackRenderSnapshot(ParticleStoreSlot globalSlot, ReadOnlySpan<ParticleInstance> activeInstances);
 
+        /// <summary>在工作线程中聚合世界光源并发布至三缓冲。</summary>
+        void PackLightSnapshot(ParticleStoreSlot globalSlot, ReadOnlySpan<ParticleInstance> activeInstances, in LightTileBounds lightBounds);
+
         /// <summary>在主线程渲染前从三缓冲读取最新快照并向 <c>RenderManager.Commands</c> 提交命令。</summary>
         void SubmitOnMainThread();
+
+        /// <summary>在主线程逻辑帧末从三缓冲读取最新光源快照并注入原版光照引擎。</summary>
+        void SubmitLightsOnMainThread();
 
         /// <summary>在工作线程清空世界数据时向三缓冲发布空快照（严禁触碰主线程正在绘制的 <c>Reading</c> 槽）。</summary>
         void ResetWorldBuffers();
@@ -164,6 +170,7 @@ namespace Apotheosis.Runtime.Particles.Core
             public bool IsWorldPaused;
             public bool IsGameMenu;
             public bool HasPendingTick;
+            public LightTileBounds LightBounds;
             public ValueBuffer<OriginUpdateItem> OriginUpdates = new(32, 32);
         }
 
@@ -810,7 +817,7 @@ namespace Apotheosis.Runtime.Particles.Core
         }
 
         /// <summary>主线程每逻辑帧采集活跃原点快照并唤醒工作线程推进一帧。</summary>
-        public void TickFromMainThread(float deltaTime, bool isWorldPaused, bool isGameMenu)
+        public void TickFromMainThread(float deltaTime, bool isWorldPaused, bool isGameMenu, in LightTileBounds lightBounds = default)
         {
             if (!_started || _stopRequested || _disposed)
                 return;
@@ -823,6 +830,7 @@ namespace Apotheosis.Runtime.Particles.Core
             _stagingPacket.IsWorldPaused = isWorldPaused;
             _stagingPacket.IsGameMenu = isGameMenu;
             _stagingPacket.HasPendingTick = true;
+            _stagingPacket.LightBounds = lightBounds;
             _stagingPacket.OriginUpdates.Clear(clearReferences: false);
             _customSampleScratch.Clear(clearReferences: true);
 
@@ -896,6 +904,19 @@ namespace Apotheosis.Runtime.Particles.Core
                 return;
 
             _pipeline?.SubmitOnMainThread();
+        }
+
+        /// <summary>主线程逻辑帧末入口：委托已注册管线无等待读取光源三缓冲并批量注入原版光照引擎。</summary>
+        public void SubmitLightsOnMainThread()
+        {
+            if (!_started || _stopRequested || _disposed)
+                return;
+
+#if DEBUG
+            ParticleWorldSystem.AssertMainThread("ParticleRuntime.SubmitLightsOnMainThread");
+#endif
+
+            _pipeline?.SubmitLightsOnMainThread();
         }
 
         /// <summary>世界卸载同步栅栏：等待工作线程安全清空全局存储与全部世界域子系统（可从后台线程调用）。</summary>
@@ -1125,7 +1146,24 @@ namespace Apotheosis.Runtime.Particles.Core
                 ReapFinishedInstances();
 
                 instancesSpan = CollectionsMarshal.AsSpan(_activeInstances);
-                pipeline.PackRenderSnapshot(_globalWorldSlot, instancesSpan);
+                // 渲染与光源快照彼此独立隔离：任一阶段异常记录后绝不阻断另一阶段发布
+                try
+                {
+                    pipeline.PackRenderSnapshot(_globalWorldSlot, instancesSpan);
+                }
+                catch (Exception ex)
+                {
+                    LogWorkerException("PackRenderSnapshot", ex);
+                }
+
+                try
+                {
+                    pipeline.PackLightSnapshot(_globalWorldSlot, instancesSpan, in _workerPacket.LightBounds);
+                }
+                catch (Exception ex)
+                {
+                    LogWorkerException("PackLightSnapshot", ex);
+                }
             }
             else
             {
@@ -1729,6 +1767,7 @@ namespace Apotheosis.Runtime.Particles.Core
             lock (_framePacketLock)
             {
                 _submittedPacket.HasPendingTick = false;
+                _submittedPacket.LightBounds = default;
                 _submittedPacket.OriginUpdates.Clear(clearReferences: false);
             }
 
@@ -1745,14 +1784,28 @@ namespace Apotheosis.Runtime.Particles.Core
             PlaybackAllCommandBuffers();
             ReapFinishedInstances();
 
-            // 3. 通知管线仅清空 Write 槽并发布（或重打包残留 Ui 实例），绝不触碰主线程正在绘制的 Reading 槽
+            // 3. 通知管线仅清空 Write 槽并发布（或重打包残留 Ui 实例并强制发布空世界光源快照），绝不触碰主线程正在消费的 Reading 槽
             IParticleRuntimePipeline? pipeline = _pipeline;
             if (pipeline is not null)
             {
                 if (_activeInstances.Count > 0)
-                    pipeline.PackRenderSnapshot(_globalWorldSlot, CollectionsMarshal.AsSpan(_activeInstances));
+                {
+                    try
+                    {
+                        pipeline.PackRenderSnapshot(_globalWorldSlot, CollectionsMarshal.AsSpan(_activeInstances));
+                    }
+                    catch (Exception ex)
+                    {
+                        LogWorkerException("WorldResetPackRender", ex);
+                    }
+
+                    LightTileBounds emptyBounds = default;
+                    pipeline.PackLightSnapshot(_globalWorldSlot, ReadOnlySpan<ParticleInstance>.Empty, in emptyBounds);
+                }
                 else
+                {
                     pipeline.ResetWorldBuffers();
+                }
             }
 
             _lastStepMs = 0.0;
