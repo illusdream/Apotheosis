@@ -49,7 +49,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                         continue;
 
                     ref ParticleSpatial sp = ref spatials[i];
-                    float cell = st.CellSize > 0.25f ? st.CellSize : 2f;
+                    float cell = st.CellSize > 0.25f ? st.CellSize : 1f;
                     int executed = 0;
 
                     while (st.StepAccumulator >= period && executed < MaxStepsPerTick)

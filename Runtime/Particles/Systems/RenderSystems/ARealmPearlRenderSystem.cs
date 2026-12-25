@@ -102,7 +102,7 @@ namespace Apotheosis.Runtime.Particles.Systems
             mat.Sampler1 = SamplerState.LinearWrap;
             mat.SetTexture(Particles_ARealmPearlParticleShader.Slot_uImage0, atlasTex);
             mat.SetTexture(Particles_ARealmPearlParticleShader.Slot_uImage1, lutTex);
-            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uWorldPixelSize, 2f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uWorldPixelSize, 1f);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uColorGridSize, 48f);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uTintRatio, 0.72f);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uWhiteCore, 0.68f);

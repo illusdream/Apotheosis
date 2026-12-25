@@ -63,10 +63,10 @@ namespace Apotheosis.Content.Particles
         public static readonly ParticleEmitter Arrival = Create(name: "PhaseWarp_Arrival", flowDir: ArrivalFlowDir);
 
         /// <summary>A 界通用几何珠光微粒 8 向康威/Noita 细胞步进独立调试预设（面板名：<c>ARealmPearl_Random8</c>）。</summary>
-        public static readonly ParticleEmitter ARealmPearlRandom8 = CreateARealmPearlPreset("ARealmPearl_Random8", CellularStepRule.RandomWalk8, cellSize: 2f, stepInterval: 2, stayChance: 0.20f);
+        public static readonly ParticleEmitter ARealmPearlRandom8 = CreateARealmPearlPreset("ARealmPearl_Random8", CellularStepRule.RandomWalk8, cellSize: 1f, stepInterval: 2, stayChance: 0.20f);
 
         /// <summary>A 界通用几何珠光微粒 4 向正交 90° 折线细胞步进独立调试预设（面板名：<c>ARealmPearl_Ortho90</c>）。</summary>
-        public static readonly ParticleEmitter ARealmPearlOrtho90 = CreateARealmPearlPreset("ARealmPearl_Ortho90", CellularStepRule.OrthogonalTurn90, cellSize: 2f, stepInterval: 2, stayChance: 0.15f);
+        public static readonly ParticleEmitter ARealmPearlOrtho90 = CreateARealmPearlPreset("ARealmPearl_Ortho90", CellularStepRule.OrthogonalTurn90, cellSize: 1f, stepInterval: 2, stayChance: 0.15f);
 
         /// <summary>按可调参数构建一个已烘焙的相位折跃空间切口发射器蓝图（默认成对附带 5~6 颗细胞珠光微粒，兼容工作台预览）。</summary>
         public static ParticleEmitter Create(string name = "PhaseWarp_Arrival", float flowDir = ArrivalFlowDir,
@@ -109,7 +109,7 @@ namespace Apotheosis.Content.Particles
         }
 
         /// <summary>构建独立可调的 A 界通用几何珠光细胞微粒发射器蓝图（支持 8 向随机游走或 4 向正交 90° 折线规则）。</summary>
-        public static ParticleEmitter CreateARealmPearlPreset(string name, CellularStepRule rule, float cellSize = 2f, byte stepInterval = 2,
+        public static ParticleEmitter CreateARealmPearlPreset(string name, CellularStepRule rule, float cellSize = 1f, byte stepInterval = 2,
             float stayChance = 0.20f, ARealmGeomShapeMask shapeMask = ARealmGeomShapeMask.All, BuiltInRenderTarget target = BuiltInRenderTarget.AfterDust)
         {
             float speedMin = rule == CellularStepRule.OrthogonalTurn90 ? 14f : 18f;
@@ -280,7 +280,7 @@ namespace Apotheosis.Content.Particles
                     spatials[i] = new ParticleSpatial(new Vector3(spawnPos, 0f), new Vector3(velocity, 0f));
                     poses[i] = new ParticlePose2D(particleRot, 0f, particleScale);
                     drags[i] = new ParticleDrag(linearDrag: linearDrag, angularDrag: 0f);
-                    steps[i] = new ParticleCellularStep(CellularStepRule.RandomWalk8, cellSize: 2f, stepInterval: pairedStepInterval, stayChance: 0.25f,
+                    steps[i] = new ParticleCellularStep(CellularStepRule.RandomWalk8, cellSize: 1f, stepInterval: pairedStepInterval, stayChance: 0.25f,
                         enableDiscreteStepFade: true, initialDir: (byte)(cellSeed & 3u), rngState: cellSeed, initialAccumulator: rng.NextFloat() * stepPeriod);
                     renders[i] = new ParticleRenderBase(targetHandle, MaterialHandle.Invalid, DefaultPearlBaseSize, Vector4.One);
                     pearls[i] = new ARealmPearlRenderData(rng.NextFloat(), shape, brightness: 1f);

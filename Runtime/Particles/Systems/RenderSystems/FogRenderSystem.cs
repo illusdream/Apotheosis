@@ -38,10 +38,10 @@ namespace Apotheosis.Runtime.Particles.Systems
 
             if (RenderManager.Materials.TryGet(handle, out ManagedMaterial? mat))
             {
-                // 世界像素粒度 4px 放大像素块观感；LinearClamp 采样源贴图可在旋转时抑制像素闪烁且保持横平竖直硬边缘
+                // 世界像素粒度 2px 贴合泰拉 2x2 像素块感；LinearClamp 采样源贴图可在旋转时抑制像素闪烁且保持横平竖直硬边缘
                 mat.PrimaryTextureSlot = Particles_FogParticleShader.Slot_uImage0;
                 mat.SetTexture(Particles_FogParticleShader.Slot_uImage0, tex);
-                mat.SetFloat(Particles_FogParticleShader.Slot_uWorldPixelSize, 4f);
+                mat.SetFloat(Particles_FogParticleShader.Slot_uWorldPixelSize, 2f);
                 mat.SetFloat(Particles_FogParticleShader.Slot_uPosterizeSteps, 5f);
                 mat.SetFloat(Particles_FogParticleShader.Slot_uAlphaGain, 1.9f);
                 mat.SetFloat(Particles_FogParticleShader.Slot_uRadialFadeStart, 0.60f);

@@ -1,6 +1,6 @@
 float4x4 uTransformMatrix;
 
-// A 界通用几何珠光微粒（2x2 软边 SDF 图集 + 共享珠光 LUT + 世界网格 3主1副 四角双色珠光 + 2px 像素对齐 + 双 Pass）
+// A 界通用几何珠光微粒（2x2 软边 SDF 图集 + 共享珠光 LUT + 世界网格 3主1副 四角双色珠光 + 1px 像素对齐 + 双 Pass）
 float uWorldPixelSize;
 float uColorGridSize;
 float uTintRatio;
@@ -42,7 +42,7 @@ struct VSOutput
     float4 Position    : POSITION0;
     float4 Color       : COLOR0;    // rgb 含亮度/闪烁倍率，a 含生命周期淡入淡出
     float4 UvWorld     : TEXCOORD0; // [xy=单格 cellUv(0..1), zw=世界坐标 XY]
-    float4 InvAxes     : TEXCOORD1; // [xy=invU, zw=invV] 用于无分支 2px 世界像素对齐
+    float4 InvAxes     : TEXCOORD1; // [xy=invU, zw=invV] 用于无分支 1px 世界像素对齐
     float4 CenterAtlas : TEXCOORD2; // [xy=面片中心世界坐标, zw=2x2 图集单格起点(0 或 0.5)]
     float4 ColorLut    : TEXCOORD3; // [x=primaryT, y=secondaryT, z=副色角cx(0/1), w=副色角cy(0/1)]
 };
@@ -63,7 +63,7 @@ VSOutput VS_Instanced(VSInstancedInput input)
     float worldZ = dot(localPos, input.TransformCol2);
     float2 worldXY = centerWorld + input.Position.x * uAxis + input.Position.y * vAxis;
 
-    // 预计算 2D 基向量逆矩阵对偶轴，供 PS 做无分支 2px 世界像素对齐
+    // 预计算 2D 基向量逆矩阵对偶轴，供 PS 做无分支 1px 世界像素对齐
     float det = uAxis.x * vAxis.y - uAxis.y * vAxis.x;
     float safeDet = abs(det) > 1e-5 ? det : (det < 0.0 ? -1e-5 : 1e-5);
     float invDet = 1.0 / safeDet;
@@ -104,7 +104,7 @@ VSOutput VS_Instanced(VSInstancedInput input)
 
 void EvaluatePearlParticle(VSOutput input, out float mask, out float whiteBlend, out float3 softPearl, out float3 finalPearl, out float3 coolWhite)
 {
-    // 1. 无分支 2px 世界像素对齐（中心差值法）
+    // 1. 无分支 1px 世界像素对齐（中心差值法）
     float useSnap = step(0.25, uWorldPixelSize);
     float safePx = max(uWorldPixelSize, 0.25);
     float2 snappedWorld = (floor(input.UvWorld.zw / safePx) + 0.5) * safePx;

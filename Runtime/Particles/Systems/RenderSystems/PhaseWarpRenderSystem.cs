@@ -27,10 +27,11 @@ namespace Apotheosis.Runtime.Particles.Systems
             if (Main.dedServ || RenderManager.IsUnloading || _baseMaterial.IsValid)
                 return;
 
-            // 同步加载原版光之驱逐弹幕序列帧（Projectile_974）、四方连续无缝 FBM 噪声图与 A 界共享珠光 LUT
+            // 同步加载原版光之驱逐弹幕序列帧（Projectile_974）、四方连续无缝 FBM 噪声图、A 界共享珠光 LUT 与 4x4 双向斜排半调阈值图
             Texture2D? slashTex = LoadTextureSync(VanillaAssets.Vfx.LightsBaneSlash);
             Texture2D? noiseTex = LoadTextureSync(Assets.Texture.Noise.SeamlessFbmNoise);
             Texture2D? lutTex = LoadTextureSync(Assets.Texture.Lut.ARealmPearlescentLut);
+            Texture2D? halftoneTex = LoadTextureSync(Assets.Texture.Halftone.Halftone_BiDirDiagBayer_4x4);
 
             // 成对创建 MainPass(Additive) 与 BloomPass(Additive)，由本系统零拷贝同步提交
             MaterialHandle baseHandle = RenderManager.Materials.CreateProtected(Assets.Shaders.Particles.PhaseWarpParticle,
@@ -43,8 +44,8 @@ namespace Apotheosis.Runtime.Particles.Systems
                 Particles_PhaseWarpParticleShader.Technique_InstancedTech, Particles_PhaseWarpParticleShader.Pass_InstancedTech_BloomPass,
                 BlendState.Additive, DepthStencilState.None, RasterizerState.CullNone, SamplerState.LinearClamp, fallbackToMagicPixel: false);
 
-            ApplyPhaseWarpParams(baseHandle, slashTex, noiseTex, lutTex);
-            ApplyPhaseWarpParams(bloomHandle, slashTex, noiseTex, lutTex);
+            ApplyPhaseWarpParams(baseHandle, slashTex, noiseTex, lutTex, halftoneTex);
+            ApplyPhaseWarpParams(bloomHandle, slashTex, noiseTex, lutTex, halftoneTex);
 
             _baseMaterial = baseHandle;
             _bloomMaterial = bloomHandle;
@@ -94,20 +95,22 @@ namespace Apotheosis.Runtime.Particles.Systems
             _bloomMaterial = MaterialHandle.Invalid;
         }
 
-        private static void ApplyPhaseWarpParams(MaterialHandle handle, Texture2D? slashTex, Texture2D? noiseTex, Texture2D? lutTex)
+        private static void ApplyPhaseWarpParams(MaterialHandle handle, Texture2D? slashTex, Texture2D? noiseTex, Texture2D? lutTex, Texture2D? halftoneTex)
         {
             if (!RenderManager.Materials.TryGet(handle, out ManagedMaterial? mat))
                 return;
 
-            // 两 Pass 严格连续绑定 s0=Projectile_974 (LinearClamp), s1=SeamlessFbmNoise (LinearWrap), s2=ARealmPearlescentLut (LinearWrap)
+            // 严格连续绑定 s0=Projectile_974 (LinearClamp), s1=SeamlessFbmNoise (LinearWrap), s2=ARealmPearlescentLut (LinearWrap), s3=Halftone_BiDirDiagBayer_4x4 (PointWrap)
             mat.PrimaryTextureSlot = Particles_PhaseWarpParticleShader.Slot_uImage0;
             mat.Sampler0 = SamplerState.LinearClamp;
             mat.Sampler1 = SamplerState.LinearWrap;
             mat.Sampler2 = SamplerState.LinearWrap;
+            mat.Sampler3 = SamplerState.PointWrap;
             mat.SetTexture(Particles_PhaseWarpParticleShader.Slot_uImage0, slashTex);
             mat.SetTexture(Particles_PhaseWarpParticleShader.Slot_uImage1, noiseTex);
             mat.SetTexture(Particles_PhaseWarpParticleShader.Slot_uImage2, lutTex);
-            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uWorldPixelSize, 2f);
+            mat.SetTexture(Particles_PhaseWarpParticleShader.Slot_uImage3, halftoneTex);
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uWorldPixelSize, 1f);
             mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uWhiteCore, 0.28f);
             mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uIridWeight, 1.60f);
             mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uBloomIntensity, 1.35f);
@@ -122,6 +125,13 @@ namespace Apotheosis.Runtime.Particles.Systems
             mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uDissolveNoiseWeight, 0.68f);
             mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uTotalAtlasFrames, 13f);
             mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uAnimFrameCount, 6f);
+            // BiDirDiagBayer 4x4 公共半调参数（[0, 0.50]^2 保主体 100% 实心，外缘软调制 Floor=0.45）
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uHalftoneInvSize, 0.25f);
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uHalftoneLumaWeight, 0.70f);
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uHalftoneAlphaWeight, 0.30f);
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uHalftoneRangeMin, 0.0f);
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uHalftoneRangeMax, 0.50f);
+            mat.SetFloat(Particles_PhaseWarpParticleShader.Slot_uHalftoneFloor, 0.45f);
         }
 
         private static Texture2D? LoadTextureSync(Asset<Texture2D> asset)

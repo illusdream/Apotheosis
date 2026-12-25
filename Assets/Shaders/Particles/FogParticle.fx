@@ -113,29 +113,23 @@ VSOutput VS_Instanced(VSInstancedInput input)
 
 float4 PS_Fog(VSOutput input) : COLOR0
 {
-    // 1. 世界空间像素对齐（中心差值法）：直接量化世界坐标到纯平网格中心再反算局部 UV，
-    // 彻底杜绝依赖 frac 偏移抵消产生的周期锯齿网格
-    float2 localUv = input.UvWorld.xy;
-    if (uWorldPixelSize > 0.25)
-    {
-        float2 snappedWorld = (floor(input.UvWorld.zw / uWorldPixelSize) + 0.5) * uWorldPixelSize;
-        float2 relWorld = snappedWorld - input.Center;
-        localUv = float2(dot(relWorld, input.InvAxes.xy), dot(relWorld, input.InvAxes.zw)) + 0.5;
-    }
+    // 1. 无分支世界空间像素对齐（中心差值法）：规避 SM 3.0 preshader 下 if (uWorldPixelSize > 0.25) 失效，
+    // 量化世界坐标到纯平网格中心再反算局部 UV，杜绝依赖 frac 偏移抵消产生的周期锯齿网格
+    float useSnap = step(0.25, uWorldPixelSize);
+    float safePx = max(uWorldPixelSize, 0.25);
+    float2 snappedWorld = (floor(input.UvWorld.zw / safePx) + 0.5) * safePx;
+    float2 relWorld = snappedWorld - input.Center;
+    float2 snappedUv = float2(dot(relWorld, input.InvAxes.xy), dot(relWorld, input.InvAxes.zw)) + 0.5;
+    float2 localUv = lerp(input.UvWorld.xy, snappedUv, useSnap);
 
-    if (localUv.x <= 0.0 || localUv.x >= 1.0 || localUv.y <= 0.0 || localUv.y >= 1.0)
-    {
-        clip(-1.0);
-    }
+    float inBounds = step(0.0, localUv.x) * step(localUv.x, 1.0) * step(0.0, localUv.y) * step(localUv.y, 1.0);
+    clip(inBounds - 0.5);
 
     // 2. 径向软边遮罩（基于未扭曲 localUv 计算，保证扭曲绝不会把浓雾拉到面片边界产生硬切边）
     float2 centered = localUv - 0.5;
     float radialDist = length(centered) * 2.0;
     float radialMask = 1.0 - smoothstep(uRadialFadeStart, 1.0, radialDist);
-    if (radialMask <= 0.001)
-    {
-        clip(-1.0);
-    }
+    clip(radialMask - 0.001);
 
     // 3. 解析形态帧号、异或种子、Life 与局部速度，生成基于 Seed + 速度平流的 FBM UV 扭曲偏移
     float frameIndex = floor(clamp(input.FogData.x, 0.0, 3.999));
@@ -200,11 +194,10 @@ float4 PS_Fog(VSOutput input) : COLOR0
     float tailFade = 1.0 - smoothstep(0.90, 1.0, lifeStep);
     float mask = finalDissolve * density * fadeIn * tailFade;
 
-    // 7. 色阶量化 (Posterize)
-    if (uPosterizeSteps > 0.5)
-    {
-        mask = floor(mask * uPosterizeSteps + 0.5) / uPosterizeSteps;
-    }
+    // 7. 无分支色阶量化 (Posterize)
+    float usePosterize = step(0.5, uPosterizeSteps);
+    float safeSteps = max(uPosterizeSteps, 1.0);
+    mask = lerp(mask, floor(mask * safeSteps + 0.5) / safeSteps, usePosterize);
 
     clip(mask - 0.001);
     // 额外寿命透明度乘数：按 lerp(lifeStep, 1.0, 0.3) 叠乘到最终 Alpha/预乘颜色上

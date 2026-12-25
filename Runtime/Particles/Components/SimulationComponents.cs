@@ -377,7 +377,7 @@ namespace Apotheosis.Runtime.Particles.Components
         /// <summary>细胞步进规则（8 向随机游走或 4 向正交 90° 折线）。</summary>
         public CellularStepRule Rule;
 
-        /// <summary>单步晶格边长（像素，默认 <c>2.0</c>，跳步后自动对齐该晶格）。</summary>
+        /// <summary>单步晶格边长（像素，默认 <c>1.0</c>，跳步后自动对齐该晶格）。</summary>
         public float CellSize;
 
         /// <summary>步进帧间隔（以 60Hz 计，默认 <c>2</c> 帧）。</summary>
@@ -404,11 +404,11 @@ namespace Apotheosis.Runtime.Particles.Components
         // 记录首次执行离散缩阶前的基准缩放，避免反复累乘坍缩
         internal Vector2 BaseScale;
 
-        public ParticleCellularStep(CellularStepRule rule, float cellSize = 2f, byte stepInterval = 2, float stayChance = 0.20f,
+        public ParticleCellularStep(CellularStepRule rule, float cellSize = 1f, byte stepInterval = 2, float stayChance = 0.20f,
             bool enableDiscreteStepFade = true, byte initialDir = 0, uint rngState = 1u, float initialAccumulator = 0f)
         {
             Rule = rule;
-            CellSize = cellSize > 0.25f ? cellSize : 2f;
+            CellSize = cellSize > 0.25f ? cellSize : 1f;
             StepInterval = stepInterval > 0 ? stepInterval : (byte)1;
             StayChance = System.Math.Clamp(stayChance, 0f, 1f);
             EnableDiscreteStepFade = enableDiscreteStepFade;

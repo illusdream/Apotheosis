@@ -1,6 +1,6 @@
 float4x4 uTransformMatrix;
 
-// A 界小范围相位折跃「空间切口」特效（单切口双 Pass：光之驱逐序列帧 + 定长缩宽 + 中心静止圆/外侧零 atan2 放射 FBM + 两侧向中心随机消融）
+// A 界小范围相位折跃「空间切口」特效（单切口双 Pass：光之驱逐序列帧 + 1px 世界像素对齐 + BiDirDiagBayer 4x4 公共半调 + 两侧向中心随机消融）
 float uWorldPixelSize;
 float uWhiteCore;
 float uIridWeight;
@@ -17,6 +17,16 @@ float uDissolveNoiseWeight;
 float uTotalAtlasFrames;
 float uAnimFrameCount;
 
+// 世界空间半调调制参数（由 ../Common/Halftone.fxh 评估；uHalftoneFloor >= 1.0 时无分支退化为纯平滑）
+float uHalftoneInvSize;
+float uHalftoneLumaWeight;
+float uHalftoneAlphaWeight;
+float uHalftoneRangeMin;
+float uHalftoneRangeMax;
+float uHalftoneFloor;
+
+#include "../Common/Halftone.fxh"
+
 texture2D uImage0; // 原版光之驱逐弹幕序列帧 Projectile_974（171x702 共 13 帧垂直排列，水平长轴，取 Alpha 轮廓遮罩，LinearClamp）
 sampler2D uSampler0 : register(s0) = sampler_state
 {
@@ -29,10 +39,16 @@ sampler2D uSampler1 : register(s1) = sampler_state
     Texture = <uImage1>;
 };
 
-texture2D uImage2; // A 界共享四段珠光循环 1D LUT（ARealmPearlescentLut.png，LinearWrap；两 Pass 严格连续使用 s0/s1/s2）
+texture2D uImage2; // A 界共享四段珠光循环 1D LUT（ARealmPearlescentLut.png，LinearWrap；BloomPass 连续使用 s0/s1/s2）
 sampler2D uSampler2 : register(s2) = sampler_state
 {
     Texture = <uImage2>;
+};
+
+texture2D uImage3; // A 界定制无缝半调阈值图（Halftone_BiDirDiagBayer_4x4.png，PointWrap；MainPass 连续使用 s0/s1/s2/s3）
+sampler2D uSampler3 : register(s3) = sampler_state
+{
+    Texture = <uImage3>;
 };
 
 struct VSInstancedInput
@@ -59,7 +75,7 @@ struct VSOutput
     float4 Color         : COLOR0;
     float4 UvWorld       : TEXCOORD0; // [xy=单帧局部 UV, zw=世界坐标 XY]
     float4 WarpData      : TEXCOORD1; // [x=seed, y=life, z=flowDir, w=aspectRatio(短轴/长轴，保证中心静止圆为正圆)]
-    float4 InvAxes       : TEXCOORD2; // [xy=invU, zw=invV] 用于 2px 世界像素对齐反算局部 UV
+    float4 InvAxes       : TEXCOORD2; // [xy=invU, zw=invV] 用于 1px 世界像素对齐反算局部 UV
     float2 Center        : TEXCOORD3; // 切口面片中心世界坐标
     float4 FrameDissolve : TEXCOORD4; // [x=frameOffsetV, y=frameScaleV, z=dissolveStep, w=lifeAlpha]
 };
@@ -120,7 +136,7 @@ VSOutput VS_Instanced(VSInstancedInput input)
     float worldZ = dot(localPos, input.TransformCol2);
     float2 worldXY = centerWorld + input.Position.x * uAxis + input.Position.y * vAxis;
 
-    // 预计算缩放后 2D 基向量逆矩阵对偶轴，供 PS 做无分支 2px 世界像素对齐
+    // 预计算缩放后 2D 基向量逆矩阵对偶轴，供 PS 做无分支 1px 世界像素对齐
     float det = uAxis.x * vAxis.y - uAxis.y * vAxis.x;
     float safeDet = abs(det) > 1e-5 ? det : (det < 0.0 ? -1e-5 : 1e-5);
     float invDet = 1.0 / safeDet;
@@ -147,12 +163,12 @@ VSOutput VS_Instanced(VSInstancedInput input)
 }
 
 // 核心评估：零动态分支、零 atan2、仅 3 次 tex2D（s1 噪声 + s0 光之驱逐单帧安全采样 + s2 A 界共享珠光 LUT）
-void EvaluateSpaceSlash(VSOutput input, out float effectiveMask, out float whiteCoreMask, out float dissolveEdgeGlow, out float3 pearlColor, out float3 coolWhite)
+void EvaluateSpaceSlash(VSOutput input, out float2 snappedWorld, out float effectiveMask, out float whiteCoreMask, out float dissolveEdgeGlow, out float3 pearlColor, out float3 coolWhite)
 {
-    // 1. 无分支 2px 世界像素对齐（中心差值法）
+    // 1. 无分支 1px 世界像素对齐（中心差值法）
     float useSnap = step(0.25, uWorldPixelSize);
     float safePx = max(uWorldPixelSize, 0.25);
-    float2 snappedWorld = (floor(input.UvWorld.zw / safePx) + 0.5) * safePx;
+    snappedWorld = (floor(input.UvWorld.zw / safePx) + 0.5) * safePx;
     float2 relWorld = snappedWorld - input.Center;
     float2 snappedUv = float2(dot(relWorld, input.InvAxes.xy), dot(relWorld, input.InvAxes.zw)) + 0.5;
     float2 frameUv = lerp(input.UvWorld.xy, snappedUv, useSnap);
@@ -184,7 +200,7 @@ void EvaluateSpaceSlash(VSOutput input, out float effectiveMask, out float white
     float2 noiseUv = isoCentered * uNoiseScale + radialDir * (life * uFlowSpeed * flowZone * flowDir) + seedOffset;
     float3 noiseRgb = tex2D(uSampler1, noiseUv).rgb;
 
-    // 4. 两侧向中心 FBM step 随机消融（Early clip，前缘 0.08 带轻微冷白亮边且零额外采样）
+    // 4. 两侧向中心 FBM 消融：保持原轮廓外缘 Early clip 不增肥，仅在内侧 0..0.06 极窄前缘柔化以配合半调收干为 1x1 离散星点
     float dissolveStep = input.FrameDissolve.z;
     float dissolveActive = step(0.001, dissolveStep);
     float edgeToCenter = saturate(1.0 - abs(centered.x));
@@ -193,6 +209,7 @@ void EvaluateSpaceSlash(VSOutput input, out float effectiveMask, out float white
     float dissolveMargin = dissolveField - dissolveStep;
     float dissolveKeep = lerp(1.0, step(0.0, dissolveMargin), dissolveActive);
     clip(dissolveKeep - 0.5);
+    float dissolveSoft = lerp(1.0, smoothstep(0.0, 0.06, dissolveMargin), dissolveActive);
     dissolveEdgeGlow = dissolveActive * (1.0 - smoothstep(0.0, 0.08, dissolveMargin));
 
     // 5. 外侧沿放射线叠加 FBM UV 扰动，先在单帧安全区 [0.002..0.998]x[0.012..0.988] clamp 再映射图集 V（杜绝跨帧串帧）
@@ -207,7 +224,7 @@ void EvaluateSpaceSlash(VSOutput input, out float effectiveMask, out float white
     // 6. 白底珠光虹彩着色：中心圆稳固锐利，中脊保持冷白主核，宽体与外缘呈现四段珠光虹彩
     float energyMod = lerp(1.0, lerp(0.80, 1.22, noiseRgb.b), flowZone);
     float coreLock = smoothstep(0.55, 0.95, shape);
-    effectiveMask = saturate(shape * lerp(energyMod, 1.0, coreLock)) * edgeGuard;
+    effectiveMask = saturate(shape * lerp(energyMod, 1.0, coreLock)) * edgeGuard * dissolveSoft;
     clip(effectiveMask - 0.004);
 
     float coreThreshold = saturate(1.0 - saturate(uWhiteCore));
@@ -225,17 +242,18 @@ void EvaluateSpaceSlash(VSOutput input, out float effectiveMask, out float white
 
 float4 PS_PhaseWarpMain(VSOutput input) : COLOR0
 {
+    float2 snappedWorld;
     float effectiveMask;
     float whiteCoreMask;
     float dissolveEdgeGlow;
     float3 pearlColor;
     float3 coolWhite;
-    EvaluateSpaceSlash(input, effectiveMask, whiteCoreMask, dissolveEdgeGlow, pearlColor, coolWhite);
+    EvaluateSpaceSlash(input, snappedWorld, effectiveMask, whiteCoreMask, dissolveEdgeGlow, pearlColor, coolWhite);
 
-    // Additive 满亮度通透切口：不人为压暗边缘，直接按 uOpacity 输出完整遮罩透明度
+    // Additive 满亮度通透切口：先计算原始遮罩 Alpha 与冷白珠光色，再通过公共 Halftone.fxh 做边缘半调收干
     float opacity = saturate(uOpacity);
-    float alpha = saturate(effectiveMask * input.FrameDissolve.w * input.Color.a * opacity);
-    clip(alpha - 0.002);
+    float rawAlpha = saturate(effectiveMask * input.FrameDissolve.w * input.Color.a * opacity);
+    clip(rawAlpha - 0.002);
 
     // 白底珠光虹彩 + 消融前缘轻微冷白亮边
     float iridBlend = saturate((1.0 - whiteCoreMask) * (0.45 * max(uIridWeight, 0.0)));
@@ -243,18 +261,23 @@ float4 PS_PhaseWarpMain(VSOutput input) : COLOR0
     baseRgb = lerp(baseRgb, coolWhite, whiteCoreMask * 0.92);
     float3 finalRgb = baseRgb * input.Color.rgb * (lerp(0.96, 1.16, whiteCoreMask) + dissolveEdgeGlow * 0.24);
 
+    float outAlpha = ApplyWorldHalftoneAlpha(uSampler3, snappedWorld, uHalftoneInvSize, finalRgb, rawAlpha,
+        uHalftoneLumaWeight, uHalftoneAlphaWeight, uHalftoneRangeMin, uHalftoneRangeMax, uHalftoneFloor);
+    clip(outAlpha - 0.002);
+
     // BlendState.Additive (SourceAlpha, One) 非预乘输出，避免 alpha² 二次变暗
-    return float4(finalRgb, alpha);
+    return float4(finalRgb, outAlpha);
 }
 
 float4 PS_PhaseWarpBloom(VSOutput input) : COLOR0
 {
+    float2 snappedWorld;
     float effectiveMask;
     float whiteCoreMask;
     float dissolveEdgeGlow;
     float3 pearlColor;
     float3 coolWhite;
-    EvaluateSpaceSlash(input, effectiveMask, whiteCoreMask, dissolveEdgeGlow, pearlColor, coolWhite);
+    EvaluateSpaceSlash(input, snappedWorld, effectiveMask, whiteCoreMask, dissolveEdgeGlow, pearlColor, coolWhite);
 
     float bloomAlpha = saturate(pow(saturate(effectiveMask), 1.35) * input.FrameDissolve.w * input.Color.a);
     clip(bloomAlpha - 0.002);
