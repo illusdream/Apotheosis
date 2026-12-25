@@ -1,0 +1,96 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup>
+		<OutputType>WinExe</OutputType>
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<LangVersion>latest</LangVersion>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>disable</ImplicitUsings>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<Configurations>Development;Debug;Release</Configurations>
+		<Configuration Condition="'$(Configuration)' == ''">Development</Configuration>
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(Configuration)' == 'Development' or '$(Configuration)' == 'Debug'">
+		<Optimize>false</Optimize>
+		<DebugSymbols>true</DebugSymbols>
+		<DebugType>portable</DebugType>
+		<DefineConstants>$(DefineConstants);DEBUG</DefineConstants>
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(Configuration)' == 'Release'">
+		<Optimize>true</Optimize>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<FrameworkReference Include="Microsoft.AspNetCore.App" />
+		<PackageReference Include="Photino.NET" Version="4.0.16" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\..\Generator\Apotheosis.Generator.csproj"
+		                  OutputItemType="Analyzer"
+		                  ReferenceOutputAssembly="false" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<EditorFrontendInputs Include="frontend\src\**\*" />
+		<EditorFrontendInputs Include="frontend\index.html" />
+		<EditorFrontendInputs Include="frontend\package.json" />
+		<EditorFrontendInputs Include="frontend\tsconfig.json" />
+		<EditorFrontendInputs Include="frontend\vite.config.ts" />
+	</ItemGroup>
+
+	<Target Name="EnsureEditorFrontendPackages"
+	        Inputs="frontend\package-lock.json"
+	        Outputs="frontend\node_modules\.package-lock.json"
+	        Condition="'$(SkipFrontendBuild)' != 'true'">
+		<Exec Command="npm.cmd install" WorkingDirectory="frontend" />
+	</Target>
+
+	<Target Name="BuildEditorFrontend"
+	        DependsOnTargets="EnsureEditorFrontendPackages"
+	        BeforeTargets="AssignTargetPaths"
+	        Inputs="@(EditorFrontendInputs)"
+	        Outputs="wwwroot\index.html"
+	        Condition="'$(SkipFrontendBuild)' != 'true'">
+		<Exec Command="npm.cmd run build" WorkingDirectory="frontend" />
+	</Target>
+
+	<Target Name="CollectEditorFrontendAssets"
+	        DependsOnTargets="BuildEditorFrontend"
+	        BeforeTargets="AssignTargetPaths">
+		<ItemGroup Condition="Exists('wwwroot')">
+			<_EditorFrontendOutput Include="wwwroot\**\*" />
+			<Content Remove="wwwroot\**\*" />
+			<Content Include="@(_EditorFrontendOutput)">
+				<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+				<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+				<Link>wwwroot\%(RecursiveDir)%(Filename)%(Extension)</Link>
+			</Content>
+		</ItemGroup>
+	</Target>
+
+	<!-- 精确链接零 Terraria 依赖的 Runtime 源码 -->
+	<ItemGroup>
+		<Compile Include="..\..\Runtime\Utils\MathUtils.cs" Link="LinkedRuntime\Utils\MathUtils.cs" />
+		<Compile Include="..\..\Runtime\Foundation\Binding\*.cs" Link="LinkedRuntime\Foundation\Binding\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Foundation\Collections\*.cs" Link="LinkedRuntime\Foundation\Collections\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Foundation\Mathematics\Angle.cs" Link="LinkedRuntime\Foundation\Mathematics\Angle.cs" />
+		<Compile Include="..\..\Runtime\Foundation\Serialization\*.cs" Link="LinkedRuntime\Foundation\Serialization\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Foundation\Transform\Transform3D.cs" Link="LinkedRuntime\Foundation\Transform\Transform3D.cs" />
+		<Compile Include="..\..\Runtime\Foundation\Transform\SpriteTransform2D.cs" Link="LinkedRuntime\Foundation\Transform\SpriteTransform2D.cs" />
+		<Compile Include="..\..\Runtime\Foundation\Transform\TransformEnums.cs" Link="LinkedRuntime\Foundation\Transform\TransformEnums.cs" />
+		<Compile Include="..\..\Runtime\Foundation\DebugAttributes.cs" Link="LinkedRuntime\Foundation\DebugAttributes.cs" />
+		<Compile Include="..\..\Runtime\Foundation\RuntimeConstants.cs" Link="LinkedRuntime\Foundation\RuntimeConstants.cs" />
+		<Compile Include="..\..\Runtime\Foundation\SkipEnumDocAttribute.cs" Link="LinkedRuntime\Foundation\SkipEnumDocAttribute.cs" />
+		<Compile Include="..\..\Runtime\Animation\*.cs" Link="LinkedRuntime\Animation\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Blending\*.cs" Link="LinkedRuntime\Animation\Blending\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Curves\*.cs" Link="LinkedRuntime\Animation\Curves\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Serialization\*.cs" Link="LinkedRuntime\Animation\Serialization\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Serialization\Tracks\*.cs" Link="LinkedRuntime\Animation\Serialization\Tracks\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Skeleton\*.cs" Link="LinkedRuntime\Animation\Skeleton\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Skeleton\IK\*.cs" Link="LinkedRuntime\Animation\Skeleton\IK\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Timeline\*.cs" Link="LinkedRuntime\Animation\Timeline\%(Filename)%(Extension)" />
+		<Compile Include="..\..\Runtime\Animation\Timeline\Tracks\*.cs" Link="LinkedRuntime\Animation\Timeline\Tracks\%(Filename)%(Extension)" />
+	</ItemGroup>
+</Project>

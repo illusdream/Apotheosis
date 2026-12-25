@@ -7,4 +7,5 @@
   <Project Path="Generator/Apotheosis.Generator.csproj" />
   <Project Path="Tools/Apotheosis.EventTools/Apotheosis.EventTools.csproj" />
   <Project Path="Tools/Apotheosis.ShaderTools/Apotheosis.ShaderTools.csproj" />
+  <Project Path="Tools/ApotheosisEditor/ApotheosisEditor.csproj" />
 </Solution>

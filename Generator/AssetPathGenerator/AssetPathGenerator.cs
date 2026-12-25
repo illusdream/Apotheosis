@@ -63,12 +63,18 @@ public sealed class AssetPathGenerator : IIncrementalGenerator
                 return new EquatableArray<ShaderMetadataRecord>(ordered);
             });
 
+        var hasTModLoader = context.CompilationProvider.Select(static (compilation, _) =>
+            compilation.GetTypeByMetadataName("Terraria.ModLoader.ILoadable") is not null);
+
         // 拆分两条独立输出管线：Assets.g.cs 不依赖 .shader.meta.json，
-        // 编辑 .fx 参数时仅增量重生成 Shaders.g.cs。
-        var assetsInput = optionsProvider.Combine(recordsProvider);
+        // 编辑 .fx 参数时仅增量重生成 Shaders.g.cs；未引用 tModLoader 时跳过生成。
+        var assetsInput = hasTModLoader.Combine(optionsProvider).Combine(recordsProvider);
         context.RegisterSourceOutput(assetsInput, static (spc, input) =>
         {
-            var (options, deduplicated) = input;
+            var ((enabled, options), deduplicated) = input;
+            if (!enabled)
+                return;
+
             var shaderTypeByPath = ShaderCodeEmitter.ResolveShaderTypes(options.RootNamespace, deduplicated);
 
             var customEmitters = new Dictionary<AssetKind, IAssetKindEmitter>
@@ -86,13 +92,16 @@ public sealed class AssetPathGenerator : IIncrementalGenerator
             spc.AddSource("Assets.g.cs", SourceText.From(assetsSource, Encoding.UTF8));
         });
 
-        var shadersInput = optionsProvider
+        var shadersInput = hasTModLoader
+            .Combine(optionsProvider)
             .Combine(recordsProvider)
             .Combine(shaderMetaProvider);
 
         context.RegisterSourceOutput(shadersInput, static (spc, input) =>
         {
-            var ((options, deduplicated), shaderMetas) = input;
+            var (((enabled, options), deduplicated), shaderMetas) = input;
+            if (!enabled)
+                return;
 
             var (shadersSource, shaderCount, missingMetadataPaths) = ShaderCodeEmitter.Emit(
                 options.RootNamespace,

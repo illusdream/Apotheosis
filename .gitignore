@@ -18,3 +18,7 @@ Generated/
 *.bak
 Thumbs.db
 .DS_Store
+
+# Editor v2 frontend build & dependencies
+Tools/ApotheosisEditor/wwwroot/
+Tools/ApotheosisEditor/frontend/node_modules/
