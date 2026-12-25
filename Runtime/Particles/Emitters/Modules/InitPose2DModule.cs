@@ -30,17 +30,21 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         /// <summary>初始 2D 角速度范围（弧度/秒）。</summary>
         public ParamValue<FloatRange> AngularVelocity { get; }
 
+        /// <summary>世界空间发射时是否累加宿主原点 2D 旋转角。</summary>
+        public bool InheritOriginRotation { get; }
+
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Pose;
         public ComponentTypes ProvidedComponents => Provided;
 
         public InitPose2DModule(ParamValue<FloatRange>? scale = null, ParamValue<Vector2>? scaleMultiplier = null, ParamValue<FloatRange> rotation = default,
-            bool randomRotation = false, ParamValue<FloatRange> angularVelocity = default)
+            bool randomRotation = false, ParamValue<FloatRange> angularVelocity = default, bool inheritOriginRotation = false)
         {
             Scale = scale ?? new FloatRange(1f);
             ScaleMultiplier = scaleMultiplier ?? Vector2.One;
             Rotation = rotation;
             RandomRotation = randomRotation;
             AngularVelocity = angularVelocity;
+            InheritOriginRotation = inheritOriginRotation;
         }
 
         public void Initialize(in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng)
@@ -51,11 +55,14 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             FloatRange rotRange = Rotation.Resolve(in ctx.Params);
             bool randomRot = RandomRotation;
             FloatRange angRange = AngularVelocity.Resolve(in ctx.Params);
+            float originRot = !ctx.IsLocalSpace && InheritOriginRotation
+                ? MathF.Atan2(ctx.Origin.WorldMatrix.M12, ctx.Origin.WorldMatrix.M11)
+                : 0f;
 
             for (int i = 0; i < poses.Length; i++)
             {
                 float s = scale.Sample(ref rng);
-                float rot = randomRot ? rng.NextAngle() : rotRange.Sample(ref rng);
+                float rot = (randomRot ? rng.NextAngle() : rotRange.Sample(ref rng)) + originRot;
                 float angVel = angRange.Sample(ref rng);
                 poses[i] = new ParticlePose2D(rot, angVel, new Vector2(s * mul.X, s * mul.Y));
             }

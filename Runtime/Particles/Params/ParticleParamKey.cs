@@ -1,39 +1,60 @@
 #nullable enable
 
 using System;
-using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
-using System.Threading;
 
 namespace Apotheosis.Runtime.Particles.Params
 {
-    /// <summary>粒子动态参数键全局 ID 分配器与调试名称表。</summary>
-    internal static class ParticleParamKeyRegistry
+    /// <summary>粒子动态参数键全局按名幂等注册表与编号查询工具。</summary>
+    public static class ParticleParamKeyRegistry
     {
+        private static readonly object SyncLock = new();
+        private static readonly Dictionary<string, (ushort Id, Type ValueType)> NameToEntry = new(StringComparer.Ordinal);
+        private static readonly Dictionary<ushort, string> IdToName = new();
+
         // 从 1 开始递增分配，0 保留为 default 无效键
-        internal static int _nextId;
+        private static int _nextId;
 
-#if DEBUG
-        private static readonly ConcurrentDictionary<ushort, string> DebugNames = new();
-#endif
-
-        internal static ushort Allocate(string? name)
+        internal static ushort GetOrAllocate(string name, Type valueType)
         {
-            int next = Interlocked.Increment(ref _nextId);
-            if ((uint)next > ushort.MaxValue)
-                throw new InvalidOperationException($"粒子动态参数键数量已达上限 ({ushort.MaxValue})。");
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
 
-            ushort id = (ushort)next;
-#if DEBUG
-            DebugNames[id] = string.IsNullOrWhiteSpace(name) ? $"Param#{id}" : name;
-#endif
-            return id;
+            lock (SyncLock)
+            {
+                if (NameToEntry.TryGetValue(name, out (ushort Id, Type ValueType) existing))
+                {
+                    if (existing.ValueType != valueType)
+                        throw new InvalidOperationException($"粒子动态参数键 '{name}' 已注册为类型 '{existing.ValueType.FullName}'，无法以类型 '{valueType.FullName}' 重复定义。");
+                    return existing.Id;
+                }
+
+                if (_nextId >= ushort.MaxValue)
+                    throw new InvalidOperationException($"粒子动态参数键数量已达上限 ({ushort.MaxValue})。");
+
+                ushort id = (ushort)(++_nextId);
+                NameToEntry.Add(name, (id, valueType));
+                IdToName.Add(id, name);
+                return id;
+            }
         }
 
-#if DEBUG
+        /// <summary>按参数键编号查询已注册的参数名称。</summary>
+        public static bool TryGetName(ushort id, [NotNullWhen(true)] out string? name)
+        {
+            if (id == 0)
+            {
+                name = null;
+                return false;
+            }
+
+            lock (SyncLock)
+                return IdToName.TryGetValue(id, out name);
+        }
+
         internal static string GetDebugName(ushort id)
-            => id != 0 && DebugNames.TryGetValue(id, out string? name) ? name : $"Param#{id}";
-#endif
+            => TryGetName(id, out string? name) ? name : $"Param#{id}";
     }
 
     /// <summary>类型安全的粒子动态参数键（2 字节只读句柄，<c>default</c> 表示无效键）。</summary>
@@ -47,8 +68,8 @@ namespace Apotheosis.Runtime.Particles.Params
 
         private ParticleParamKey(ushort id) => Id = id;
 
-        /// <summary>注册并分配一个新的强类型动态参数键（应在静态只读字段中定义复用）。</summary>
-        public static ParticleParamKey<T> Define(string name) => new(ParticleParamKeyRegistry.Allocate(name));
+        /// <summary>按名称幂等注册或获取强类型动态参数键（同名同类型返回同一编号，同名异类型抛出异常）。</summary>
+        public static ParticleParamKey<T> Define(string name) => new(ParticleParamKeyRegistry.GetOrAllocate(name, typeof(T)));
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Equals(ParticleParamKey<T> other) => Id == other.Id;
@@ -65,15 +86,6 @@ namespace Apotheosis.Runtime.Particles.Params
         public static bool operator !=(ParticleParamKey<T> left, ParticleParamKey<T> right) => left.Id != right.Id;
 
         public override string ToString()
-        {
-            if (Id == 0)
-                return "ParamKey(Invalid)";
-
-#if DEBUG
-            return $"{ParticleParamKeyRegistry.GetDebugName(Id)} (#{Id}, {typeof(T).Name})";
-#else
-            return $"Param#{Id} ({typeof(T).Name})";
-#endif
-        }
+            => Id == 0 ? "ParamKey(Invalid)" : $"{ParticleParamKeyRegistry.GetDebugName(Id)} (#{Id}, {typeof(T).Name})";
     }
 }

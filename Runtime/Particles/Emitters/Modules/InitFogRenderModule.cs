@@ -78,27 +78,10 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             {
                 byte variant = VariantIndex >= 0 ? (byte)(VariantIndex & 3) : (byte)rng.NextInt(0, 4);
                 uint randBits = rng.NextUInt32();
-                float seed;
-                if (hasSpatial)
-                {
-                    // 用初始坐标与速度做整数异或混种（结合粒子随机位），生成每粒子稳定且互异的消散边缘噪声种子，避免逐帧实时异或引发 60Hz 雪花闪烁
-                    ref readonly ParticleSpatial sp = ref spatials[i];
-                    uint px = unchecked((uint)(int)MathF.Floor(sp.Position.X));
-                    uint py = unchecked((uint)(int)MathF.Floor(sp.Position.Y));
-                    uint vx = unchecked((uint)(int)MathF.Round(sp.Velocity.X * 16f));
-                    uint vy = unchecked((uint)(int)MathF.Round(sp.Velocity.Y * 16f));
-                    uint h = (px * 73856093u) ^ (py * 19349663u) ^ (vx * 83492791u) ^ (vy * 2971215073u) ^ randBits;
-                    h ^= h >> 16;
-                    h *= 0x7feb352du;
-                    h ^= h >> 15;
-                    h *= 0x846ca68bu;
-                    h ^= h >> 16;
-                    seed = (h & 0x00FFFFFFu) * (1f / 16777216f);
-                }
-                else
-                {
-                    seed = (randBits & 0x00FFFFFFu) * (1f / 16777216f);
-                }
+                // 用初始坐标与速度做整数异或混种（结合粒子随机位），生成每粒子稳定且互异的消散边缘噪声种子，避免逐帧实时异或引发 60Hz 雪花闪烁
+                float seed = hasSpatial
+                    ? ParticleRandom.ComputeSpatialSeed(spatials[i].Position, spatials[i].Velocity, randBits)
+                    : (randBits & 0x00FFFFFFu) * (1f / 16777216f);
 
                 fogs[i] = new FogRenderData(variant, seed);
             }

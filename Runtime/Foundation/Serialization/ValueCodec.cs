@@ -124,6 +124,9 @@ namespace Apotheosis.Runtime.Foundation.Serialization
         static ValueCodecRegistry()
         {
             Register(new DelegateValueCodec<bool>("bool", JsonPrimitives.WriteBool, JsonPrimitives.ReadBool));
+            Register(new DelegateValueCodec<byte>("byte", JsonPrimitives.WriteByte, JsonPrimitives.ReadByte));
+            Register(new DelegateValueCodec<short>("short", JsonPrimitives.WriteInt16, JsonPrimitives.ReadInt16));
+            Register(new DelegateValueCodec<ushort>("ushort", JsonPrimitives.WriteUInt16, JsonPrimitives.ReadUInt16));
             Register(new DelegateValueCodec<int>("int", JsonPrimitives.WriteInt32, JsonPrimitives.ReadInt32));
             Register(new DelegateValueCodec<float>("float", JsonPrimitives.WriteSingle, JsonPrimitives.ReadSingle));
             Register(new DelegateValueCodec<double>("double", JsonPrimitives.WriteDouble, JsonPrimitives.ReadDouble));

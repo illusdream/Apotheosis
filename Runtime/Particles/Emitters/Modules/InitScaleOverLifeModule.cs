@@ -15,6 +15,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
     public sealed class InitScaleOverLifeModule : IParticleSpawnModule
     {
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticleScaleOverLife>();
+        private static readonly ComponentTypes RequiredAny = ComponentTypes.Get<ParticlePose2D, ParticlePose3D>();
 
         /// <summary>可选固定起始缩放覆盖（为 <c>null</c> 时自动继承每个粒子当前的姿态缩放）。</summary>
         public Vector3? StartScaleOverride { get; }
@@ -27,6 +28,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Behavior;
         public ComponentTypes ProvidedComponents => Provided;
+        public ComponentTypes RequiredAnyComponents => RequiredAny;
 
         public InitScaleOverLifeModule(Vector3 endScale, EaseType ease = EaseType.Linear, Vector3? startScaleOverride = null)
         {

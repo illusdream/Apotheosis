@@ -65,41 +65,14 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         {
             Span<PhaseWarpRenderData> warps = batch.GetSpan<PhaseWarpRenderData>();
             bool hasSpatial = batch.Has<ParticleSpatial>();
-            Span<ParticleSpatial> spatials = hasSpatial ? batch.GetSpan<ParticleSpatial>() : Span<ParticleSpatial>.Empty;
-
-            // 世界空间发射时继承原点旋转角，便于工作台 Gizmo 与游戏逻辑实时定向单道切口
-            if (!ctx.IsLocalSpace && batch.Has<ParticlePose2D>())
-            {
-                float originRot = MathF.Atan2(ctx.Origin.WorldMatrix.M12, ctx.Origin.WorldMatrix.M11);
-                if (originRot != 0f)
-                {
-                    Span<ParticlePose2D> poses = batch.GetSpan<ParticlePose2D>();
-                    for (int i = 0; i < poses.Length; i++)
-                        poses[i].Rotation += originRot;
-                }
-            }
+            ReadOnlySpan<ParticleSpatial> spatials = hasSpatial ? batch.GetSpan<ParticleSpatial>() : ReadOnlySpan<ParticleSpatial>.Empty;
 
             for (int i = 0; i < warps.Length; i++)
             {
                 uint randBits = rng.NextUInt32();
-                float seed;
-                if (hasSpatial)
-                {
-                    ref readonly ParticleSpatial sp = ref spatials[i];
-                    uint px = unchecked((uint)(int)MathF.Floor(sp.Position.X));
-                    uint py = unchecked((uint)(int)MathF.Floor(sp.Position.Y));
-                    uint h = (px * 73856093u) ^ (py * 19349663u) ^ randBits ^ unchecked((uint)i * 2654435761u);
-                    h ^= h >> 16;
-                    h *= 0x7feb352du;
-                    h ^= h >> 15;
-                    h *= 0x846ca68bu;
-                    h ^= h >> 16;
-                    seed = (h & 0x00FFFFFFu) * (1f / 16777216f);
-                }
-                else
-                {
-                    seed = (randBits & 0x00FFFFFFu) * (1f / 16777216f);
-                }
+                float seed = hasSpatial
+                    ? ParticleRandom.ComputeSpatialSeed(spatials[i].Position, randBits, i)
+                    : (randBits & 0x00FFFFFFu) * (1f / 16777216f);
 
                 warps[i] = new PhaseWarpRenderData(seed, FlowDir);
             }

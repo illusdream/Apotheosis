@@ -13,6 +13,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
     public sealed class InitSheetAnimModule : IParticleSpawnModule
     {
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticleSheetAnim>();
+        private static readonly ComponentTypes Required = ComponentTypes.Get<QuadAtlasRenderData>();
 
         /// <summary>序列帧基础配置。</summary>
         public ParticleSheetAnim SheetAnim { get; }
@@ -22,6 +23,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Behavior;
         public ComponentTypes ProvidedComponents => Provided;
+        public ComponentTypes RequiredComponents => Required;
 
         public InitSheetAnimModule(ParticleSheetAnim sheetAnim, bool randomStartFrame = false)
         {

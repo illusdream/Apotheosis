@@ -17,6 +17,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
     public sealed class InitColorOverLifeModule : IParticleSpawnModule
     {
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticleColorOverLife>();
+        private static readonly ComponentTypes Required = ComponentTypes.Get<ParticleRenderBase>();
 
         /// <summary>可选固定起始色覆盖（为 <c>null</c> 时自动继承每个粒子当前的 <see cref="ParticleRenderBase.Color"/>）。</summary>
         [DebugField(IsHdrColor = true)]
@@ -35,6 +36,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Behavior;
         public ComponentTypes ProvidedComponents => Provided;
+        public ComponentTypes RequiredComponents => Required;
 
         public InitColorOverLifeModule(ParamValue<Vector4> endColor, EaseType ease = EaseType.Linear, ParamValue<Vector4>? startColorOverride = null, float startProgress = 0f)
         {

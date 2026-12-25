@@ -71,25 +71,10 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             for (int i = 0; i < glitches.Length; i++)
             {
                 uint randBits = rng.NextUInt32();
-                float seed;
-                if (hasSpatial)
-                {
-                    // 混合初始坐标与随机位，保证同帧同网格爆发的多个粒子拥有独立且分布均匀的种子
-                    ref readonly ParticleSpatial sp = ref spatials[i];
-                    uint px = unchecked((uint)(int)MathF.Floor(sp.Position.X));
-                    uint py = unchecked((uint)(int)MathF.Floor(sp.Position.Y));
-                    uint h = (px * 73856093u) ^ (py * 19349663u) ^ randBits;
-                    h ^= h >> 16;
-                    h *= 0x7feb352du;
-                    h ^= h >> 15;
-                    h *= 0x846ca68bu;
-                    h ^= h >> 16;
-                    seed = (h & 0x00FFFFFFu) * (1f / 16777216f);
-                }
-                else
-                {
-                    seed = (randBits & 0x00FFFFFFu) * (1f / 16777216f);
-                }
+                // 混合初始坐标与随机位，保证同帧同网格爆发的多个粒子拥有独立且分布均匀的种子
+                float seed = hasSpatial
+                    ? ParticleRandom.ComputeSpatialSeed(spatials[i].Position, randBits)
+                    : (randBits & 0x00FFFFFFu) * (1f / 16777216f);
 
                 glitches[i] = new EndGlitchRenderData(seed);
             }

@@ -14,12 +14,14 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
     public sealed class InitVelocityAlignModule : IParticleSpawnModule
     {
         private static readonly ComponentTypes Provided = ComponentTypes.Get<ParticleVelocityAlign>();
+        private static readonly ComponentTypes Required = ComponentTypes.Get<ParticleSpatial, ParticlePose2D>();
 
         /// <summary>速度对齐参数模板。</summary>
         public ParticleVelocityAlign VelocityAlign { get; }
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.PostInit;
         public ComponentTypes ProvidedComponents => Provided;
+        public ComponentTypes RequiredComponents => Required;
 
         public InitVelocityAlignModule(ParticleVelocityAlign align)
         {

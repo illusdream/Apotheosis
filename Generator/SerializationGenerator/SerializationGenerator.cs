@@ -646,11 +646,17 @@ public sealed class SerializationGenerator : IIncrementalGenerator
         string nonNullFullName = nonNullType.ToDisplayString(FullFormat);
         string nonNullFullNullableName = nonNullType.ToDisplayString(FullNullableFormat);
 
-        // 12 种 JsonPrimitives 内置直通类型
+        // 15 种 JsonPrimitives 内置直通类型
         switch (nonNullType.SpecialType)
         {
             case SpecialType.System_Boolean:
                 return new SerializationTypeSpec(SerializationValueKind.Bool, nonNullFullName, false, false, null, null);
+            case SpecialType.System_Byte:
+                return new SerializationTypeSpec(SerializationValueKind.Byte, nonNullFullName, false, false, null, null);
+            case SpecialType.System_Int16:
+                return new SerializationTypeSpec(SerializationValueKind.Int16, nonNullFullName, false, false, null, null);
+            case SpecialType.System_UInt16:
+                return new SerializationTypeSpec(SerializationValueKind.UInt16, nonNullFullName, false, false, null, null);
             case SpecialType.System_Int32:
                 return new SerializationTypeSpec(SerializationValueKind.Int32, nonNullFullName, false, false, null, null);
             case SpecialType.System_Single:

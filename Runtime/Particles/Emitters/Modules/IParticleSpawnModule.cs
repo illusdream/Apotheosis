@@ -64,6 +64,12 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         /// <summary>本模块向粒子原型贡献并负责初始化的 ECS 组件类型集合。</summary>
         ComponentTypes ProvidedComponents { get; }
 
+        /// <summary>本模块强依赖的全部前置 ECS 组件类型集合（AND 关系，默认空）。</summary>
+        ComponentTypes RequiredComponents => default;
+
+        /// <summary>本模块依赖的候选前置 ECS 组件类型集合（OR 关系，至少须存在其一，默认空）。</summary>
+        ComponentTypes RequiredAnyComponents => default;
+
         /// <summary>在粒子工作线程对刚连续分配的新粒子批次执行单遍初始化。</summary>
         void Initialize(in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng);
     }

@@ -42,6 +42,45 @@ namespace Apotheosis.Runtime.Foundation.Serialization
             throw new InvalidDataException($"Expected boolean token, got {reader.TokenType}.");
         }
 
+        /// <summary>写出 8 位无符号整数。</summary>
+        public static void WriteByte(Utf8JsonWriter writer, byte value) => writer.WriteNumberValue(value);
+
+        /// <summary>读取 8 位无符号整数。</summary>
+        public static byte ReadByte(ref Utf8JsonReader reader)
+        {
+            if (reader.TokenType != JsonTokenType.Number)
+                throw new InvalidDataException($"Expected Byte token, got {reader.TokenType}.");
+            if (!reader.TryGetByte(out byte value))
+                throw new InvalidDataException($"Invalid Byte value '{GetRawTokenText(ref reader)}'.");
+            return value;
+        }
+
+        /// <summary>写出 16 位有符号整数。</summary>
+        public static void WriteInt16(Utf8JsonWriter writer, short value) => writer.WriteNumberValue(value);
+
+        /// <summary>读取 16 位有符号整数。</summary>
+        public static short ReadInt16(ref Utf8JsonReader reader)
+        {
+            if (reader.TokenType != JsonTokenType.Number)
+                throw new InvalidDataException($"Expected Int16 token, got {reader.TokenType}.");
+            if (!reader.TryGetInt16(out short value))
+                throw new InvalidDataException($"Invalid Int16 value '{GetRawTokenText(ref reader)}'.");
+            return value;
+        }
+
+        /// <summary>写出 16 位无符号整数。</summary>
+        public static void WriteUInt16(Utf8JsonWriter writer, ushort value) => writer.WriteNumberValue(value);
+
+        /// <summary>读取 16 位无符号整数。</summary>
+        public static ushort ReadUInt16(ref Utf8JsonReader reader)
+        {
+            if (reader.TokenType != JsonTokenType.Number)
+                throw new InvalidDataException($"Expected UInt16 token, got {reader.TokenType}.");
+            if (!reader.TryGetUInt16(out ushort value))
+                throw new InvalidDataException($"Invalid UInt16 value '{GetRawTokenText(ref reader)}'.");
+            return value;
+        }
+
         /// <summary>写出 32 位有符号整数。</summary>
         public static void WriteInt32(Utf8JsonWriter writer, int value) => writer.WriteNumberValue(value);
 

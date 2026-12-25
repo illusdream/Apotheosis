@@ -320,6 +320,15 @@ internal sealed class SerializationCodeEmitter
             case SerializationValueKind.Bool:
                 Line($"{JsonNs}.JsonPrimitives.WriteBool(writer, {expr});");
                 return;
+            case SerializationValueKind.Byte:
+                Line($"{JsonNs}.JsonPrimitives.WriteByte(writer, {expr});");
+                return;
+            case SerializationValueKind.Int16:
+                Line($"{JsonNs}.JsonPrimitives.WriteInt16(writer, {expr});");
+                return;
+            case SerializationValueKind.UInt16:
+                Line($"{JsonNs}.JsonPrimitives.WriteUInt16(writer, {expr});");
+                return;
             case SerializationValueKind.Int32:
                 Line($"{JsonNs}.JsonPrimitives.WriteInt32(writer, {expr});");
                 return;
@@ -671,6 +680,15 @@ internal sealed class SerializationCodeEmitter
         {
             case SerializationValueKind.Bool:
                 Line($"{target} = {JsonNs}.JsonPrimitives.ReadBool(ref reader);");
+                return;
+            case SerializationValueKind.Byte:
+                Line($"{target} = {JsonNs}.JsonPrimitives.ReadByte(ref reader);");
+                return;
+            case SerializationValueKind.Int16:
+                Line($"{target} = {JsonNs}.JsonPrimitives.ReadInt16(ref reader);");
+                return;
+            case SerializationValueKind.UInt16:
+                Line($"{target} = {JsonNs}.JsonPrimitives.ReadUInt16(ref reader);");
                 return;
             case SerializationValueKind.Int32:
                 Line($"{target} = {JsonNs}.JsonPrimitives.ReadInt32(ref reader);");

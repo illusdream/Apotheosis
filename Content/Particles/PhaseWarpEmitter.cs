@@ -83,7 +83,7 @@ namespace Apotheosis.Content.Particles
                 .WithBurst(time: 0f, count: 1)
                 .AddModule(new InitLifeModule(safeLife))
                 .AddModule(new SpawnShapeModule(EmitterShape.Point()))
-                .AddModule(new InitPose2DModule(scale: new FloatRange(safeScale), randomRotation: false))
+                .AddModule(new InitPose2DModule(scale: new FloatRange(safeScale), randomRotation: false, inheritOriginRotation: true))
                 .AddModule(new InitPhaseWarpRenderModule(target, size, flowDir, startColor));
 
             if (emitPairedPearls)

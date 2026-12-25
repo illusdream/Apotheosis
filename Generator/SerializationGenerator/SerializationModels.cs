@@ -8,6 +8,9 @@ namespace Apotheosis.Generator.SerializationGenerator;
 internal enum SerializationValueKind
 {
     Bool,
+    Byte,
+    Int16,
+    UInt16,
     Int32,
     Single,
     Double,

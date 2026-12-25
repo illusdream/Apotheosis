@@ -1,9 +1,8 @@
 #nullable enable
 
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Reflection;
+using System.Text;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Core;
 using Apotheosis.Runtime.Particles.Emitters.Modules;
@@ -17,22 +16,6 @@ namespace Apotheosis.Runtime.Particles.Emitters
     public sealed class ParticleEmitter
     {
         private const int MaxLoopWrapsPerTick = 4;
-
-        private readonly struct ModuleRequirementCacheEntry
-        {
-            public readonly (Type Type, Func<ComponentTypes, bool> Predicate)[] RequiredAll;
-            public readonly (string DisplayNames, Func<ComponentTypes, bool>[] Predicates)[] RequiredAny;
-
-            public ModuleRequirementCacheEntry((Type, Func<ComponentTypes, bool>)[] requiredAll, (string, Func<ComponentTypes, bool>[])[] requiredAny)
-            {
-                RequiredAll = requiredAll;
-                RequiredAny = requiredAny;
-            }
-        }
-
-        private static readonly ConcurrentDictionary<Type, Func<ComponentTypes, bool>?> ComponentPresencePredicates = new();
-        private static readonly ConcurrentDictionary<Type, ModuleRequirementCacheEntry> ModuleRequirementsCache = new();
-        private static readonly MethodInfo HasComponentMethodDef = typeof(ParticleEmitter).GetMethod(nameof(HasComponentGeneric), BindingFlags.NonPublic | BindingFlags.Static)!;
 
         private readonly List<IParticleSpawnRule> _pendingRules = new(2);
         private readonly List<IParticleSpawnModule> _pendingModules = new(8);
@@ -49,20 +32,8 @@ namespace Apotheosis.Runtime.Particles.Emitters
         private volatile bool _baked;
 
 #if DEBUG
-        // 仅 Development 调试面板使用：非空时将发射与播放态无锁转发至覆盖蓝图，置 null 即无损还原
-        private volatile ParticleEmitter? _debugOverride;
-
         internal IParticleSpawnRule[] DebugRules => _rules;
         internal IParticleSpawnModule[] DebugModules => _modules;
-        internal ParticleEmitter EffectiveBlueprint => _debugOverride ?? this;
-        internal bool HasDebugOverride => _debugOverride is not null;
-
-        internal void SetDebugOverride(ParticleEmitter? overrideBlueprint)
-        {
-            if (overrideBlueprint is not null && !overrideBlueprint.IsBaked)
-                throw new InvalidOperationException($"调试覆盖蓝图 '{overrideBlueprint.Name}' 尚未调用 Bake()。");
-            _debugOverride = ReferenceEquals(overrideBlueprint, this) ? null : overrideBlueprint;
-        }
 #endif
 
         /// <summary>发射器蓝图名称。</summary>
@@ -193,7 +164,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
             if (!hasPose2D && !hasPose3D)
                 throw new InvalidOperationException($"粒子发射器 '{Name}' 缺少姿态初始化模块（必须提供 ParticlePose2D 或 ParticlePose3D 之一）。");
 
-            // 运行期校验各模块声明的 [RequiresComponents] / [RequiresAnyComponent] 依赖，与编译期 APOT104 保持完全一致
+            // 运行期校验各模块声明的 RequiredComponents / RequiredAnyComponents 依赖，与编译期 APOT104 保持完全一致
             ValidateModuleRequirements(sortedModules, in mergedTypes);
 
             // 稳定插入排序：按 Phase 升序排列，同阶段严格保持调用方注册顺序
@@ -232,14 +203,6 @@ namespace Apotheosis.Runtime.Particles.Emitters
         /// <summary>仅限粒子工作线程调用：按本蓝图模块栈一次性分配并初始化 <paramref name="count"/> 个粒子（完全无状态）。</summary>
         internal void EmitBurstOnWorker(in ParticleEmitContext ctx, int count, ref ParticleRandom rng)
         {
-#if DEBUG
-            ParticleEmitter? ov = _debugOverride;
-            if (ov is not null)
-            {
-                ov.EmitBurstOnWorker(in ctx, count, ref rng);
-                return;
-            }
-#endif
             if (!_baked || _template is null || count <= 0)
                 return;
 
@@ -268,100 +231,57 @@ namespace Apotheosis.Runtime.Particles.Emitters
         {
             for (int i = 0; i < modules.Length; i++)
             {
-                Type modType = modules[i].GetType();
-                ModuleRequirementCacheEntry req = ModuleRequirementsCache.GetOrAdd(modType, BuildModuleRequirements);
-
-                for (int r = 0; r < req.RequiredAll.Length; r++)
+                IParticleSpawnModule mod = modules[i];
+                ComponentTypes required = mod.RequiredComponents;
+                if (required.Count > 0 && !mergedTypes.HasAll(in required))
                 {
-                    if (!req.RequiredAll[r].Predicate(mergedTypes))
-                        throw new InvalidOperationException($"粒子发射器 '{Name}' 中模块 '{modType.Name}' 依赖组件 {req.RequiredAll[r].Type.Name}，但未挂载提供该组件的模块。");
+                    string missing = FormatMissingComponents(in required, in mergedTypes);
+                    throw new InvalidOperationException($"粒子发射器 '{Name}' 中模块 '{mod.GetType().Name}' 依赖组件 {missing}，但未挂载提供该组件的模块。");
                 }
 
-                for (int r = 0; r < req.RequiredAny.Length; r++)
+                ComponentTypes requiredAny = mod.RequiredAnyComponents;
+                if (requiredAny.Count > 0 && !mergedTypes.HasAny(in requiredAny))
                 {
-                    Func<ComponentTypes, bool>[] preds = req.RequiredAny[r].Predicates;
-                    bool satisfied = false;
-                    for (int p = 0; p < preds.Length; p++)
-                    {
-                        if (preds[p](mergedTypes))
-                        {
-                            satisfied = true;
-                            break;
-                        }
-                    }
-
-                    if (!satisfied)
-                        throw new InvalidOperationException($"粒子发射器 '{Name}' 中模块 '{modType.Name}' 依赖组件 {req.RequiredAny[r].DisplayNames}，但未挂载提供其中任一组件的模块。");
+                    string candidates = FormatAnyComponents(in requiredAny);
+                    throw new InvalidOperationException($"粒子发射器 '{Name}' 中模块 '{mod.GetType().Name}' 依赖组件 {candidates}，但未挂载提供其中任一组件的模块。");
                 }
             }
         }
 
-        private static ModuleRequirementCacheEntry BuildModuleRequirements(Type modType)
+        private static string FormatMissingComponents(in ComponentTypes required, in ComponentTypes mergedTypes)
         {
-            var reqAllList = new List<(Type, Func<ComponentTypes, bool>)>();
-            var reqAllSeen = new HashSet<Type>();
-            foreach (RequiresComponentsAttribute attr in modType.GetCustomAttributes<RequiresComponentsAttribute>(inherit: true))
+            StringBuilder sb = new();
+            foreach (ComponentType compType in required)
             {
-                foreach (Type compType in attr.ComponentTypes)
+                if (!mergedTypes.Contains(compType))
                 {
-                    if (compType is null || !reqAllSeen.Add(compType))
-                        continue;
-
-                    Func<ComponentTypes, bool>? pred = GetComponentPresencePredicate(compType);
-                    if (pred is not null)
-                        reqAllList.Add((compType, pred));
+                    if (sb.Length > 0)
+                        sb.Append('、');
+                    sb.Append(compType.Type.Name);
                 }
             }
 
-            var reqAnyList = new List<(string, Func<ComponentTypes, bool>[])>();
-            foreach (RequiresAnyComponentAttribute attr in modType.GetCustomAttributes<RequiresAnyComponentAttribute>(inherit: true))
-            {
-                var preds = new List<Func<ComponentTypes, bool>>();
-                var names = new List<string>();
-                foreach (Type compType in attr.ComponentTypes)
-                {
-                    if (compType is null)
-                        continue;
-
-                    Func<ComponentTypes, bool>? pred = GetComponentPresencePredicate(compType);
-                    if (pred is not null)
-                    {
-                        preds.Add(pred);
-                        names.Add(compType.Name);
-                    }
-                }
-
-                if (preds.Count > 0)
-                    reqAnyList.Add((string.Join(" 或 ", names), preds.ToArray()));
-            }
-
-            return new ModuleRequirementCacheEntry(reqAllList.ToArray(), reqAnyList.ToArray());
+            return sb.ToString();
         }
 
-        private static Func<ComponentTypes, bool>? GetComponentPresencePredicate(Type compType)
+        private static string FormatAnyComponents(in ComponentTypes requiredAny)
         {
-            return ComponentPresencePredicates.GetOrAdd(compType, static t =>
+            StringBuilder sb = new();
+            foreach (ComponentType compType in requiredAny)
             {
-                if (!t.IsValueType || !typeof(IComponent).IsAssignableFrom(t) || t.ContainsGenericParameters)
-                    return null;
+                if (sb.Length > 0)
+                    sb.Append(" 或 ");
+                sb.Append(compType.Type.Name);
+            }
 
-                MethodInfo closed = HasComponentMethodDef.MakeGenericMethod(t);
-                return (Func<ComponentTypes, bool>)Delegate.CreateDelegate(typeof(Func<ComponentTypes, bool>), closed);
-            });
+            return sb.ToString();
         }
-
-        private static bool HasComponentGeneric<T>(ComponentTypes types) where T : struct, IComponent => types.Has<T>();
 
         /// <summary>不可变 <see cref="ParticleEmitter"/> 蓝图对应的独立工作线程播放态，仅持有每实例计时游标与生成规则状态。</summary>
         private sealed class ParticleEmitterPlayback : IParticleEmitter
         {
             private readonly ParticleEmitter _blueprint;
-#if DEBUG
-            private ParticleEmitter _activeBlueprint;
-            private object?[]? _ruleStates;
-#else
             private readonly object?[]? _ruleStates;
-#endif
 
             private float _delayElapsed;
             private float _elapsed;
@@ -373,12 +293,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
             public ParticleEmitterPlayback(ParticleEmitter blueprint)
             {
                 _blueprint = blueprint;
-#if DEBUG
-                _activeBlueprint = blueprint.EffectiveBlueprint;
-                _ruleStates = CreateRuleStates(_activeBlueprint._rules);
-#else
                 _ruleStates = CreateRuleStates(blueprint._rules);
-#endif
             }
 
             private static object?[]? CreateRuleStates(IParticleSpawnRule[] rules)
@@ -400,28 +315,8 @@ namespace Apotheosis.Runtime.Particles.Emitters
                 return states;
             }
 
-#if DEBUG
-            private ParticleEmitter ResolveActiveBlueprint()
-            {
-                ParticleEmitter current = _blueprint.EffectiveBlueprint;
-                if (!ReferenceEquals(current, _activeBlueprint))
-                {
-                    _activeBlueprint = current;
-                    _ruleStates = CreateRuleStates(current._rules);
-                    _delayElapsed = 0f;
-                    _elapsed = 0f;
-                    _hasTicked = false;
-                    _completed = false;
-                }
-                return current;
-            }
-#else
-            private ParticleEmitter ResolveActiveBlueprint() => _blueprint;
-#endif
-
             public void Reset()
             {
-                ParticleEmitter bp = ResolveActiveBlueprint();
                 _delayElapsed = 0f;
                 _elapsed = 0f;
                 _hasTicked = false;
@@ -429,18 +324,18 @@ namespace Apotheosis.Runtime.Particles.Emitters
 
                 if (_ruleStates is not null)
                 {
-                    IParticleSpawnRule[] rules = bp._rules;
+                    IParticleSpawnRule[] rules = _blueprint._rules;
                     for (int i = 0; i < rules.Length; i++)
                         rules[i].ResetState(_ruleStates[i]);
                 }
             }
 
             public void EmitBurst(in ParticleEmitContext ctx, int count, ref ParticleRandom rng)
-                => ResolveActiveBlueprint().EmitBurstOnWorker(in ctx, count, ref rng);
+                => _blueprint.EmitBurstOnWorker(in ctx, count, ref rng);
 
             public void Tick(in ParticleEmitContext ctx, float deltaTime, ref ParticleRandom rng)
             {
-                ParticleEmitter bp = ResolveActiveBlueprint();
+                ParticleEmitter bp = _blueprint;
                 if (_completed || !(deltaTime > 0f) || !float.IsFinite(deltaTime))
                     return;
 
@@ -465,7 +360,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
 
                 if (!loop && duration == 0f)
                 {
-                    totalToEmit += EvaluateRules(bp, 0f, 0f, deltaTime, includeStart: true, emissionCap, in ctx, ref rng);
+                    totalToEmit += EvaluateRules(0f, 0f, deltaTime, includeStart: true, emissionCap, in ctx, ref rng);
                     _hasTicked = true;
                     _completed = true;
                 }
@@ -478,7 +373,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
                     float next = reachedEnd ? duration : prev + deltaTime;
 
                     if (stepDt > 0f || !_hasTicked)
-                        totalToEmit += EvaluateRules(bp, prev, next, stepDt, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
+                        totalToEmit += EvaluateRules(prev, next, stepDt, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
 
                     _elapsed = next;
                     _hasTicked = true;
@@ -489,7 +384,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
                 {
                     float prev = _elapsed;
                     float next = prev + deltaTime;
-                    totalToEmit += EvaluateRules(bp, prev, next, deltaTime, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
+                    totalToEmit += EvaluateRules(prev, next, deltaTime, includeStart: !_hasTicked, emissionCap, in ctx, ref rng);
                     _elapsed = next;
                     _hasTicked = true;
                 }
@@ -508,7 +403,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
                         // 按本步剩余预算递减传入，触达单步上限后仅推进时间游标不再多余求值或空耗 RNG
                         long remainingCap = emissionCap - totalToEmit;
                         if (remainingCap > 0)
-                            totalToEmit += EvaluateRules(bp, prev, next, stepDt, includeStart: !_hasTicked, remainingCap, in ctx, ref rng);
+                            totalToEmit += EvaluateRules(prev, next, stepDt, includeStart: !_hasTicked, remainingCap, in ctx, ref rng);
 
                         remaining = reachedEnd ? remaining - toEnd : 0f;
                         if (reachedEnd)
@@ -532,9 +427,9 @@ namespace Apotheosis.Runtime.Particles.Emitters
                     bp.EmitBurstOnWorker(in ctx, (int)totalToEmit, ref rng);
             }
 
-            private long EvaluateRules(ParticleEmitter bp, float prevTime, float nextTime, float stepDt, bool includeStart, long emissionCap, in ParticleEmitContext emitCtx, ref ParticleRandom rng)
+            private long EvaluateRules(float prevTime, float nextTime, float stepDt, bool includeStart, long emissionCap, in ParticleEmitContext emitCtx, ref ParticleRandom rng)
             {
-                IParticleSpawnRule[] rules = bp._rules;
+                IParticleSpawnRule[] rules = _blueprint._rules;
                 if (rules.Length == 0 || emissionCap <= 0)
                     return 0;
 

@@ -223,6 +223,39 @@ namespace Apotheosis.Runtime.Particles.Emitters
             return new Quaternion(sqrt1MinusU1 * sin2, sqrt1MinusU1 * cos2, sqrtU1 * sin3, sqrtU1 * cos3);
         }
 
+        /// <summary>混合空间坐标、速度与随机位生成 <c>[0, 1)</c> 内的稳定粒子噪声种子。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float ComputeSpatialSeed(Vector3 position, Vector3 velocity, uint randBits)
+        {
+            uint px = unchecked((uint)(int)MathF.Floor(position.X));
+            uint py = unchecked((uint)(int)MathF.Floor(position.Y));
+            uint vx = unchecked((uint)(int)MathF.Round(velocity.X * 16f));
+            uint vy = unchecked((uint)(int)MathF.Round(velocity.Y * 16f));
+            uint h = (px * 73856093u) ^ (py * 19349663u) ^ (vx * 83492791u) ^ (vy * 2971215073u) ^ randBits;
+            return FinalizeSpatialSeed(h);
+        }
+
+        /// <summary>混合空间坐标、随机位与可选批次索引生成 <c>[0, 1)</c> 内的稳定粒子噪声种子。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float ComputeSpatialSeed(Vector3 position, uint randBits, int index = 0)
+        {
+            uint px = unchecked((uint)(int)MathF.Floor(position.X));
+            uint py = unchecked((uint)(int)MathF.Floor(position.Y));
+            uint h = (px * 73856093u) ^ (py * 19349663u) ^ randBits ^ unchecked((uint)index * 2654435761u);
+            return FinalizeSpatialSeed(h);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float FinalizeSpatialSeed(uint h)
+        {
+            h ^= h >> 16;
+            h *= 0x7feb352du;
+            h ^= h >> 15;
+            h *= 0x846ca68bu;
+            h ^= h >> 16;
+            return (h & 0x00FFFFFFu) * Inv24Bit;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static ulong MixSeed(ulong z)
         {
