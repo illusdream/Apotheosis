@@ -1,6 +1,9 @@
 import { create } from 'zustand';
-import { assetsApi, liveLinkApi, rpcClient } from '../api/rpcClient';
-import { inferAssetKind, type AssetDocument, type AssetKind, type AssetTemplate, type AssetTreeNode, type WorkspaceInfo } from '../types/assets';
+import { assetsApi, fetchTimelineSchema, liveLinkApi, rpcClient } from '../api/rpcClient';
+import {
+  inferAssetKind, type AssetDocument, type AssetKind, type AssetTemplate, type AssetTreeNode,
+  type TimelineSchemaSnapshot, type WorkspaceInfo,
+} from '../types/assets';
 import type {
   LiveLinkConnectionState, LiveLinkHelloInfo, LiveLinkPreviewState, LiveLinkPropertySchema,
   LiveLinkStateSnapshot, LiveLinkTargetInfo, LiveLinkTypeSchema, LiveLinkWriteResult,
@@ -44,6 +47,12 @@ export interface ViewportState {
   showGrid: boolean; showScaleBar: boolean; showPlayerDummy: boolean; showCameraFrame: boolean; cameraPreset: CameraPreset;
 }
 
+export interface TimelineSchemaStoreState {
+  snapshot: TimelineSchemaSnapshot | null;
+  loading: boolean;
+  error: string | null;
+}
+
 export interface LiveLinkStoreState {
   connectionState: LiveLinkConnectionState; pipeName: string; hello: LiveLinkHelloInfo | null;
   schemas: LiveLinkTypeSchema[]; targets: LiveLinkTargetInfo[]; lastError: string | null;
@@ -68,6 +77,7 @@ interface EditorState extends ActiveDocMirror {
   rpcConnected: boolean; workspace: WorkspaceInfo | null; assetTree: AssetTreeNode[]; treeLoading: boolean;
   statusMessage: string | null;
   viewport: ViewportState; liveLink: LiveLinkStoreState;
+  timelineSchema: TimelineSchemaStoreState;
   cachedSchemas: LiveLinkTypeSchema[]; cachedSchemasAt: number | null;
   openPanelIds: string[];
   _focusPanel?: (panelId: string) => void;
@@ -84,6 +94,8 @@ interface EditorState extends ActiveDocMirror {
   }) => void;
   focusPanel: (panelId: string) => void; togglePanel: (panelId: string) => void; closePanel: (panelId: string) => void; resetLayout: () => void; setStatus: (msg: string | null) => void;
   initRpc: () => void; refreshTree: () => Promise<void>;
+  loadTimelineSchema: () => Promise<void>;
+  refreshTimelineSchema: () => Promise<void>;
   openAsset: (path: string, opts?: { skipDirtyConfirm?: boolean }) => Promise<void>;
   switchTab: (path: string) => void;
   closeTab: (path: string, opts?: { force?: boolean }) => boolean;
@@ -117,9 +129,32 @@ const DEFAULT_LIVELINK: LiveLinkStoreState = {
   timelineSlotMappings: {}, activePreview: null,
 };
 
+const DEFAULT_TIMELINE_SCHEMA: TimelineSchemaStoreState = {
+  snapshot: null,
+  loading: false,
+  error: null,
+};
+
 const pendingPropWrites = new Map<string, { values: Record<string, unknown>; callbacks: Array<(res: LiveLinkWriteResult) => void> }>();
 let writeFlushTimer: number | null = null;
 let rpcInitialized = false;
+
+type BeforeSaveFlusher = () => boolean;
+const beforeSaveFlushers = new Set<BeforeSaveFlusher>();
+
+/** Register a synchronous draft-flushing callback invoked right before `saveAsset` serializes the document. */
+export function registerBeforeSaveFlusher(flusher: BeforeSaveFlusher): () => void {
+  beforeSaveFlushers.add(flusher);
+  return () => { beforeSaveFlushers.delete(flusher); };
+}
+
+function flushBeforeSave(): boolean {
+  let ok = true;
+  for (const fn of beforeSaveFlushers) {
+    if (!fn()) ok = false;
+  }
+  return ok;
+}
 
 interface PersistedSchemaCache {
   schemas: LiveLinkTypeSchema[];
@@ -251,6 +286,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     openTabs: [], activeAssetPath: null, activeKind: null, document: null, dirty: false, docRevision: 0,
     undoStack: [], redoStack: [], canUndo: false, canRedo: false, statusMessage: null,
     viewport: { ...DEFAULT_VIEWPORT }, liveLink: { ...DEFAULT_LIVELINK },
+    timelineSchema: { ...DEFAULT_TIMELINE_SCHEMA },
     cachedSchemas: initialSchemaCache.schemas, cachedSchemasAt: initialSchemaCache.cachedAt,
     openPanelIds: EDITOR_PANELS.map((p) => p.id),
 
@@ -274,10 +310,26 @@ export const useEditorStore = create<EditorState>((set, get) => {
         if (!connected) return;
         void assetsApi.getWorkspaceInfo().then((workspace) => set({ workspace })).catch(() => undefined);
         void get().refreshTree();
+        void get().loadTimelineSchema();
         void liveLinkApi.getState().then((snap) => get().applyLiveLinkSnapshot(snap)).catch(() => undefined);
       });
       rpcClient.onEvent('livelink.stateChanged', (data) => get().applyLiveLinkSnapshot(liveLinkApi.normalizeSnapshot(data)));
       rpcClient.start();
+    },
+
+    loadTimelineSchema: async () => {
+      set((s) => ({ timelineSchema: { ...s.timelineSchema, loading: true, error: null } }));
+      try {
+        const snapshot = await fetchTimelineSchema();
+        set({ timelineSchema: { snapshot, loading: false, error: null } });
+      } catch (err) {
+        const msg = errMsg(err);
+        set((s) => ({ timelineSchema: { snapshot: s.timelineSchema.snapshot, loading: false, error: msg } }));
+      }
+    },
+
+    refreshTimelineSchema: async () => {
+      await get().loadTimelineSchema();
     },
 
     refreshTree: async () => {
@@ -339,20 +391,28 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     saveAsset: async () => {
+      if (!flushBeforeSave()) {
+        set({ statusMessage: '保存已中止：存在未修正的扩展 JSON 语法错误' });
+        return false;
+      }
       const { activeAssetPath: savedPath, document, docRevision: savedRevision } = get();
       if (!savedPath || !document) return false;
       try {
-        await assetsApi.writeFile(savedPath, JSON.stringify(document, null, 2));
+        const res = await assetsApi.writeFile(savedPath, JSON.stringify(document, null, 2));
+        const warnings = Array.isArray(res?.warnings) ? res.warnings : [];
+        const warnSuffix = warnings.length > 0 ? `（${warnings.length} 条兼容性告警）` : '';
         set((s) => {
           const idx = s.openTabs.findIndex((t) => t.path === savedPath);
-          if (idx < 0) return { statusMessage: `已保存 ${savedPath}` };
+          if (idx < 0) return { statusMessage: `已保存 ${savedPath}${warnSuffix}` };
           const tab = s.openTabs[idx];
           const unchanged = tab.docRevision === savedRevision;
           const openTabs = s.openTabs.slice();
           if (unchanged) openTabs[idx] = { ...tab, dirty: false };
           return {
             ...syncActiveTab(openTabs, s.activeAssetPath, s.docRevision),
-            statusMessage: unchanged ? `已保存 ${savedPath}` : `已保存 ${savedPath}（存在更新修改尚未保存）`,
+            statusMessage: unchanged
+              ? `已保存 ${savedPath}${warnSuffix}`
+              : `已保存 ${savedPath}${warnSuffix}（存在更新修改尚未保存）`,
           };
         });
         return true;
@@ -486,7 +546,12 @@ export const useEditorStore = create<EditorState>((set, get) => {
 
     setLiveLinkOptions: (patch) => set((s) => ({ liveLink: { ...s.liveLink, ...patch } })),
     setTimelineSlotMapping: (slotId, targetId) =>
-      set((s) => ({ liveLink: { ...s.liveLink, timelineSlotMappings: { ...s.liveLink.timelineSlotMappings, [slotId]: targetId } } })),
+      set((s) => {
+        const next = { ...s.liveLink.timelineSlotMappings };
+        if (targetId) next[slotId] = targetId;
+        else delete next[slotId];
+        return { liveLink: { ...s.liveLink, timelineSlotMappings: next } };
+      }),
 
     queueWriteProps: (target, values, onResult) => {
       let entry = pendingPropWrites.get(target);

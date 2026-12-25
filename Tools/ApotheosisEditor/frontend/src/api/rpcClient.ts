@@ -1,4 +1,4 @@
-import { inferAssetKind, type AssetKind, type AssetTemplate, type AssetTreeNode, type WorkspaceInfo } from '../types/assets';
+import { inferAssetKind, type AssetKind, type AssetTemplate, type AssetTreeNode, type TimelineSchemaSnapshot, type WorkspaceInfo } from '../types/assets';
 import {
   normalizeConnectionState, type LiveLinkPreviewState, type LiveLinkReadPropsResult,
   type LiveLinkStateSnapshot, type LiveLinkWriteResult, type PreviewAnimParams,
@@ -140,7 +140,8 @@ export const assetsApi = {
     if (typeof obj?.content === 'string') return JSON.parse(obj.content) as T;
     return res as T;
   },
-  writeFile: (path: string, content: string) => rpcClient.call<void>('assets.writeFile', { path, json: content }),
+  writeFile: (path: string, content: string) =>
+    rpcClient.call<{ path?: string; kind?: string; bytesWritten?: number; warnings?: string[] } | void>('assets.writeFile', { path, json: content }),
   createAsset: (path: string, kind: AssetKind, template: AssetTemplate = 'empty') =>
     rpcClient.call<{ path?: string; rawText?: string; content?: string }>('assets.createAsset', { path, kind, template }),
   deleteFile: (path: string) => rpcClient.call<void>('assets.deleteFile', { path }),
@@ -163,3 +164,7 @@ export const liveLinkApi = {
   stopPreview: () => rpcClient.call<{ mode: string }>('livelink.stopPreview'),
   normalizeSnapshot,
 };
+
+export function fetchTimelineSchema(): Promise<TimelineSchemaSnapshot> {
+  return rpcClient.call<TimelineSchemaSnapshot>('timeline.getSchema');
+}

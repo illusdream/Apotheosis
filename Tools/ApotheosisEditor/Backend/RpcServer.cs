@@ -36,6 +36,7 @@ public sealed class RpcServer : IAsyncDisposable
 
     private readonly AssetService _assets;
     private readonly LiveLinkBridge _liveLink;
+    private readonly TimelineSchemaService _timelineSchema;
     private readonly string _wwwrootPath;
     private readonly int _preferredPort;
     private readonly ConcurrentDictionary<Guid, ClientConnection> _clients = new();
@@ -48,10 +49,11 @@ public sealed class RpcServer : IAsyncDisposable
     public string RpcUrl => $"ws://127.0.0.1:{Port}/rpc";
 
     /// <summary>创建本地环回静态资源与 JSON-RPC 服务器。</summary>
-    public RpcServer(AssetService assets, LiveLinkBridge liveLink, string? wwwrootPath = null, int preferredPort = DefaultPort)
+    public RpcServer(AssetService assets, LiveLinkBridge liveLink, string? wwwrootPath = null, int preferredPort = DefaultPort, TimelineSchemaService? timelineSchema = null)
     {
         _assets = assets ?? throw new ArgumentNullException(nameof(assets));
         _liveLink = liveLink ?? throw new ArgumentNullException(nameof(liveLink));
+        _timelineSchema = timelineSchema ?? _assets.TimelineSchema;
         _wwwrootPath = string.IsNullOrWhiteSpace(wwwrootPath) ? Path.Combine(AppContext.BaseDirectory, "wwwroot") : Path.GetFullPath(wwwrootPath);
         _preferredPort = preferredPort;
         _liveLink.StateChanged += OnLiveLinkStateChanged;
@@ -255,6 +257,7 @@ public sealed class RpcServer : IAsyncDisposable
         "assets.createAsset" => _assets.CreateAsset(ReqStr(p, "path"), ReqStr(p, "kind"), OptStr(p, "template")),
         "assets.deleteFile" => _assets.DeleteFile(ReqStr(p, "path")),
         "assets.renameFile" => _assets.RenameFile(ReqStr(p, "oldPath"), ReqStr(p, "newPath")),
+        "timeline.getSchema" => _timelineSchema.GetSnapshot(),
         "livelink.connect" => await _liveLink.ConnectAsync(OptStr(p, "pipeName"), ct).ConfigureAwait(false),
         "livelink.disconnect" => await _liveLink.DisconnectAsync().ConfigureAwait(false),
         "livelink.getState" => _liveLink.GetState(),

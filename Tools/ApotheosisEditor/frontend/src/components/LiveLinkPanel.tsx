@@ -136,7 +136,7 @@ function PropertyControl({ prop, value, disabled, onChange }: { prop: LiveLinkPr
     );
   }
 
-  if (vt === 'vec2' || vt === 'vec3' || vt === 'quat') {
+  if (vt === 'vec2' || vt === 'vec3' || vt === 'vec4' || vt === 'quat') {
     const len = vt === 'vec2' ? 2 : vt === 'vec3' ? 3 : 4;
     const arr = asNumArray(value, len, 0);
     return (

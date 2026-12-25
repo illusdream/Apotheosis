@@ -1,5 +1,6 @@
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
+export type Vec4 = [number, number, number, number];
 export type Quat = [number, number, number, number];
 export type ColorRgba = [number, number, number, number];
 export interface Transform3D { pos: Vec3; rot: Quat; scale: Vec3; }
@@ -14,7 +15,7 @@ export const COMPOSITE_ARM_STRETCH_VALUES: readonly CompositeArmStretchAmount[] 
 
 export type KnownValueType =
   | 'bool' | 'int' | 'float' | 'double' | 'string' | 'angle'
-  | 'vec2' | 'vec3' | 'quat' | 'color' | 'transform3d'
+  | 'vec2' | 'vec3' | 'vec4' | 'quat' | 'color' | 'transform3d'
   | 'CompositeArmStretchAmount' | (string & {});
 
 // .skel (Runtime/Animation/Serialization/SkeletonData.cs)
@@ -55,6 +56,61 @@ export type TimelineTrackData =
   | TimelinePropertyTrackData | TimelineEventTrackData | TimelineWindowTrackData | TimelineAnimationTrackData;
 export interface TimelineSlotData { slotId: string; targetType: string; tracks: TimelineTrackData[]; }
 export interface TimelineData { version?: number; name: string; duration: number; wrap: WrapMode; slots: TimelineSlotData[]; }
+
+export interface TimelineTargetSchema {
+  key: string;
+  typeName: string;
+  fullTypeName: string;
+}
+
+export interface TimelineFieldSchema {
+  name: string;
+  valueType: string;
+  nullable: boolean;
+  enumValues: string[] | null;
+  hasDefault?: boolean;
+  defaultValue?: unknown;
+  summary: string | null;
+}
+
+export interface TimelinePolymorphicNodeSchema {
+  typeId: string;
+  typeName: string;
+  targetFullTypeName: string | null;
+  compatibleTargets: string[];
+  summary: string | null;
+  fields: TimelineFieldSchema[];
+}
+
+export interface TimelinePropertyMemberSchema {
+  name: string;
+  valueType: string;
+  canRead: boolean;
+  canWrite: boolean;
+}
+
+export interface TimelinePropertyHostSchema {
+  typeName: string;
+  fullTypeName: string;
+  properties: TimelinePropertyMemberSchema[];
+}
+
+export interface TimelineEditorSchema {
+  version: number;
+  targets: TimelineTargetSchema[];
+  events: TimelinePolymorphicNodeSchema[];
+  windows: TimelinePolymorphicNodeSchema[];
+  properties: TimelinePropertyHostSchema[];
+}
+
+export type TimelineSchemaStatus = 'ready' | 'not_built' | 'error';
+
+export interface TimelineSchemaSnapshot {
+  status: TimelineSchemaStatus;
+  message: string | null;
+  generatedAtUtc: string | null;
+  schema: TimelineEditorSchema | null;
+}
 
 export type AssetKind = 'skel' | 'anim' | 'timeline';
 export type AssetDocument = SkeletonData | AnimationClipData | TimelineData;

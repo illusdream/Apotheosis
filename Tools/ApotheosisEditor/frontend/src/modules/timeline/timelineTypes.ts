@@ -1,8 +1,9 @@
 import type {
   AssetTreeNode, BlendEnvelopeData, ClipBlendMode, CurveInterpolation, EaseType, KeyframeData, KnownValueType,
-  PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData, TimelineEventNodeData,
-  TimelineEventTrackData, TimelinePropertyTrackData, TimelineSlotData, TimelineTrackData, TimelineWindowNodeData,
-  TimelineWindowTrackData, TransitionMode, WrapMode,
+  PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData, TimelineEditorSchema,
+  TimelineEventNodeData, TimelineEventTrackData, TimelineFieldSchema, TimelinePolymorphicNodeSchema,
+  TimelinePropertyHostSchema, TimelinePropertyTrackData, TimelineSlotData, TimelineTrackData,
+  TimelineWindowNodeData, TimelineWindowTrackData, TransitionMode, WrapMode,
 } from '../../types/assets';
 import type { LiveLinkPropertySchema, LiveLinkTypeSchema } from '../../types/livelink';
 import type { LiveLinkStoreState } from '../../store/editorStore';
@@ -21,7 +22,7 @@ export const BLEND_MODES: readonly ClipBlendMode[] = ['Override', 'Additive'];
 export const TRANSITION_MODES: readonly TransitionMode[] = ['CrossFade', 'Inertialize'];
 export const INTERP_MODES: readonly CurveInterpolation[] = ['Ease', 'Step', 'Hermite'];
 export const EASE_TYPES: readonly EaseType[] = ['Linear', 'InQuad', 'OutQuad', 'InOutQuad', 'InCubic', 'OutCubic', 'InOutCubic', 'SmoothStep', 'Bell'];
-export const VALUE_TYPES: readonly KnownValueType[] = ['float', 'angle', 'vec2', 'vec3', 'quat', 'color', 'bool', 'int', 'string', 'CompositeArmStretchAmount', 'transform3d'];
+export const VALUE_TYPES: readonly KnownValueType[] = ['float', 'angle', 'vec2', 'vec3', 'vec4', 'quat', 'color', 'bool', 'int', 'string', 'CompositeArmStretchAmount', 'transform3d'];
 export const TRACK_META: Record<TrackKind, { label: string; badge: string; color: string }> = {
   property: { label: '属性轨', badge: 'P', color: '#3F51B5' },
   animation: { label: '动画轨', badge: 'A', color: '#009688' },
@@ -86,18 +87,108 @@ export function collectAnimNodes(tree: readonly AssetTreeNode[]): { path: string
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export function resolveSlotSchema(slotId: string, liveLink: LiveLinkStoreState): { targetId: string | null; schema: LiveLinkTypeSchema | null; writableProps: LiveLinkPropertySchema[] } {
-  const mappedId = liveLink.timelineSlotMappings[slotId] || slotId;
-  const target = liveLink.targets.find((t) => t.id === mappedId) ?? null;
-  if (!target) return { targetId: null, schema: null, writableProps: [] };
-  const schema = liveLink.schemas.find((s) => s.type === target.type || s.name === target.type) ?? null;
-  return { targetId: target.id, schema, writableProps: (schema?.properties ?? []).filter((p) => p.canWrite) };
+export function editorPropertyHostToLiveLinkSchema(host: TimelinePropertyHostSchema): LiveLinkTypeSchema {
+  return {
+    type: host.fullTypeName,
+    name: host.typeName,
+    properties: (host.properties ?? []).map((p) => ({
+      id: p.name,
+      valueType: p.valueType,
+      canRead: p.canRead,
+      canWrite: p.canWrite,
+    })),
+  };
+}
+
+export function resolveSlotTargetFullTypeName(
+  targetType: string | null | undefined,
+  editorSchema: TimelineEditorSchema | null | undefined,
+): string | null {
+  const clean = (targetType ?? '').trim();
+  if (!clean) return null;
+  if (editorSchema) {
+    const byKey = editorSchema.targets.find((t) => t.key === clean);
+    if (byKey) return byKey.fullTypeName;
+    const byFullOrName = editorSchema.targets.find((t) => t.fullTypeName === clean || t.typeName === clean);
+    if (byFullOrName) return byFullOrName.fullTypeName;
+    const byPropHost = editorSchema.properties.find((h) => h.fullTypeName === clean || h.typeName === clean);
+    if (byPropHost) return byPropHost.fullTypeName;
+  }
+  return clean;
+}
+
+export interface ResolvedSlotSchema {
+  targetId: string | null;
+  schema: LiveLinkTypeSchema | null;
+  writableProps: LiveLinkPropertySchema[];
+  source: 'online' | 'editor' | 'cache' | 'none';
+}
+
+export function resolveSlotSchema(
+  slot: Pick<TimelineSlotData, 'slotId' | 'targetType'>,
+  liveLink: LiveLinkStoreState,
+  editorSchema?: TimelineEditorSchema | null,
+  cachedSchemas?: readonly LiveLinkTypeSchema[],
+): ResolvedSlotSchema {
+  // 1. Online LiveLink hit takes highest priority
+  const mappedId = liveLink.timelineSlotMappings[slot.slotId] || slot.slotId;
+  const target = liveLink.connectionState === 'connected'
+    ? (liveLink.targets.find((t) => t.id === mappedId) ?? null)
+    : null;
+  if (target) {
+    const schema = liveLink.schemas.find((s) => s.type === target.type || s.name === target.type) ?? null;
+    if (schema) {
+      return {
+        targetId: target.id,
+        schema,
+        writableProps: (schema.properties ?? []).filter((p) => p.canWrite),
+        source: 'online',
+      };
+    }
+  }
+
+  const targetTypeClean = (slot.targetType ?? '').trim();
+  const resolvedFull = resolveSlotTargetFullTypeName(targetTypeClean, editorSchema);
+
+  // 2. Offline compile-time editorSchema match via slot.targetType -> targets.fullTypeName -> properties (or direct class name)
+  if (editorSchema && targetTypeClean) {
+    const host = editorSchema.properties.find(
+      (h) => h.fullTypeName === resolvedFull || h.fullTypeName === targetTypeClean || h.typeName === targetTypeClean,
+    ) ?? null;
+    if (host) {
+      const schema = editorPropertyHostToLiveLinkSchema(host);
+      return {
+        targetId: target?.id ?? null,
+        schema,
+        writableProps: schema.properties.filter((p) => p.canWrite),
+        source: 'editor',
+      };
+    }
+  }
+
+  // 3. Fallback to cached LiveLink schemas
+  if (cachedSchemas && cachedSchemas.length > 0 && targetTypeClean) {
+    const cached = cachedSchemas.find(
+      (s) => s.type === resolvedFull || s.type === targetTypeClean || s.name === targetTypeClean,
+    ) ?? null;
+    if (cached) {
+      return {
+        targetId: target?.id ?? null,
+        schema: cached,
+        writableProps: (cached.properties ?? []).filter((p) => p.canWrite),
+        source: 'cache',
+      };
+    }
+  }
+
+  return { targetId: target?.id ?? null, schema: null, writableProps: [], source: 'none' };
 }
 
 export function defaultValueForType(vt: KnownValueType): unknown {
   if (vt === 'bool') return false;
   if (vt === 'vec2') return [0, 0];
   if (vt === 'vec3') return [0, 0, 0];
+  if (vt === 'vec4') return [0, 0, 0, 0];
   if (vt === 'quat') return [0, 0, 0, 1];
   if (vt === 'color') return [255, 255, 255, 255];
   if (vt === 'CompositeArmStretchAmount') return 'Full';
@@ -105,16 +196,59 @@ export function defaultValueForType(vt: KnownValueType): unknown {
   return vt === 'string' ? '' : 0;
 }
 
-export function createSlot(existing: readonly TimelineSlotData[]): TimelineSlotData {
-  let n = existing.length + 1;
-  while (existing.some((s) => s.slotId === `slot_${n}`)) n++;
-  return { slotId: `slot_${n}`, targetType: '', tracks: [] };
+export function cloneJsonValue<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => cloneJsonValue(item)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = cloneJsonValue(v);
+  return out as T;
+}
+
+export function nextSlotIdForTargetType(
+  targetType: string,
+  existingSlots: readonly TimelineSlotData[],
+  ignoreSlotIdx = -1,
+): string {
+  const clean = targetType.trim();
+  const used = new Set<string>();
+  existingSlots.forEach((s, idx) => {
+    if (idx !== ignoreSlotIdx && s.slotId) used.add(s.slotId);
+  });
+  if (clean) {
+    let idx = 0;
+    while (used.has(`${clean}_${idx}`)) idx++;
+    return `${clean}_${idx}`;
+  }
+  let n = existingSlots.length + 1;
+  while (used.has(`slot_${n}`)) n++;
+  return `slot_${n}`;
+}
+
+export function isAutoGeneratedSlotId(slotId: string, oldTargetType?: string | null): boolean {
+  const id = (slotId ?? '').trim();
+  if (!id) return true;
+  if (/^slot_\d+$/.test(id)) return true;
+  const old = (oldTargetType ?? '').trim();
+  if (old) {
+    const prefix = `${old}_`;
+    if (id.startsWith(prefix) && /^\d+$/.test(id.slice(prefix.length))) return true;
+  }
+  return false;
+}
+
+export function createSlot(targetType?: string, existingSlots: readonly TimelineSlotData[] = []): TimelineSlotData {
+  const cleanTarget = (targetType ?? '').trim();
+  return {
+    slotId: nextSlotIdForTargetType(cleanTarget, existingSlots),
+    targetType: cleanTarget,
+    tracks: [],
+  };
 }
 
 export function createPropertyClip(start: number, duration: number, valueType: KnownValueType): PropertyClipData {
   const dur = clampTime(Math.max(0.05, duration), 0.05);
   const v0 = defaultValueForType(valueType);
-  const v1 = valueType === 'float' || valueType === 'double' ? 1 : v0;
+  const v1 = valueType === 'float' || valueType === 'double' ? 1 : cloneJsonValue(v0);
   const keys: KeyframeData[] = [{ t: 0, v: v0, mode: 'Ease', ease: 'Linear' }, { t: dur, v: v1, mode: 'Ease', ease: 'Linear' }];
   return { start: clampTime(start), duration: dur, clipIn: 0, speed: 1, weight: 1, blend: 'Override', envelope: ensureEnvelope(null), curve: { keys, preWrap: 'Clamp', postWrap: 'Clamp' } };
 }
@@ -125,9 +259,146 @@ export const createAnimationClip = (start: number, duration = 0.5, clipPath = ''
 });
 
 export const TIMELINE_POLYMORPHIC_TYPE_KEY = '$type' as const;
-export const getNodeTypeKey = (node: Record<string, unknown>): '$type' | 'type' => ('$type' in node ? '$type' : ('type' in node ? 'type' : '$type'));
-export const createEventNode = (t: number): TimelineEventNodeData => ({ [TIMELINE_POLYMORPHIC_TYPE_KEY]: 'Event', t: clampTime(t) });
-export const createWindowNode = (start: number, duration = 0.4): TimelineWindowNodeData => { const s = clampTime(start); return { [TIMELINE_POLYMORPHIC_TYPE_KEY]: 'Window', start: s, end: clampTime(s + Math.max(0.05, duration), s) }; };
+
+export function getNodeTypeId(node: Record<string, unknown>): string {
+  if (typeof node.$type === 'string') return node.$type;
+  if (typeof node.type === 'string') return node.type;
+  return '';
+}
+
+export function hasFieldDefault(field: TimelineFieldSchema): boolean {
+  if (typeof field.hasDefault === 'boolean') return field.hasDefault;
+  if (field.defaultValue !== undefined) return true;
+  if (field.nullable) return true;
+  return field.valueType !== 'json';
+}
+
+export function defaultValueForField(field: TimelineFieldSchema): unknown {
+  if (field.defaultValue !== undefined) return cloneJsonValue(field.defaultValue);
+  if (field.nullable) return null;
+  if (field.valueType === 'enum') return field.enumValues?.[0] ?? '';
+  if (field.valueType === 'byte' || field.valueType === 'short' || field.valueType === 'ushort') return 0;
+  if (field.valueType === 'json') return undefined;
+  return defaultValueForType(field.valueType as KnownValueType);
+}
+
+export function restoreNonNullDefaultForField(field: TimelineFieldSchema): unknown {
+  if (hasFieldDefault(field) && field.defaultValue !== null && field.defaultValue !== undefined) {
+    return cloneJsonValue(field.defaultValue);
+  }
+  if (field.valueType === 'enum') return field.enumValues?.[0] ?? '';
+  if (field.valueType === 'byte' || field.valueType === 'short' || field.valueType === 'ushort') return 0;
+  if (field.valueType === 'json') return {};
+  return defaultValueForType(field.valueType as KnownValueType);
+}
+
+export function buildDefaultFieldsForNode(def: TimelinePolymorphicNodeSchema): Record<string, unknown> {
+  const out: Record<string, unknown> = { [TIMELINE_POLYMORPHIC_TYPE_KEY]: def.typeId };
+  for (const field of def.fields ?? []) {
+    if (!hasFieldDefault(field)) continue;
+    const val = defaultValueForField(field);
+    if (val !== undefined) out[field.name] = val;
+  }
+  return out;
+}
+
+export function createEventNode(def: TimelinePolymorphicNodeSchema, t: number): TimelineEventNodeData {
+  return {
+    ...buildDefaultFieldsForNode(def),
+    [TIMELINE_POLYMORPHIC_TYPE_KEY]: def.typeId,
+    t: clampTime(t),
+  };
+}
+
+export function createWindowNode(def: TimelinePolymorphicNodeSchema, start: number, end?: number): TimelineWindowNodeData {
+  const s = clampTime(start);
+  const e = end !== undefined ? clampTime(Math.max(s, end), s) : clampTime(s + 0.4, s);
+  return {
+    ...buildDefaultFieldsForNode(def),
+    [TIMELINE_POLYMORPHIC_TYPE_KEY]: def.typeId,
+    start: s,
+    end: e,
+  };
+}
+
+export function switchPolymorphicNodeType<T extends TimelineEventNodeData | TimelineWindowNodeData>(
+  node: T,
+  oldDef: TimelinePolymorphicNodeSchema | null,
+  newDef: TimelinePolymorphicNodeSchema,
+  kind: 'event' | 'window',
+): T {
+  const reserved = new Set(kind === 'event' ? ['$type', 'type', 't'] : ['$type', 'type', 'start', 'end']);
+  const oldFieldMap = new Map<string, TimelineFieldSchema>();
+  for (const f of oldDef?.fields ?? []) oldFieldMap.set(f.name, f);
+
+  const newFieldNames = new Set<string>();
+  const next: Record<string, unknown> = {
+    [TIMELINE_POLYMORPHIC_TYPE_KEY]: newDef.typeId,
+  };
+  if (kind === 'event') {
+    next.t = (node as TimelineEventNodeData).t ?? 0;
+  } else {
+    const win = node as TimelineWindowNodeData;
+    next.start = win.start ?? 0;
+    next.end = win.end ?? next.start;
+  }
+
+  for (const field of newDef.fields ?? []) {
+    newFieldNames.add(field.name);
+    const oldField = oldFieldMap.get(field.name);
+    const prevVal = field.name in node ? node[field.name] : undefined;
+    let canInherit = Boolean(oldField && oldField.valueType === field.valueType && prevVal !== undefined);
+    if (canInherit && prevVal === null && !field.nullable) canInherit = false;
+    if (canInherit && field.valueType === 'enum' && prevVal !== null) {
+      canInherit = typeof prevVal === 'string' && Array.isArray(field.enumValues) && field.enumValues.includes(prevVal);
+    }
+
+    if (canInherit) {
+      next[field.name] = cloneJsonValue(prevVal);
+    } else if (hasFieldDefault(field)) {
+      const defVal = defaultValueForField(field);
+      if (defVal !== undefined) next[field.name] = defVal;
+    }
+  }
+
+  // Keep truly unknown extra fields (not belonging to old schema or new schema)
+  for (const [k, v] of Object.entries(node)) {
+    if (reserved.has(k) || oldFieldMap.has(k) || newFieldNames.has(k)) continue;
+    next[k] = cloneJsonValue(v);
+  }
+
+  return next as T;
+}
+
+export function isUniversalNode(def: TimelinePolymorphicNodeSchema): boolean {
+  const target = (def.targetFullTypeName ?? '').trim();
+  return !target || target === 'System.Object';
+}
+
+export function isNodeCompatibleWithSlot(
+  def: TimelinePolymorphicNodeSchema,
+  slotTargetType: string | null | undefined,
+): boolean {
+  const clean = (slotTargetType ?? '').trim();
+  if (!clean) return true;
+  if (isUniversalNode(def)) return true;
+  return Array.isArray(def.compatibleTargets) && def.compatibleTargets.includes(clean);
+}
+
+export function partitionCompatibleNodes(
+  defs: readonly TimelinePolymorphicNodeSchema[],
+  slotTargetType: string | null | undefined,
+): { compatible: TimelinePolymorphicNodeSchema[]; others: TimelinePolymorphicNodeSchema[] } {
+  const clean = (slotTargetType ?? '').trim();
+  if (!clean) return { compatible: [...defs], others: [] };
+  const compatible: TimelinePolymorphicNodeSchema[] = [];
+  const others: TimelinePolymorphicNodeSchema[] = [];
+  for (const def of defs) {
+    if (isNodeCompatibleWithSlot(def, clean)) compatible.push(def);
+    else others.push(def);
+  }
+  return { compatible, others };
+}
 
 export function createTrack(kind: TrackKind, opts?: { name?: string; property?: string; valueType?: KnownValueType }): TimelineTrackData {
   if (kind === 'property') {

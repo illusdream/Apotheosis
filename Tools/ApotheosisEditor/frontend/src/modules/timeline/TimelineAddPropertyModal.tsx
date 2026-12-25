@@ -6,7 +6,9 @@ import { ChevronDown, ChevronRight, Layers, Plus, Search, X } from 'lucide-react
 import { selectEffectiveSchemas, useEditorStore } from '../../store/editorStore';
 import type { KnownValueType, TimelineSlotData } from '../../types/assets';
 import type { LiveLinkTypeSchema } from '../../types/livelink';
-import { resolveSlotSchema, VALUE_TYPES } from './timelineTypes';
+import {
+  editorPropertyHostToLiveLinkSchema, resolveSlotSchema, resolveSlotTargetFullTypeName, VALUE_TYPES,
+} from './timelineTypes';
 
 export interface PropertyTrackRequest {
   property: string;
@@ -46,7 +48,7 @@ function propTypeColor(vt: KnownValueType): string {
   switch (vt) {
     case 'float': case 'double': return '#3F51B5';
     case 'angle': return '#009688';
-    case 'vec2': case 'vec3': return '#0288D1';
+    case 'vec2': case 'vec3': case 'vec4': return '#0288D1';
     case 'quat': case 'transform3d': return '#7E57C2';
     case 'color': return '#E91E63';
     case 'bool': case 'int': return '#F57C00';
@@ -58,6 +60,12 @@ function formatCacheTime(ts: number | null): string {
   if (!ts) return '已使用本地缓存 Schema';
   try { return `缓存时间：${new Date(ts).toLocaleString()}`; }
   catch { return '已使用本地缓存 Schema'; }
+}
+
+function formatIsoTime(iso: string | null | undefined): string {
+  if (!iso) return '已加载主 Mod 编译期离线 Schema';
+  try { return `编译期 Schema 生成时间：${new Date(iso).toLocaleString()}`; }
+  catch { return '已加载主 Mod 编译期离线 Schema'; }
 }
 
 const VALUE_TYPE_OPTIONS = VALUE_TYPES.map((vt) => ({ value: vt, label: shortTypeLabel(vt) }));
@@ -73,6 +81,8 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
   const liveLink = useEditorStore((s) => s.liveLink);
   const cachedSchemas = useEditorStore((s) => s.cachedSchemas);
   const cachedSchemasAt = useEditorStore((s) => s.cachedSchemasAt);
+  const timelineSchemaSnap = useEditorStore((s) => s.timelineSchema.snapshot);
+  const editorSchema = timelineSchemaSnap?.status === 'ready' ? timelineSchemaSnap.schema : null;
 
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Map<string, KnownValueType>>(() => new Map());
@@ -100,8 +110,8 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
   }, [slot]);
 
   const slotSchemaInfo = useMemo(
-    () => (slot ? resolveSlotSchema(slot.slotId, liveLink) : { targetId: null, schema: null, writableProps: [] }),
-    [slot, liveLink],
+    () => (slot ? resolveSlotSchema(slot, liveLink, editorSchema, cachedSchemas) : { targetId: null, schema: null, writableProps: [], source: 'none' as const }),
+    [slot, liveLink, editorSchema, cachedSchemas],
   );
 
   const effectiveSchemaInfo = useMemo(
@@ -113,11 +123,45 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
     [liveLink.connectionState, liveLink.schemas, cachedSchemas, cachedSchemasAt],
   );
 
+  const mergedSchemaInfo = useMemo<{
+    schemas: LiveLinkTypeSchema[];
+    mode: 'online' | 'editor' | 'cache' | 'fallback';
+  }>(() => {
+    const editorConverted = (editorSchema?.properties ?? []).map(editorPropertyHostToLiveLinkSchema);
+
+    if (effectiveSchemaInfo.source === 'online') {
+      // Merge online LiveLink schemas (priority) with compile-time offline schemas by full type name / simple name
+      const byType = new Map<string, LiveLinkTypeSchema>();
+      const seenNames = new Set<string>();
+      for (const s of effectiveSchemaInfo.schemas) {
+        byType.set(s.type || s.name, s);
+        seenNames.add(s.name);
+      }
+      for (const s of editorConverted) {
+        const key = s.type || s.name;
+        if (!byType.has(key) && !seenNames.has(s.name)) byType.set(key, s);
+      }
+      return { schemas: Array.from(byType.values()), mode: 'online' };
+    }
+
+    if (editorConverted.length > 0) {
+      return { schemas: editorConverted, mode: 'editor' };
+    }
+
+    if (effectiveSchemaInfo.source === 'cache' && effectiveSchemaInfo.schemas.length > 0) {
+      return { schemas: effectiveSchemaInfo.schemas, mode: 'cache' };
+    }
+
+    return { schemas: [FALLBACK_VANILLA_PLAYER_SCHEMA], mode: 'fallback' };
+  }, [effectiveSchemaInfo, editorSchema]);
+
   const normalizedQuery = search.trim().toLowerCase();
 
   const classGroups = useMemo<ClassGroupEntry[]>(() => {
-    const rawSchemas = effectiveSchemaInfo.schemas.length > 0 ? effectiveSchemaInfo.schemas : [FALLBACK_VANILLA_PLAYER_SCHEMA];
-    const matchedType = slotSchemaInfo.schema?.type ?? null;
+    const rawSchemas = mergedSchemaInfo.schemas;
+    const matchedFullType = slotSchemaInfo.schema?.type
+      ?? resolveSlotTargetFullTypeName(slot?.targetType, editorSchema);
+    const matchedSimpleName = slotSchemaInfo.schema?.name ?? (slot?.targetType?.trim() || null);
     const out: ClassGroupEntry[] = [];
 
     for (const schema of rawSchemas) {
@@ -130,7 +174,10 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
       }
       if (writable.length === 0) continue;
 
-      const isSlotMatched = matchedType !== null && (schema.type === matchedType || schema.name === slotSchemaInfo.schema?.name);
+      const isSlotMatched = Boolean(
+        (matchedFullType && schema.type === matchedFullType)
+        || (matchedSimpleName && (schema.name === matchedSimpleName || schema.type === matchedSimpleName)),
+      );
       const classMatch = Boolean(
         normalizedQuery
         && (schema.name.toLowerCase().includes(normalizedQuery) || schema.type.toLowerCase().includes(normalizedQuery)),
@@ -148,9 +195,9 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
       }
     }
 
-    // Pin the slot's mapped Live Link target schema first if present
+    // Pin the slot's matched host class first, then keep deterministic order
     return out.sort((a, b) => Number(b.isSlotMatched) - Number(a.isSlotMatched));
-  }, [effectiveSchemaInfo.schemas, slotSchemaInfo.schema, normalizedQuery]);
+  }, [mergedSchemaInfo.schemas, slotSchemaInfo.schema, slot?.targetType, editorSchema, normalizedQuery]);
 
   const toggleItem = (property: string, valueType: KnownValueType) => {
     if (existingSet.has(property)) return;
@@ -197,11 +244,13 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
     onClose();
   };
 
-  const schemaBadge = effectiveSchemaInfo.source === 'online'
-    ? <Tooltip label="已连接 Live Link，当前展示实时 Schema"><Badge size="xs" variant="light" color="teal">在线 Schema</Badge></Tooltip>
-    : effectiveSchemaInfo.source === 'cache'
-      ? <Tooltip label={formatCacheTime(effectiveSchemaInfo.cachedAt)}><Badge size="xs" variant="light" color="indigo">离线缓存</Badge></Tooltip>
-      : <Tooltip label="尚未连接过游戏且无本地缓存，提供 VanillaPlayerRig 保底属性"><Badge size="xs" variant="light" color="gray">离线保底</Badge></Tooltip>;
+  const schemaBadge = mergedSchemaInfo.mode === 'online'
+    ? <Tooltip label="已连接 Live Link，当前展示实时 Schema（合并编译期 Schema）"><Badge size="xs" variant="light" color="teal">在线 Schema</Badge></Tooltip>
+    : mergedSchemaInfo.mode === 'editor'
+      ? <Tooltip label={formatIsoTime(timelineSchemaSnap?.generatedAtUtc)}><Badge size="xs" variant="light" color="indigo">编译期 Schema</Badge></Tooltip>
+      : mergedSchemaInfo.mode === 'cache'
+        ? <Tooltip label={formatCacheTime(effectiveSchemaInfo.cachedAt)}><Badge size="xs" variant="light" color="blue">离线缓存</Badge></Tooltip>
+        : <Tooltip label="尚未构建主 Mod 且无本地缓存，仅提供 VanillaPlayerRig 保底属性"><Badge size="xs" variant="light" color="gray">离线保底</Badge></Tooltip>;
 
   return (
     <Modal

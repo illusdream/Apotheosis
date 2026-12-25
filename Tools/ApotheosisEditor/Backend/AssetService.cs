@@ -40,14 +40,17 @@ public sealed class AssetService
     public string ProjectRoot { get; }
     /// <summary>资产根目录绝对路径。</summary>
     public string AssetsRoot { get; }
+    /// <summary>关联的离线时间轴 Schema 服务。</summary>
+    public TimelineSchemaService TimelineSchema { get; }
 
     /// <summary>使用指定项目根目录初始化资产服务。</summary>
-    public AssetService(string projectRoot)
+    public AssetService(string projectRoot, TimelineSchemaService? timelineSchema = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(projectRoot);
         ProjectRoot = Path.GetFullPath(projectRoot);
         AssetsRoot = Path.GetFullPath(Path.Combine(ProjectRoot, "Assets"));
         _assetsRootPrefix = Path.EndsInDirectorySeparator(AssetsRoot) ? AssetsRoot : AssetsRoot + Path.DirectorySeparatorChar;
+        TimelineSchema = timelineSchema ?? new TimelineSchemaService(ProjectRoot);
     }
 
     /// <summary>返回工作区与资产根目录路径。</summary>
@@ -86,11 +89,11 @@ public sealed class AssetService
         using JsonDocument doc = JsonDocument.Parse(raw, ParseOpts);
         if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Asset JSON root must be a JSON object.");
 
-        ValidateAsset(kind, raw, doc.RootElement);
+        List<string> warnings = ValidateAsset(kind, raw, doc.RootElement);
         // 校验后直接写出前端原始 JSON，避免 C# 重序列化抹除多态节点或自定义扩展字段。
         string formatted = FormatIndentedJson(doc.RootElement);
         WriteTextAtomic(full, formatted);
-        return new { path = ToRelPath(full), kind, bytesWritten = Utf8NoBom.GetByteCount(formatted) };
+        return new { path = ToRelPath(full), kind, bytesWritten = Utf8NoBom.GetByteCount(formatted), warnings };
     }
 
     /// <summary>按指定类型与模板创建新资产文件并原子落盘。</summary>
@@ -186,48 +189,93 @@ public sealed class AssetService
 
     private string ToRelPath(string fullPath) => Path.GetRelativePath(AssetsRoot, fullPath).Replace('\\', '/');
 
-    private static void ValidateAsset(string kind, string rawJson, JsonElement root)
+    private List<string> ValidateAsset(string kind, string rawJson, JsonElement root)
     {
         EditorCodecs.EnsureRegistered();
         if (kind == "skel")
         {
             SkeletonData data = JsonSerialization.FromJson<SkeletonData>(rawJson);
             data.ToAsset();
-            return;
+            return new List<string>();
         }
         if (kind == "anim")
         {
             _ = JsonSerialization.FromJson<AnimationClip>(rawJson);
-            return;
+            return new List<string>();
         }
         if (kind == "timeline")
-        {
-            ValidateTimeline(rawJson, root);
-            return;
-        }
+            return ValidateTimeline(rawJson, root);
         throw new InvalidDataException($"Unsupported asset kind '{kind}'.");
     }
 
-    private static void ValidateTimeline(string rawJson, JsonElement root)
+    private List<string> ValidateTimeline(string rawJson, JsonElement root)
     {
+        List<string> warnings = new();
+        // 单次保存固定同一份 Schema 快照贯穿整份文档，避免逐节点重查磁盘或跨节点快照漂移。
+        TimelineSchemaValidationSession schemaSession = TimelineSchema.BeginValidation();
         try
         {
             _ = JsonSerialization.FromJson<TimelineData>(rawJson);
+            ValidateTimelineNodesWithSchema(root, schemaSession, warnings);
         }
         catch (InvalidDataException ex) when (IsUnknownTimelineNodePolymorphicError(ex))
         {
-            // 仅因未注册 Event/Window 多态类型抛错时降级：对自定义节点做结构校验，其余轨道仍走运行时强校验。
-            string sanitized = ValidateAndFilterUnknownTimelineNodes(root);
+            // 仅因未注册 Event/Window 多态类型抛错时降级：先对节点做结构与 Schema 校验，其余轨道仍走运行时强校验。
+            string sanitized = ValidateAndFilterUnknownTimelineNodes(root, schemaSession, warnings);
             _ = JsonSerialization.FromJson<TimelineData>(sanitized);
         }
+        return warnings;
     }
 
     private static bool IsUnknownTimelineNodePolymorphicError(InvalidDataException ex)
         => ex.Message.Contains("Unknown polymorphic type id", StringComparison.Ordinal)
             && (ex.Message.Contains("'TimelineEvent'", StringComparison.Ordinal) || ex.Message.Contains("'TimelineWindow'", StringComparison.Ordinal));
 
-    private static string ValidateAndFilterUnknownTimelineNodes(JsonElement root)
+    private static void ValidateTimelineNodesWithSchema(JsonElement root, TimelineSchemaValidationSession schemaSession, List<string> warnings)
     {
+        if (!root.TryGetProperty("slots", out JsonElement slotsEl) || slotsEl.ValueKind != JsonValueKind.Array)
+            return;
+
+        List<string> schemaErrors = new();
+        foreach (JsonElement slot in slotsEl.EnumerateArray())
+        {
+            if (slot.ValueKind != JsonValueKind.Object)
+                continue;
+            string? slotId = ReadOptionalStringProp(slot, "slotId");
+            string? slotTargetType = ReadOptionalStringProp(slot, "targetType");
+            if (!slot.TryGetProperty("tracks", out JsonElement tracksEl) || tracksEl.ValueKind != JsonValueKind.Array)
+                continue;
+
+            foreach (JsonElement track in tracksEl.EnumerateArray())
+            {
+                if (track.ValueKind != JsonValueKind.Object
+                    || !track.TryGetProperty("kind", out JsonElement kindEl) || kindEl.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+                string? trackKind = kindEl.GetString();
+                if (trackKind is not ("event" or "window"))
+                    continue;
+
+                string listProp = trackKind == "event" ? "events" : "windows";
+                if (!track.TryGetProperty(listProp, out JsonElement listEl) || listEl.ValueKind != JsonValueKind.Array)
+                    continue;
+
+                foreach (JsonElement item in listEl.EnumerateArray())
+                {
+                    if (item.ValueKind == JsonValueKind.Object)
+                        schemaSession.ValidateNode(trackKind, slotId, slotTargetType, item, schemaErrors, warnings);
+                }
+            }
+        }
+
+        if (schemaErrors.Count > 0)
+            throw new InvalidDataException(string.Join(" ", schemaErrors));
+    }
+
+    private static string ValidateAndFilterUnknownTimelineNodes(JsonElement root, TimelineSchemaValidationSession schemaSession, List<string> warnings)
+    {
+        List<string> schemaErrors = new();
         ArrayBufferWriter<byte> buf = new();
         using (Utf8JsonWriter w = new(buf, JsonPrimitives.CreateWriterOptions(indented: false)))
         {
@@ -239,19 +287,26 @@ public sealed class AssetService
                     w.WritePropertyName(prop.Name);
                     w.WriteStartArray();
                     foreach (JsonElement slot in prop.Value.EnumerateArray())
-                        WriteValidatedSlot(w, slot);
+                        WriteValidatedSlot(w, slot, schemaSession, schemaErrors, warnings);
                     w.WriteEndArray();
                 }
                 else prop.WriteTo(w);
             }
             w.WriteEndObject();
         }
+
+        if (schemaErrors.Count > 0)
+            throw new InvalidDataException(string.Join(" ", schemaErrors));
+
         return Encoding.UTF8.GetString(buf.WrittenSpan);
     }
 
-    private static void WriteValidatedSlot(Utf8JsonWriter w, JsonElement slot)
+    private static void WriteValidatedSlot(Utf8JsonWriter w, JsonElement slot, TimelineSchemaValidationSession schemaSession,
+        List<string> schemaErrors, List<string> warnings)
     {
         if (slot.ValueKind != JsonValueKind.Object) { slot.WriteTo(w); return; }
+        string? slotId = ReadOptionalStringProp(slot, "slotId");
+        string? slotTargetType = ReadOptionalStringProp(slot, "targetType");
         w.WriteStartObject();
         foreach (JsonProperty prop in slot.EnumerateObject())
         {
@@ -260,7 +315,7 @@ public sealed class AssetService
                 w.WritePropertyName(prop.Name);
                 w.WriteStartArray();
                 foreach (JsonElement track in prop.Value.EnumerateArray())
-                    WriteValidatedTrack(w, track);
+                    WriteValidatedTrack(w, track, slotId, slotTargetType, schemaSession, schemaErrors, warnings);
                 w.WriteEndArray();
             }
             else prop.WriteTo(w);
@@ -268,7 +323,8 @@ public sealed class AssetService
         w.WriteEndObject();
     }
 
-    private static void WriteValidatedTrack(Utf8JsonWriter w, JsonElement track)
+    private static void WriteValidatedTrack(Utf8JsonWriter w, JsonElement track, string? slotId, string? slotTargetType,
+        TimelineSchemaValidationSession schemaSession, List<string> schemaErrors, List<string> warnings)
     {
         if (track.ValueKind != JsonValueKind.Object
             || !track.TryGetProperty("kind", out JsonElement kindEl) || kindEl.ValueKind != JsonValueKind.String)
@@ -294,11 +350,13 @@ public sealed class AssetService
                 if (trackKind == "event")
                 {
                     string typeId = ValidateEventNodeStructure(item);
+                    schemaSession.ValidateNode("event", slotId, slotTargetType, item, schemaErrors, warnings);
                     if (JsonPolymorphicRegistry<TimelineEvent>.TryGet(typeId, out _)) item.WriteTo(w);
                 }
                 else
                 {
                     string typeId = ValidateWindowNodeStructure(item);
+                    schemaSession.ValidateNode("window", slotId, slotTargetType, item, schemaErrors, warnings);
                     if (JsonPolymorphicRegistry<TimelineWindow>.TryGet(typeId, out _)) item.WriteTo(w);
                 }
             }
@@ -306,6 +364,9 @@ public sealed class AssetService
         }
         w.WriteEndObject();
     }
+
+    private static string? ReadOptionalStringProp(JsonElement obj, string name)
+        => obj.TryGetProperty(name, out JsonElement el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
 
     private static string ValidateEventNodeStructure(JsonElement node)
     {
@@ -370,7 +431,7 @@ public sealed class AssetService
                 Name = string.IsNullOrWhiteSpace(stem) ? "VanillaPlayerTimeline" : stem,
                 Duration = 2f,
                 WrapMode = WrapMode.Clamp,
-                Slots = [new TimelineSlotData { SlotId = "player:anim", TargetType = "Apotheosis.Runtime.Animation.AnimationRuntime" }],
+                Slots = [new TimelineSlotData { SlotId = "player_anim_0", TargetType = "player_anim" }],
             }, indented: true),
         };
     }

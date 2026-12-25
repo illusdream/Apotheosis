@@ -1,9 +1,12 @@
 import { create } from 'zustand';
 import { useEditorStore } from '../../store/editorStore';
-import type { TimelineAnimationTrackData, TimelineData, TimelinePropertyTrackData, TimelineSlotData, TimelineTrackData } from '../../types/assets';
+import type {
+  TimelineAnimationTrackData, TimelineData, TimelineEventNodeData, TimelinePolymorphicNodeSchema,
+  TimelinePropertyTrackData, TimelineSlotData, TimelineTrackData, TimelineWindowNodeData,
+} from '../../types/assets';
 import {
   computeTimelineDuration, createAnimationClip, createEventNode, createPropertyClip, createWindowNode,
-  normalizeWrapMode, roundTime, toCanonicalAssetPath, type TimelineSelection,
+  getNodeTypeId, normalizeWrapMode, partitionCompatibleNodes, roundTime, toCanonicalAssetPath, type TimelineSelection,
 } from './timelineTypes';
 
 export const TIMELINE_FPS = 60;
@@ -11,10 +14,19 @@ export const TIMELINE_FRAME_SEC = 1 / TIMELINE_FPS;
 export const MIN_TIMELINE_ZOOM_PX = 10;
 export const MAX_TIMELINE_ZOOM_PX = 4200;
 
+export interface PendingNodeCreateRequest {
+  kind: 'event' | 'window';
+  slotIdx: number;
+  trackIdx: number;
+  time: number;
+  source: 'sequencer' | 'detail';
+}
+
 interface TimelineModuleState {
   selection: TimelineSelection; currentTime: number; playing: boolean; speed: number;
   snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number; liveSyncNonce: number;
   collapsedSlots: Record<string, boolean>; animDurations: Record<string, number>;
+  pendingNodeCreate: PendingNodeCreateRequest | null;
   setSelection: (sel: TimelineSelection) => void;
   setCurrentTime: (t: number) => void;
   stepFrame: (deltaFrames: number) => void;
@@ -30,6 +42,7 @@ interface TimelineModuleState {
   toggleSlotCollapsed: (slotId: string) => void;
   setSlotCollapsed: (slotId: string, collapsed: boolean) => void;
   setAnimDuration: (clipPath: string, duration: number) => void;
+  setPendingNodeCreate: (req: PendingNodeCreateRequest | null) => void;
   resetForDocument: () => void;
 }
 
@@ -39,7 +52,7 @@ const clampScroll = (x: number) => (Number.isFinite(x) ? Math.max(0, x) : 0);
 export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   selection: { kind: 'timeline' }, currentTime: 0, playing: false, speed: 1,
   snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0, liveSyncNonce: 0,
-  collapsedSlots: {}, animDurations: {},
+  collapsedSlots: {}, animDurations: {}, pendingNodeCreate: null,
   setSelection: (selection) => set({ selection }),
   setCurrentTime: (t) => set({ currentTime: Number.isFinite(t) ? Math.max(0, t) : 0 }),
   stepFrame: (deltaFrames) => {
@@ -83,7 +96,8 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     if (!key) return;
     set((s) => (s.animDurations[key] === duration ? s : { animDurations: { ...s.animDurations, [key]: duration } }));
   },
-  resetForDocument: () => set({ selection: { kind: 'timeline' }, currentTime: 0, playing: false, scrollX: 0 }),
+  setPendingNodeCreate: (pendingNodeCreate) => set({ pendingNodeCreate }),
+  resetForDocument: () => set({ selection: { kind: 'timeline' }, currentTime: 0, playing: false, scrollX: 0, pendingNodeCreate: null }),
 }));
 
 export function updateTimelineDoc(updater: (prev: TimelineData) => TimelineData, recordUndo = true): void {
@@ -113,25 +127,129 @@ export function mutateTrack<T extends TimelineTrackData = TimelineTrackData>(
   }, recordUndo);
 }
 
-export function addItemToTrack(slotIdx: number, trackIdx: number, track: TimelineTrackData, time: number, defaultAnimPath = ''): void {
+export function mutatePolymorphicNodeIfMatched<T extends TimelineEventNodeData | TimelineWindowNodeData>(
+  expectedDocPath: string | null,
+  kind: 'event' | 'window',
+  slotIdx: number,
+  trackIdx: number,
+  itemIdx: number,
+  expectedTypeId: string,
+  updater: (current: T) => T,
+  recordUndo = true,
+): boolean {
+  const ed = useEditorStore.getState();
+  if (ed.activeKind !== 'timeline' || !ed.document || ed.activeAssetPath !== expectedDocPath) return false;
+  const doc = ed.document as TimelineData;
+  const track = doc.slots?.[slotIdx]?.tracks?.[trackIdx];
+  if (!track || track.kind !== kind) return false;
+  const list = track.kind === 'event' ? (track.events ?? []) : (track.windows ?? []);
+  const current = list[itemIdx];
+  if (!current || getNodeTypeId(current) !== expectedTypeId) return false;
+
+  mutateTrack(slotIdx, trackIdx, (tr) => {
+    if (kind === 'event' && tr.kind === 'event') {
+      const items = (tr.events ?? []).slice();
+      const target = items[itemIdx];
+      if (!target || getNodeTypeId(target) !== expectedTypeId) return tr;
+      items[itemIdx] = updater(target as T) as TimelineEventNodeData;
+      return { ...tr, events: items };
+    }
+    if (kind === 'window' && tr.kind === 'window') {
+      const items = (tr.windows ?? []).slice();
+      const target = items[itemIdx];
+      if (!target || getNodeTypeId(target) !== expectedTypeId) return tr;
+      items[itemIdx] = updater(target as T) as TimelineWindowNodeData;
+      return { ...tr, windows: items };
+    }
+    return tr;
+  }, recordUndo);
+  return true;
+}
+
+export function insertPolymorphicNode(
+  kind: 'event' | 'window',
+  slotIdx: number,
+  trackIdx: number,
+  time: number,
+  def: TimelinePolymorphicNodeSchema,
+): void {
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  const track = doc?.slots?.[slotIdx]?.tracks?.[trackIdx];
+  if (!track || track.kind !== kind) return;
+
   const setSel = useTimelineStore.getState().setSelection;
-  if (track.kind === 'property') {
-    const vt = track.clips?.type ?? 'float'; const itemIdx = track.clips?.items?.length ?? 0;
-    mutateTrack<TimelinePropertyTrackData>(slotIdx, trackIdx, (tr) => ({ ...tr, clips: { type: tr.clips?.type ?? vt, items: [...(tr.clips?.items ?? []), createPropertyClip(time, 0.5, tr.clips?.type ?? vt)] } }));
-    setSel({ kind: 'propertyClip', slotIdx, trackIdx, itemIdx });
-  } else if (track.kind === 'animation') {
-    const itemIdx = (track.clips ?? []).length;
-    mutateTrack<TimelineAnimationTrackData>(slotIdx, trackIdx, (tr) => ({ ...tr, clips: [...(tr.clips ?? []), createAnimationClip(time, 0.5, defaultAnimPath)] }));
-    setSel({ kind: 'animationClip', slotIdx, trackIdx, itemIdx });
-  } else if (track.kind === 'event') {
+  if (kind === 'event' && track.kind === 'event') {
     const itemIdx = (track.events ?? []).length;
-    mutateTrack(slotIdx, trackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), createEventNode(time)] } : tr));
+    mutateTrack(slotIdx, trackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), createEventNode(def, time)] } : tr));
     setSel({ kind: 'event', slotIdx, trackIdx, itemIdx });
-  } else {
+  } else if (kind === 'window' && track.kind === 'window') {
     const itemIdx = (track.windows ?? []).length;
-    mutateTrack(slotIdx, trackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), createWindowNode(time, 0.4)] } : tr));
+    mutateTrack(slotIdx, trackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), createWindowNode(def, time)] } : tr));
     setSel({ kind: 'window', slotIdx, trackIdx, itemIdx });
   }
+}
+
+export function addItemToTrack(
+  slotIdx: number,
+  trackIdx: number,
+  track: TimelineTrackData,
+  time: number,
+  defaultAnimPath = '',
+  source: 'sequencer' | 'detail' = 'sequencer',
+): void {
+  const setSel = useTimelineStore.getState().setSelection;
+  if (track.kind === 'property') {
+    const vt = track.clips?.type ?? 'float';
+    const itemIdx = track.clips?.items?.length ?? 0;
+    mutateTrack<TimelinePropertyTrackData>(slotIdx, trackIdx, (tr) => ({
+      ...tr,
+      clips: { type: tr.clips?.type ?? vt, items: [...(tr.clips?.items ?? []), createPropertyClip(time, 0.5, tr.clips?.type ?? vt)] },
+    }));
+    setSel({ kind: 'propertyClip', slotIdx, trackIdx, itemIdx });
+    return;
+  }
+  if (track.kind === 'animation') {
+    const itemIdx = (track.clips ?? []).length;
+    mutateTrack<TimelineAnimationTrackData>(slotIdx, trackIdx, (tr) => ({
+      ...tr,
+      clips: [...(tr.clips ?? []), createAnimationClip(time, 0.5, defaultAnimPath)],
+    }));
+    setSel({ kind: 'animationClip', slotIdx, trackIdx, itemIdx });
+    return;
+  }
+
+  // Event / Window tracks require a ready compile-time schema — never emit illegal 'Event'/'Window' placeholders.
+  const ed = useEditorStore.getState();
+  const snap = ed.timelineSchema.snapshot;
+  const kindLabel = track.kind === 'event' ? 'Event' : 'Window';
+  if (!snap || snap.status !== 'ready' || !snap.schema) {
+    ed.setStatus(`离线 Schema 未就绪，无法新建 ${kindLabel} 节点：请先构建主 Mod 后点击刷新 Schema`);
+    return;
+  }
+
+  const defs = track.kind === 'event' ? snap.schema.events : snap.schema.windows;
+  if (defs.length === 0) {
+    ed.setStatus(`当前 Schema 中尚未注册任何 ${kindLabel} 类型`);
+    return;
+  }
+
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  const slotTargetType = doc?.slots?.[slotIdx]?.targetType ?? '';
+  const { compatible } = partitionCompatibleNodes(defs, slotTargetType);
+
+  if (compatible.length === 1) {
+    insertPolymorphicNode(track.kind, slotIdx, trackIdx, time, compatible[0]);
+    return;
+  }
+
+  useTimelineStore.getState().setPendingNodeCreate({
+    kind: track.kind,
+    slotIdx,
+    trackIdx,
+    time,
+    source,
+  });
 }
 
 export function deleteSelectedItem(): boolean {

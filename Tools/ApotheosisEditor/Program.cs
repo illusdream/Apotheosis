@@ -24,9 +24,10 @@ internal static class Program
         }
 
         string projectRoot = !string.IsNullOrWhiteSpace(projectRootArg) ? Path.GetFullPath(projectRootArg) : DetectProjectRoot();
-        AssetService assets = new(projectRoot);
+        TimelineSchemaService timelineSchema = new(projectRoot);
+        AssetService assets = new(projectRoot, timelineSchema);
         LiveLinkBridge liveLink = new();
-        RpcServer rpcServer = new(assets, liveLink);
+        RpcServer rpcServer = new(assets, liveLink, timelineSchema: timelineSchema);
 
         try
         {

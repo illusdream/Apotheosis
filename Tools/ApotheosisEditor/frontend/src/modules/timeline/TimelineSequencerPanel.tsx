@@ -1,10 +1,10 @@
 import type React from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionIcon, Badge, Button, Divider, Group, Menu, NumberInput, Select, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Select, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
-  Check, ChevronDown, ChevronRight, Eye, EyeOff, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, Repeat,
+  AlertTriangle, Check, ChevronDown, ChevronRight, Eye, EyeOff, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
   SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
@@ -12,6 +12,7 @@ import type {
   BlendEnvelopeData, PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData,
   TimelineData, TimelineEventNodeData, TimelinePropertyTrackData, TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
+import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import { TimelineAddPropertyModal, type PropertyTrackRequest } from './TimelineAddPropertyModal';
 import {
   addItemToTrack, deleteSelectedItem, MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack,
@@ -125,6 +126,9 @@ export function TimelineSequencerPanel() {
   const document = useEditorStore((s) => s.document);
   const assetTree = useEditorStore((s) => s.assetTree);
   const liveLink = useEditorStore((s) => s.liveLink);
+  const cachedSchemas = useEditorStore((s) => s.cachedSchemas);
+  const timelineSchema = useEditorStore((s) => s.timelineSchema);
+  const refreshTimelineSchema = useEditorStore((s) => s.refreshTimelineSchema);
   const tl = useTimelineStore();
 
   const rulerHostRef = useRef<HTMLDivElement | null>(null);
@@ -147,7 +151,12 @@ export function TimelineSequencerPanel() {
   const slots = doc?.slots ?? [];
   const firstAnimPath = useMemo(() => collectAnimNodes(assetTree)[0]?.path ?? '', [assetTree]);
   const isLive = liveLink.connectionState === 'connected';
-  const slotSchemas = useMemo(() => slots.map((s) => resolveSlotSchema(s.slotId, liveLink)), [slots, liveLink]);
+  const schemaSnap = timelineSchema.snapshot;
+  const editorSchema = schemaSnap?.status === 'ready' ? schemaSnap.schema : null;
+  const slotSchemas = useMemo(
+    () => slots.map((s) => resolveSlotSchema(s, liveLink, editorSchema, cachedSchemas)),
+    [slots, liveLink, editorSchema, cachedSchemas],
+  );
 
   useEffect(() => {
     useTimelineStore.getState().resetForDocument();
@@ -493,8 +502,8 @@ export function TimelineSequencerPanel() {
   }, [collectSnapTargets, commitItemBounds]);
 
   // Slot & track CRUD handlers (integrated directly in Sequencer left list)
-  const handleAddSlot = () => {
-    const newSlot = createSlot(slots);
+  const handleAddSlot = (targetType?: string) => {
+    const newSlot = createSlot(targetType, slots);
     updateTimelineDoc((prev) => ({ ...prev, slots: [...(prev.slots ?? []), newSlot] }));
     tl.setSlotCollapsed(newSlot.slotId, false);
     tl.setSelection({ kind: 'slot', slotIdx: slots.length });
@@ -642,7 +651,7 @@ export function TimelineSequencerPanel() {
     const rect = e.currentTarget.getBoundingClientRect();
     const rawT = xToTime(e.clientX - rect.left);
     const t = tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
-    addItemToTrack(slotIdx, trackIdx, track, t, firstAnimPath);
+    addItemToTrack(slotIdx, trackIdx, track, t, firstAnimPath, 'sequencer');
   };
 
   const resolvePreview = (kind: DragItemKind, slotIdx: number, trackIdx: number, itemIdx: number, start: number, end: number) => {
@@ -655,6 +664,45 @@ export function TimelineSequencerPanel() {
   let headerTrackOrdinal = 0;
   let laneTrackOrdinal = 0;
   const propModalSlot = propModalSlotIdx !== null ? (slots[propModalSlotIdx] ?? null) : null;
+
+  const schemaTooltip = (() => {
+    if (timelineSchema.loading) return '正在刷新离线时间轴 Schema...';
+    if (timelineSchema.error) return `刷新失败：${timelineSchema.error}`;
+    if (!schemaSnap) return '刷新离线时间轴 Schema';
+    if (schemaSnap.status === 'ready') {
+      const ts = schemaSnap.generatedAtUtc ? new Date(schemaSnap.generatedAtUtc).toLocaleString() : '';
+      return ts ? `刷新 Schema（就绪 · 生成于 ${ts}）` : '刷新 Schema（就绪）';
+    }
+    return `刷新 Schema（${schemaSnap.status}：${schemaSnap.message ?? '请先构建主 Mod'}）`;
+  })();
+  const showSchemaBanner = Boolean(timelineSchema.error || (schemaSnap && (schemaSnap.status === 'not_built' || schemaSnap.status === 'error')));
+  const standardTargets = editorSchema?.targets ?? [];
+
+  const renderAddSlotMenu = (trigger: React.ReactNode) => (
+    <Menu position="bottom-start" offset={2} width={236} withinPortal zIndex={1350}>
+      <Menu.Target>{trigger}</Menu.Target>
+      <Menu.Dropdown>
+        <Menu.Label>标准槽位目标 (TimelineTargets)</Menu.Label>
+        {standardTargets.length > 0 ? standardTargets.map((t) => (
+          <Menu.Item
+            key={t.key}
+            onClick={() => handleAddSlot(t.key)}
+            rightSection={<Text size="xs" c="dimmed" style={{ fontSize: 10.5 }}>{t.typeName}</Text>}
+          >
+            <Text size="xs" ff="monospace" fw={500}>{t.key}</Text>
+          </Menu.Item>
+        )) : (
+          <Menu.Item disabled>
+            <Text size="xs" c="dimmed">未加载编译期 Schema</Text>
+          </Menu.Item>
+        )}
+        <Menu.Divider />
+        <Menu.Item leftSection={<Plus size={11} />} onClick={() => handleAddSlot('')}>
+          自定义槽位
+        </Menu.Item>
+      </Menu.Dropdown>
+    </Menu>
+  );
 
   return (
     <div className="tl-seq">
@@ -792,6 +840,20 @@ export function TimelineSequencerPanel() {
           </Badge>
         )}
 
+        <Tooltip label={schemaTooltip}>
+          <Button
+            variant={showSchemaBanner ? 'light' : 'default'}
+            color={showSchemaBanner ? 'orange' : undefined}
+            px={6}
+            style={{ flexShrink: 0 }}
+            loading={timelineSchema.loading}
+            leftSection={<RefreshCw size={11} />}
+            onClick={() => void refreshTimelineSchema()}
+          >
+            刷新 Schema
+          </Button>
+        </Tooltip>
+
         <Tooltip label="适配时间轴区域 (F)">
           <Button
             variant="default"
@@ -818,6 +880,36 @@ export function TimelineSequencerPanel() {
         </Group>
       </div>
 
+      {/* Schema warning banner when main mod schema is not built or errored */}
+      {showSchemaBanner && (
+        <Alert
+          color={schemaSnap?.status === 'error' || timelineSchema.error ? 'red' : 'orange'}
+          variant="light"
+          py={4}
+          px={10}
+          radius={0}
+          icon={<AlertTriangle size={13} />}
+          style={{ flexShrink: 0, borderBottom: '1px solid var(--border)' }}
+        >
+          <Group justify="space-between" align="center" gap={8} wrap="nowrap">
+            <Text size="xs" style={{ lineHeight: 1.35 }}>
+              {timelineSchema.error
+                ? `Schema 拉取失败：${timelineSchema.error}。请先构建主 Mod 后点击刷新。`
+                : `${schemaSnap?.message ?? '离线时间轴 Schema 未就绪'} — 请先构建主 Mod 后点击刷新。`}
+            </Text>
+            <Button
+              size="compact-xs"
+              variant="light"
+              color="orange"
+              loading={timelineSchema.loading}
+              onClick={() => void refreshTimelineSchema()}
+            >
+              刷新
+            </Button>
+          </Group>
+        </Alert>
+      )}
+
       {/* Fixed Header Row: Track List Corner (32px) + 60fps Frame Ruler (32px) */}
       <div className="tl-header-bar" style={{ height: RULER_H }}>
         <div
@@ -833,18 +925,17 @@ export function TimelineSequencerPanel() {
               轨道列表
             </button>
           </Tooltip>
-          <Tooltip label="新增对象槽位">
+          {renderAddSlotMenu(
             <Button
               variant="filled"
               color="indigo"
               h={22}
               px={7}
               leftSection={<Plus size={11} />}
-              onClick={handleAddSlot}
             >
               槽位
-            </Button>
-          </Tooltip>
+            </Button>,
+          )}
         </div>
 
         <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', height: RULER_H }}>
@@ -920,9 +1011,11 @@ export function TimelineSequencerPanel() {
         {slots.length === 0 ? (
           <div className="panel-empty" style={{ minHeight: 140 }}>
             <Text size="xs" c="dimmed">暂无对象槽位，新增槽位后即可添加属性 / 动画 / 事件 / 窗口轨道</Text>
-            <Button variant="filled" color="indigo" leftSection={<Plus size={12} />} onClick={handleAddSlot}>
-              新增槽位
-            </Button>
+            {renderAddSlotMenu(
+              <Button variant="filled" color="indigo" leftSection={<Plus size={12} />}>
+                新增槽位
+              </Button>,
+            )}
           </div>
         ) : (
           <div className="tl-scroll-inner">
@@ -1351,6 +1444,8 @@ export function TimelineSequencerPanel() {
           if (propModalSlotIdx !== null) handleAddPropertyTracks(propModalSlotIdx, items);
         }}
       />
+
+      <TimelineAddNodeModal owner="sequencer" />
     </div>
   );
 }
