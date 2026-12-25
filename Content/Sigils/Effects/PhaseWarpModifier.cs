@@ -69,7 +69,7 @@ namespace Apotheosis.Content.Sigils.Effects
         /// <summary>根据锁定目标或鼠标位置计算折跃圆心与折跃半径。</summary>
         public static void ComputeWarpCircle(NPC? target, Vector2 mouseWorld, float baseWarpRadius, out Vector2 center, out float radius)
         {
-            float safeBase = float.IsFinite(baseWarpRadius) && baseWarpRadius > 0f ? baseWarpRadius : PhaseWarpModifierData.DefaultBaseWarpRadius;
+            float safeBase = float.IsFinite(baseWarpRadius) && baseWarpRadius > 0f ? baseWarpRadius : PhaseWarpModifierData.DefaultBaseWarpRadius + 25 * Main.rand.NextFloat(-1f,1f);
             if (target is not null)
             {
                 center = target.Center;

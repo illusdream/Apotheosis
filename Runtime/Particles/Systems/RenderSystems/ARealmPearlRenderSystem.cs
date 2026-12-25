@@ -15,7 +15,7 @@ using Terraria;
 
 namespace Apotheosis.Runtime.Particles.Systems
 {
-    /// <summary>A 界通用几何珠光微粒硬件实例化双 Pass 渲染系统（全 A 界同材质自动合批，零拷贝同步提交至主画面与 <c>PostProcess.BloomMask</c>）。</summary>
+    /// <summary>A 界通用菱形珠光微粒硬件实例化双 Pass 渲染系统（全 A 界同材质自动合批，零拷贝同步提交至主画面与 <c>PostProcess.BloomMask</c>）。</summary>
     public sealed class ARealmPearlRenderSystem : InstancedShaderRenderSystemBase<ARealmPearlRenderData>
     {
         private MeshHandle _cachedUnitQuad;
@@ -27,22 +27,22 @@ namespace Apotheosis.Runtime.Particles.Systems
             if (Main.dedServ || RenderManager.IsUnloading || _baseMaterial.IsValid)
                 return;
 
-            Texture2D? atlasTex = LoadTextureSync(Assets.Texture.Particles.ARealmGeomAtlas);
             Texture2D? lutTex = LoadTextureSync(Assets.Texture.Lut.ARealmPearlescentLut);
+            Texture2D? halftoneTex = LoadTextureSync(Assets.Texture.Halftone.Halftone_BiDirDiagBayer_4x4);
 
             // 成对创建 MainPass(Additive) 与 BloomPass(Additive)，由本系统零拷贝同步提交
             MaterialHandle baseHandle = RenderManager.Materials.CreateProtected(Assets.Shaders.Particles.ARealmPearlParticle,
                 Particles_ARealmPearlParticleShader.Technique_InstancedTech, Particles_ARealmPearlParticleShader.Pass_InstancedTech_MainPass,
-                BlendState.Additive, DepthStencilState.None, RasterizerState.CullNone, SamplerState.LinearClamp, fallbackToMagicPixel: false);
+                BlendState.Additive, DepthStencilState.None, RasterizerState.CullNone, SamplerState.LinearWrap, fallbackToMagicPixel: false);
             if (!baseHandle.IsValid)
                 return;
 
             MaterialHandle bloomHandle = RenderManager.Materials.CreateProtected(Assets.Shaders.Particles.ARealmPearlParticle,
                 Particles_ARealmPearlParticleShader.Technique_InstancedTech, Particles_ARealmPearlParticleShader.Pass_InstancedTech_BloomPass,
-                BlendState.Additive, DepthStencilState.None, RasterizerState.CullNone, SamplerState.LinearClamp, fallbackToMagicPixel: false);
+                BlendState.Additive, DepthStencilState.None, RasterizerState.CullNone, SamplerState.LinearWrap, fallbackToMagicPixel: false);
 
-            ApplyARealmPearlParams(baseHandle, atlasTex, lutTex);
-            ApplyARealmPearlParams(bloomHandle, atlasTex, lutTex);
+            ApplyARealmPearlParams(baseHandle, lutTex, halftoneTex);
+            ApplyARealmPearlParams(bloomHandle, lutTex, halftoneTex);
 
             _baseMaterial = baseHandle;
             _bloomMaterial = bloomHandle;
@@ -56,10 +56,10 @@ namespace Apotheosis.Runtime.Particles.Systems
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         protected override Vector4 PackCustomData(in ParticleSpatial spatial, in ParticleLife life, in ParticleRenderBase render, in ARealmPearlRenderData shaderData, in ParticleRenderContext ctx)
         {
-            // InstCustom 布局：[x=随机种子(0..1), y=2x2图集形态索引(0..3), z=Life归一化进度, w=亮度/闪烁倍率]
+            // InstCustom 布局：[x=随机种子(0..1), y=保留(0), z=Life归一化进度, w=亮度/闪烁倍率]
             float seed = float.IsFinite(shaderData.Seed) ? shaderData.Seed : 0f;
             float brightness = float.IsFinite(shaderData.Brightness) && shaderData.Brightness >= 0f ? shaderData.Brightness : 1f;
-            return new Vector4(seed, shaderData.ShapeIndex & 3, life.NormalizedAge, brightness);
+            return new Vector4(seed, 0f, life.NormalizedAge, brightness);
         }
 
         protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder)
@@ -91,22 +91,29 @@ namespace Apotheosis.Runtime.Particles.Systems
             _bloomMaterial = MaterialHandle.Invalid;
         }
 
-        private static void ApplyARealmPearlParams(MaterialHandle handle, Texture2D? atlasTex, Texture2D? lutTex)
+        private static void ApplyARealmPearlParams(MaterialHandle handle, Texture2D? lutTex, Texture2D? halftoneTex)
         {
             if (!RenderManager.Materials.TryGet(handle, out ManagedMaterial? mat))
                 return;
 
-            // 两 Pass 严格连续绑定 s0=ARealmGeomAtlas (LinearClamp), s1=ARealmPearlescentLut (LinearWrap)
+            // MainPass 严格连续绑定 s0=ARealmPearlescentLut (LinearWrap), s1=Halftone_BiDirDiagBayer_4x4 (PointWrap)；BloomPass 连续使用 s0
             mat.PrimaryTextureSlot = Particles_ARealmPearlParticleShader.Slot_uImage0;
-            mat.Sampler0 = SamplerState.LinearClamp;
-            mat.Sampler1 = SamplerState.LinearWrap;
-            mat.SetTexture(Particles_ARealmPearlParticleShader.Slot_uImage0, atlasTex);
-            mat.SetTexture(Particles_ARealmPearlParticleShader.Slot_uImage1, lutTex);
+            mat.Sampler0 = SamplerState.LinearWrap;
+            mat.Sampler1 = SamplerState.PointWrap;
+            mat.SetTexture(Particles_ARealmPearlParticleShader.Slot_uImage0, lutTex);
+            mat.SetTexture(Particles_ARealmPearlParticleShader.Slot_uImage1, halftoneTex);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uWorldPixelSize, 1f);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uColorGridSize, 48f);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uTintRatio, 0.72f);
             mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uWhiteCore, 0.68f);
-            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uBloomIntensity, 0.95f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uBloomIntensity, 1f);
+            // BiDirDiagBayer 4x4 粒子局部等比整数像素半调参数（[0, 0.50]^2 保高能主体实心，后半段寿命整颗半调瓦解）
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uHalftoneInvSize, 0.25f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uHalftoneLumaWeight, 0.70f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uHalftoneAlphaWeight, 0.30f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uHalftoneRangeMin, 0.0f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uHalftoneRangeMax, 0.50f);
+            mat.SetFloat(Particles_ARealmPearlParticleShader.Slot_uHalftoneFloor, 0.45f);
         }
 
         private static Texture2D? LoadTextureSync(Asset<Texture2D> asset)
