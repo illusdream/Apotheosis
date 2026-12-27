@@ -48,7 +48,7 @@ internal sealed class BindingCodeEmitter
             emitter.Close();
             if (!first.Hosts[i].Accessible)
             {
-                // 模块初始化器不能直接命名私有嵌套类型，改由其外层类型注册。
+                // 启动注册入口不能直接命名私有嵌套类型，改由其外层类型注册。
                 string method = $"__RegisterBindings_{registrations.Count}_{i}";
                 emitter.Line();
                 emitter.Open($"internal static void {method}()");
@@ -134,10 +134,9 @@ internal sealed class BindingCodeEmitter
     public static string EmitRegistry(List<string> registrations)
     {
         BindingCodeEmitter emitter = new();
-        emitter.Open("namespace Apotheosis.Runtime.Foundation.Binding");
-        emitter.Open("internal static class PropertyBindingInitializer");
-        emitter.Line("[global::System.Runtime.CompilerServices.ModuleInitializer]");
-        emitter.Open("internal static void Initialize()");
+        emitter.Open("namespace Apotheosis.Runtime.Foundation");
+        emitter.Open("public static partial class ApotheosisBootstrap");
+        emitter.Open("static partial void InitBindings()");
         foreach (string registration in registrations)
             emitter.Line(registration);
         emitter.Close();

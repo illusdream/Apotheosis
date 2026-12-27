@@ -102,12 +102,9 @@ internal sealed class SerializationCodeEmitter
     public static string EmitRegistry(EquatableArray<PolymorphicRegistryEntry> entries)
     {
         SerializationCodeEmitter emitter = new();
-        emitter.Open("namespace Apotheosis.Runtime.Foundation.Serialization");
-        emitter.Open("internal static class JsonPolymorphicInitializer");
-        emitter.Line("#pragma warning disable CA2255");
-        emitter.Line("[global::System.Runtime.CompilerServices.ModuleInitializer]");
-        emitter.Line("#pragma warning restore CA2255");
-        emitter.Open("internal static void Initialize()");
+        emitter.Open("namespace Apotheosis.Runtime.Foundation");
+        emitter.Open("public static partial class ApotheosisBootstrap");
+        emitter.Open("static partial void InitPolymorphicSerialization()");
         for (int e = 0; e < entries.Length; e++)
         {
             PolymorphicRegistryEntry entry = entries[e];

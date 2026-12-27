@@ -34,7 +34,7 @@ namespace Apotheosis.Runtime.Particles.Fragments
         /// <summary>直接由合并好的 <see cref="ParticleFragment"/> 一步烘焙不可变粒子模板。</summary>
         public static ParticleTemplate Bake(string name, ParticleFragment layout) => new ParticleTemplate(name, layout.Types).Bake();
 
-        /// <summary>向模板追加一个组件布局碎片（必须在 <see cref="Bake"/> 之前调用）。</summary>
+        /// <summary>向模板追加一个组件布局碎片（必须在 <see cref="Bake()"/> 之前调用）。</summary>
         public ParticleTemplate Add(ParticleFragment fragment)
         {
             EnsureMutable();
@@ -42,7 +42,7 @@ namespace Apotheosis.Runtime.Particles.Fragments
             return this;
         }
 
-        /// <summary>向模板直接追加单个组件类型（必须在 <see cref="Bake"/> 之前调用）。</summary>
+        /// <summary>向模板直接追加单个组件类型（必须在 <see cref="Bake()"/> 之前调用）。</summary>
         public ParticleTemplate With<T>() where T : struct, IComponent
         {
             EnsureMutable();
@@ -50,7 +50,7 @@ namespace Apotheosis.Runtime.Particles.Fragments
             return this;
         }
 
-        /// <summary>从模板移除单个组件类型（必须在 <see cref="Bake"/> 之前调用）。</summary>
+        /// <summary>从模板移除单个组件类型（必须在 <see cref="Bake()"/> 之前调用）。</summary>
         public ParticleTemplate Without<T>() where T : struct, IComponent
         {
             EnsureMutable();

@@ -27,6 +27,8 @@
 	     Generated/ is still picked up by tML's in-game ModCompile (Build / Publish). -->
 	<PropertyGroup>
 		<DefaultItemExcludes>$(DefaultItemExcludes);Generator/**;Generated/**;Tools/**</DefaultItemExcludes>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+		<NoWarn>$(NoWarn);CS1591</NoWarn>
 		<EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
 		<CompilerGeneratedFilesOutputPath>Generated</CompilerGeneratedFilesOutputPath>
 		<ShaderMetaOutputDir>$(MSBuildProjectDirectory)\obj\ShaderMeta</ShaderMetaOutputDir>

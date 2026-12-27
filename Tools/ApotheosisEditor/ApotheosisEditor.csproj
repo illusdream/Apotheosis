@@ -8,6 +8,11 @@
 		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 		<Configurations>Development;Debug;Release</Configurations>
 		<Configuration Condition="'$(Configuration)' == ''">Development</Configuration>
+		<TmlInstallDir Condition="'$(TmlInstallDir)' == ''">$(TML_INSTALL_DIR)</TmlInstallDir>
+		<TmlInstallDir Condition="'$(TmlInstallDir)' == ''">$(tModLoaderInstallDir)</TmlInstallDir>
+		<TmlInstallDir Condition="'$(TmlInstallDir)' == ''">$(tModLoaderSteamPath)</TmlInstallDir>
+		<TmlInstallDir Condition="'$(TmlInstallDir)' == ''">$(APOTHEOSIS_TML_DIR)</TmlInstallDir>
+		<TmlInstallDir Condition="'$(TmlInstallDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\tModLoader</TmlInstallDir>
 	</PropertyGroup>
 
 	<PropertyGroup Condition="'$(Configuration)' == 'Development' or '$(Configuration)' == 'Debug'">
@@ -27,9 +32,24 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<ProjectReference Include="..\..\Generator\Apotheosis.Generator.csproj"
-		                  OutputItemType="Analyzer"
-		                  ReferenceOutputAssembly="false" />
+		<!-- 将编译期解析出的 tML 目录写入程序集元数据，供运行期 TmlAssemblyResolver 对齐 -->
+		<AssemblyMetadata Include="TmlInstallDir" Value="$(TmlInstallDir)" />
+		<!-- 直接引用主 Mod，使用 CoreBuild;GetTargetPath 绕开 tMLMod.targets 的 BuildMod 打包；Debug 映射到主 Mod 的 Development -->
+		<ProjectReference Include="..\..\Apotheosis.csproj" Targets="CoreBuild;GetTargetPath">
+			<SetConfiguration Condition="'$(Configuration)' == 'Debug'">Configuration=Development</SetConfiguration>
+		</ProjectReference>
+		<Reference Include="tModLoader">
+			<HintPath>$(TmlInstallDir)\tModLoader.dll</HintPath>
+			<Private>false</Private>
+		</Reference>
+		<Reference Include="FNA">
+			<HintPath>$(TmlInstallDir)\Libraries\FNA\1.0.0\FNA.dll</HintPath>
+			<Private>false</Private>
+		</Reference>
+		<Reference Include="ReLogic">
+			<HintPath>$(TmlInstallDir)\Libraries\ReLogic\1.0.0\ReLogic.dll</HintPath>
+			<Private>false</Private>
+		</Reference>
 	</ItemGroup>
 
 	<ItemGroup>
@@ -39,6 +59,16 @@
 		<EditorFrontendInputs Include="frontend\tsconfig.json" />
 		<EditorFrontendInputs Include="frontend\vite.config.ts" />
 	</ItemGroup>
+
+	<!-- Debug 映射为主 Mod 的 Development 时，先确保主 Mod 按 Development 还原（含 Hexa.NET.ImGui），避免紧接 Release 还原后缺包 -->
+	<Target Name="EnsureModRestoredForDebug"
+	        BeforeTargets="ResolveProjectReferences"
+	        Condition="'$(Configuration)' == 'Debug' and '$(DesignTimeBuild)' != 'true'">
+		<MSBuild Projects="..\..\Apotheosis.csproj"
+		         Targets="Restore"
+		         Properties="Configuration=Development"
+		         RemoveProperties="TargetFramework;RuntimeIdentifier;Platform;SelfContained" />
+	</Target>
 
 	<Target Name="EnsureEditorFrontendPackages"
 	        Inputs="frontend\package-lock.json"
@@ -69,28 +99,4 @@
 			</Content>
 		</ItemGroup>
 	</Target>
-
-	<!-- 精确链接零 Terraria 依赖的 Runtime 源码 -->
-	<ItemGroup>
-		<Compile Include="..\..\Runtime\Utils\MathUtils.cs" Link="LinkedRuntime\Utils\MathUtils.cs" />
-		<Compile Include="..\..\Runtime\Foundation\Binding\*.cs" Link="LinkedRuntime\Foundation\Binding\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Foundation\Collections\*.cs" Link="LinkedRuntime\Foundation\Collections\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Foundation\Mathematics\Angle.cs" Link="LinkedRuntime\Foundation\Mathematics\Angle.cs" />
-		<Compile Include="..\..\Runtime\Foundation\Serialization\*.cs" Link="LinkedRuntime\Foundation\Serialization\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Foundation\Transform\Transform3D.cs" Link="LinkedRuntime\Foundation\Transform\Transform3D.cs" />
-		<Compile Include="..\..\Runtime\Foundation\Transform\SpriteTransform2D.cs" Link="LinkedRuntime\Foundation\Transform\SpriteTransform2D.cs" />
-		<Compile Include="..\..\Runtime\Foundation\Transform\TransformEnums.cs" Link="LinkedRuntime\Foundation\Transform\TransformEnums.cs" />
-		<Compile Include="..\..\Runtime\Foundation\DebugAttributes.cs" Link="LinkedRuntime\Foundation\DebugAttributes.cs" />
-		<Compile Include="..\..\Runtime\Foundation\RuntimeConstants.cs" Link="LinkedRuntime\Foundation\RuntimeConstants.cs" />
-		<Compile Include="..\..\Runtime\Foundation\SkipEnumDocAttribute.cs" Link="LinkedRuntime\Foundation\SkipEnumDocAttribute.cs" />
-		<Compile Include="..\..\Runtime\Animation\*.cs" Link="LinkedRuntime\Animation\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Blending\*.cs" Link="LinkedRuntime\Animation\Blending\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Curves\*.cs" Link="LinkedRuntime\Animation\Curves\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Serialization\*.cs" Link="LinkedRuntime\Animation\Serialization\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Serialization\Tracks\*.cs" Link="LinkedRuntime\Animation\Serialization\Tracks\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Skeleton\*.cs" Link="LinkedRuntime\Animation\Skeleton\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Skeleton\IK\*.cs" Link="LinkedRuntime\Animation\Skeleton\IK\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Timeline\*.cs" Link="LinkedRuntime\Animation\Timeline\%(Filename)%(Extension)" />
-		<Compile Include="..\..\Runtime\Animation\Timeline\Tracks\*.cs" Link="LinkedRuntime\Animation\Timeline\Tracks\%(Filename)%(Extension)" />
-	</ItemGroup>
 </Project>

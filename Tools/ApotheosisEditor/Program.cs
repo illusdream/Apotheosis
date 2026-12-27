@@ -1,6 +1,8 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using Apotheosis.Runtime.Foundation;
 using ApotheosisEditor.Backend;
 using Photino.NET;
 
@@ -12,7 +14,16 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
-        EditorCodecs.EnsureRegistered();
+        // 必须在 JIT 触碰任何 Apotheosis/tML 类型前完成程序集解析器注册。
+        TmlAssemblyResolver.Register();
+        RunEditor(args);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunEditor(string[] args)
+    {
+        ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
+
         string? projectRootArg = null;
         string? devUrl = null;
         for (int i = 0; i < args.Length; i++)

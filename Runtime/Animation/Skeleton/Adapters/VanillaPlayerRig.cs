@@ -2,7 +2,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Binding;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Transform;
@@ -214,16 +213,10 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             Pose = new SkeletonPose(Asset);
         }
 
-        /// <summary>确保原版人物骨架用到的值编解码器已注册。</summary>
+        /// <summary>确保原版人物骨架用到的值编解码器与离散通道绑定已注册。</summary>
         public static void EnsureCodecsRegistered()
-            => ValueCodecRegistry.RegisterEnum<Player.CompositeArmStretchAmount>("CompositeArmStretchAmount");
-
-#pragma warning disable CA2255
-        [ModuleInitializer]
-#pragma warning restore CA2255
-        internal static void RegisterCodecsOnModuleInit()
         {
-            EnsureCodecsRegistered();
+            ValueCodecRegistry.RegisterEnum<Player.CompositeArmStretchAmount>("CompositeArmStretchAmount");
             PropertyBindingRegistry.RegisterType(typeof(VanillaPlayerRig), AllDiscreteBindings);
         }
 

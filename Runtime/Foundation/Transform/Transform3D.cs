@@ -255,7 +255,7 @@ namespace Apotheosis.Runtime.Foundation.Transform
             return DecomposeMatrix(in combined);
         }
 
-        /// <summary>在两个变换间插值（位置与缩放线性插值，旋转采用球面线性插值 <see cref="Quaternion.Slerp"/>）。</summary>
+        /// <summary>在两个变换间插值（位置与缩放线性插值，旋转采用球面线性插值 <see cref="Quaternion.Slerp(Quaternion, Quaternion, float)"/>）。</summary>
         public static Transform3D Lerp(in Transform3D a, in Transform3D b, float amount)
         {
             return new Transform3D(

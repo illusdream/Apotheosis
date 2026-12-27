@@ -10,10 +10,12 @@ using Apotheosis.Runtime.Animation.Curves;
 using Apotheosis.Runtime.Animation.Serialization;
 using Apotheosis.Runtime.Animation.Skeleton;
 using Apotheosis.Runtime.Animation.Timeline;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
+using Terraria;
 
 namespace ApotheosisEditor.Backend;
 
@@ -191,7 +193,7 @@ public sealed class AssetService
 
     private List<string> ValidateAsset(string kind, string rawJson, JsonElement root)
     {
-        EditorCodecs.EnsureRegistered();
+        ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
         if (kind == "skel")
         {
             SkeletonData data = JsonSerialization.FromJson<SkeletonData>(rawJson);
@@ -210,41 +212,30 @@ public sealed class AssetService
 
     private List<string> ValidateTimeline(string rawJson, JsonElement root)
     {
+        // 先校验原始 JSON 中每个 Event/Window 节点均显式包含有限数字时间戳键，防止缺键被反序列化默认填 0 放过。
+        ValidateRawTimelineNodeTimestamps(root);
+
+        // 再走主 Mod 真实反序列化强校验，与游戏运行时 100% 同口径拦截非法 $type、字段类型错、非法颜色/枚举与非法 null。
+        TimelineData data = JsonSerialization.FromJson<TimelineData>(rawJson);
+        ValidateTimelineTimestamps(data);
+
         List<string> warnings = new();
-        // 单次保存固定同一份 Schema 快照贯穿整份文档，避免逐节点重查磁盘或跨节点快照漂移。
-        TimelineSchemaValidationSession schemaSession = TimelineSchema.BeginValidation();
-        try
-        {
-            _ = JsonSerialization.FromJson<TimelineData>(rawJson);
-            ValidateTimelineNodesWithSchema(root, schemaSession, warnings);
-        }
-        catch (InvalidDataException ex) when (IsUnknownTimelineNodePolymorphicError(ex))
-        {
-            // 仅因未注册 Event/Window 多态类型抛错时降级：先对节点做结构与 Schema 校验，其余轨道仍走运行时强校验。
-            string sanitized = ValidateAndFilterUnknownTimelineNodes(root, schemaSession, warnings);
-            _ = JsonSerialization.FromJson<TimelineData>(sanitized);
-        }
+        TimelineSchema.CollectSlotCompatibilityWarnings(root, warnings);
         return warnings;
     }
 
-    private static bool IsUnknownTimelineNodePolymorphicError(InvalidDataException ex)
-        => ex.Message.Contains("Unknown polymorphic type id", StringComparison.Ordinal)
-            && (ex.Message.Contains("'TimelineEvent'", StringComparison.Ordinal) || ex.Message.Contains("'TimelineWindow'", StringComparison.Ordinal));
-
-    private static void ValidateTimelineNodesWithSchema(JsonElement root, TimelineSchemaValidationSession schemaSession, List<string> warnings)
+    private static void ValidateRawTimelineNodeTimestamps(JsonElement root)
     {
         if (!root.TryGetProperty("slots", out JsonElement slotsEl) || slotsEl.ValueKind != JsonValueKind.Array)
             return;
 
-        List<string> schemaErrors = new();
         foreach (JsonElement slot in slotsEl.EnumerateArray())
         {
-            if (slot.ValueKind != JsonValueKind.Object)
+            if (slot.ValueKind != JsonValueKind.Object
+                || !slot.TryGetProperty("tracks", out JsonElement tracksEl) || tracksEl.ValueKind != JsonValueKind.Array)
+            {
                 continue;
-            string? slotId = ReadOptionalStringProp(slot, "slotId");
-            string? slotTargetType = ReadOptionalStringProp(slot, "targetType");
-            if (!slot.TryGetProperty("tracks", out JsonElement tracksEl) || tracksEl.ValueKind != JsonValueKind.Array)
-                continue;
+            }
 
             foreach (JsonElement track in tracksEl.EnumerateArray())
             {
@@ -253,151 +244,78 @@ public sealed class AssetService
                 {
                     continue;
                 }
+
                 string? trackKind = kindEl.GetString();
-                if (trackKind is not ("event" or "window"))
-                    continue;
-
-                string listProp = trackKind == "event" ? "events" : "windows";
-                if (!track.TryGetProperty(listProp, out JsonElement listEl) || listEl.ValueKind != JsonValueKind.Array)
-                    continue;
-
-                foreach (JsonElement item in listEl.EnumerateArray())
+                if (trackKind == "event" && track.TryGetProperty("events", out JsonElement eventsEl) && eventsEl.ValueKind == JsonValueKind.Array)
                 {
-                    if (item.ValueKind == JsonValueKind.Object)
-                        schemaSession.ValidateNode(trackKind, slotId, slotTargetType, item, schemaErrors, warnings);
+                    foreach (JsonElement node in eventsEl.EnumerateArray())
+                    {
+                        if (node.ValueKind == JsonValueKind.Object)
+                            RequireFiniteTimestamp(node, "t", "TimelineEvent");
+                    }
+                }
+                else if (trackKind == "window" && track.TryGetProperty("windows", out JsonElement windowsEl) && windowsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (JsonElement node in windowsEl.EnumerateArray())
+                    {
+                        if (node.ValueKind == JsonValueKind.Object)
+                        {
+                            RequireFiniteTimestamp(node, "start", "TimelineWindow");
+                            RequireFiniteTimestamp(node, "end", "TimelineWindow");
+                        }
+                    }
                 }
             }
         }
-
-        if (schemaErrors.Count > 0)
-            throw new InvalidDataException(string.Join(" ", schemaErrors));
     }
 
-    private static string ValidateAndFilterUnknownTimelineNodes(JsonElement root, TimelineSchemaValidationSession schemaSession, List<string> warnings)
+    private static void RequireFiniteTimestamp(JsonElement node, string propertyName, string nodeLabel)
     {
-        List<string> schemaErrors = new();
-        ArrayBufferWriter<byte> buf = new();
-        using (Utf8JsonWriter w = new(buf, JsonPrimitives.CreateWriterOptions(indented: false)))
+        if (!node.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.Number
+            || !el.TryGetDouble(out double value) || !double.IsFinite(value))
         {
-            w.WriteStartObject();
-            foreach (JsonProperty prop in root.EnumerateObject())
-            {
-                if (prop.NameEquals("slots") && prop.Value.ValueKind == JsonValueKind.Array)
-                {
-                    w.WritePropertyName(prop.Name);
-                    w.WriteStartArray();
-                    foreach (JsonElement slot in prop.Value.EnumerateArray())
-                        WriteValidatedSlot(w, slot, schemaSession, schemaErrors, warnings);
-                    w.WriteEndArray();
-                }
-                else prop.WriteTo(w);
-            }
-            w.WriteEndObject();
+            throw new InvalidDataException($"{nodeLabel} node missing finite numeric '{propertyName}' field.");
         }
-
-        if (schemaErrors.Count > 0)
-            throw new InvalidDataException(string.Join(" ", schemaErrors));
-
-        return Encoding.UTF8.GetString(buf.WrittenSpan);
     }
 
-    private static void WriteValidatedSlot(Utf8JsonWriter w, JsonElement slot, TimelineSchemaValidationSession schemaSession,
-        List<string> schemaErrors, List<string> warnings)
+    private static void ValidateTimelineTimestamps(TimelineData data)
     {
-        if (slot.ValueKind != JsonValueKind.Object) { slot.WriteTo(w); return; }
-        string? slotId = ReadOptionalStringProp(slot, "slotId");
-        string? slotTargetType = ReadOptionalStringProp(slot, "targetType");
-        w.WriteStartObject();
-        foreach (JsonProperty prop in slot.EnumerateObject())
-        {
-            if (prop.NameEquals("tracks") && prop.Value.ValueKind == JsonValueKind.Array)
-            {
-                w.WritePropertyName(prop.Name);
-                w.WriteStartArray();
-                foreach (JsonElement track in prop.Value.EnumerateArray())
-                    WriteValidatedTrack(w, track, slotId, slotTargetType, schemaSession, schemaErrors, warnings);
-                w.WriteEndArray();
-            }
-            else prop.WriteTo(w);
-        }
-        w.WriteEndObject();
-    }
-
-    private static void WriteValidatedTrack(Utf8JsonWriter w, JsonElement track, string? slotId, string? slotTargetType,
-        TimelineSchemaValidationSession schemaSession, List<string> schemaErrors, List<string> warnings)
-    {
-        if (track.ValueKind != JsonValueKind.Object
-            || !track.TryGetProperty("kind", out JsonElement kindEl) || kindEl.ValueKind != JsonValueKind.String)
-        {
-            track.WriteTo(w);
+        if (!float.IsFinite(data.Duration))
+            throw new InvalidDataException($"Timeline 'duration' must be a finite number, got {data.Duration}.");
+        if (data.Slots is null)
             return;
-        }
-        string? trackKind = kindEl.GetString();
-        if (trackKind is not ("event" or "window")) { track.WriteTo(w); return; }
 
-        string listProp = trackKind == "event" ? "events" : "windows";
-        w.WriteStartObject();
-        foreach (JsonProperty prop in track.EnumerateObject())
+        for (int s = 0; s < data.Slots.Count; s++)
         {
-            if (!prop.NameEquals(listProp)) { prop.WriteTo(w); continue; }
-            if (prop.Value.ValueKind != JsonValueKind.Array)
-                throw new InvalidDataException($"Timeline {trackKind} track property '{listProp}' must be a JSON array.");
+            TimelineSlotData? slot = data.Slots[s];
+            if (slot?.Tracks is null)
+                continue;
 
-            w.WritePropertyName(prop.Name);
-            w.WriteStartArray();
-            foreach (JsonElement item in prop.Value.EnumerateArray())
+            for (int t = 0; t < slot.Tracks.Count; t++)
             {
-                if (trackKind == "event")
+                TimelineTrackData? track = slot.Tracks[t];
+                if (track is TimelineEventTrackData eventTrack && eventTrack.Events is not null)
                 {
-                    string typeId = ValidateEventNodeStructure(item);
-                    schemaSession.ValidateNode("event", slotId, slotTargetType, item, schemaErrors, warnings);
-                    if (JsonPolymorphicRegistry<TimelineEvent>.TryGet(typeId, out _)) item.WriteTo(w);
+                    for (int e = 0; e < eventTrack.Events.Count; e++)
+                    {
+                        TimelineEvent? evt = eventTrack.Events[e];
+                        if (evt is null || !float.IsFinite(evt.Time))
+                            throw new InvalidDataException("TimelineEvent node missing finite numeric 't' field.");
+                    }
                 }
-                else
+                else if (track is TimelineWindowTrackData windowTrack && windowTrack.Windows is not null)
                 {
-                    string typeId = ValidateWindowNodeStructure(item);
-                    schemaSession.ValidateNode("window", slotId, slotTargetType, item, schemaErrors, warnings);
-                    if (JsonPolymorphicRegistry<TimelineWindow>.TryGet(typeId, out _)) item.WriteTo(w);
+                    for (int w = 0; w < windowTrack.Windows.Count; w++)
+                    {
+                        TimelineWindow? win = windowTrack.Windows[w];
+                        if (win is null || !float.IsFinite(win.StartTime) || !float.IsFinite(win.EndTime))
+                            throw new InvalidDataException("TimelineWindow node missing finite numeric 'start'/'end' field.");
+                        if (win.EndTime < win.StartTime)
+                            throw new InvalidDataException($"TimelineWindow 'end' ({win.EndTime}) must be greater than or equal to 'start' ({win.StartTime}).");
+                    }
                 }
             }
-            w.WriteEndArray();
         }
-        w.WriteEndObject();
-    }
-
-    private static string? ReadOptionalStringProp(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out JsonElement el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
-
-    private static string ValidateEventNodeStructure(JsonElement node)
-    {
-        if (node.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Timeline event node must be a JSON object.");
-        string typeId = RequireNodeTypeId(node, "TimelineEvent");
-        _ = RequireFiniteNumber(node, "t", "TimelineEvent");
-        return typeId;
-    }
-
-    private static string ValidateWindowNodeStructure(JsonElement node)
-    {
-        if (node.ValueKind != JsonValueKind.Object) throw new InvalidDataException("Timeline window node must be a JSON object.");
-        string typeId = RequireNodeTypeId(node, "TimelineWindow");
-        float start = RequireFiniteNumber(node, "start", "TimelineWindow");
-        float end = RequireFiniteNumber(node, "end", "TimelineWindow");
-        if (end < start) throw new InvalidDataException($"TimelineWindow 'end' ({end}) must be greater than or equal to 'start' ({start}).");
-        return typeId;
-    }
-
-    private static string RequireNodeTypeId(JsonElement node, string label)
-    {
-        if (node.TryGetProperty("$type", out JsonElement el) && el.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(el.GetString()))
-            return el.GetString()!;
-        throw new InvalidDataException($"{label} node missing non-empty string '$type' discriminator.");
-    }
-
-    private static float RequireFiniteNumber(JsonElement node, string name, string label)
-    {
-        if (node.TryGetProperty(name, out JsonElement el) && el.ValueKind == JsonValueKind.Number && el.TryGetSingle(out float val) && float.IsFinite(val))
-            return val;
-        throw new InvalidDataException($"{label} node missing finite numeric '{name}' field.");
     }
 
     private static string FormatIndentedJson(JsonElement root)
@@ -450,16 +368,16 @@ public sealed class AssetService
 
     private static AnimationClip CreateVanillaPlayerAnim(string name)
     {
-        EditorCodecs.EnsureRegistered();
+        ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
         AnimationClip clip = new(string.IsNullOrWhiteSpace(name) ? "VanillaPlayerIdle" : name) { Duration = 1f, WrapMode = WrapMode.Loop };
         Quaternion qZero = Quaternion.Identity, qSwing = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 0.35f);
         clip.Add("FrontArm.Rotation", new AnimationCurve<Quaternion>([
             Keyframe<Quaternion>.Eased(0f, qZero, EaseType.InOutQuad),
             Keyframe<Quaternion>.Eased(0.5f, qSwing, EaseType.InOutQuad),
             Keyframe<Quaternion>.Eased(1f, qZero, EaseType.InOutQuad)], WrapMode.Loop));
-        clip.Add("FrontArmStretch", new AnimationCurve<EditorCompositeArmStretchAmount>([
-            Keyframe<EditorCompositeArmStretchAmount>.Step(0f, EditorCompositeArmStretchAmount.Full),
-            Keyframe<EditorCompositeArmStretchAmount>.Step(0.5f, EditorCompositeArmStretchAmount.ThreeQuarters)], WrapMode.Loop));
+        clip.Add("FrontArmStretch", new AnimationCurve<Player.CompositeArmStretchAmount>([
+            Keyframe<Player.CompositeArmStretchAmount>.Step(0f, Player.CompositeArmStretchAmount.Full),
+            Keyframe<Player.CompositeArmStretchAmount>.Step(0.5f, Player.CompositeArmStretchAmount.ThreeQuarters)], WrapMode.Loop));
         return clip;
     }
 
