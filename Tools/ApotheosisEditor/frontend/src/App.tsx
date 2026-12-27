@@ -280,7 +280,7 @@ export function App() {
   const [tabCtx, setTabCtx] = useState<{ x: number; y: number; panelId: string } | null>(null);
 
   const openTabMenu = useCallback((e: React.MouseEvent, panelId: string) => {
-    setTabCtx({ x: e.clientX, y: e.clientY, panelId });
+    setTabCtx({ x: Math.max(1, e.clientX), y: Math.max(1, e.clientY), panelId });
   }, []);
 
   const syncPanelTitles = useCallback((api: DockviewApi, layoutKey: WorkspaceLayoutKey) => {
@@ -345,24 +345,26 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-      const key = e.key.toLowerCase();
       const inInput = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLElement && e.target.isContentEditable);
+      const inModal = Boolean(window.document.querySelector('[role="dialog"][aria-modal="true"]'));
       const store = useEditorStore.getState();
 
-      if (key === 's') {
+      // Use physical e.code so shortcuts keep working regardless of active IME or keyboard layout.
+      if (e.code === 'KeyS' && !e.shiftKey) {
         e.preventDefault();
         void store.saveAsset();
-      } else if (key === 'z' && !e.shiftKey && !inInput) {
+      } else if (e.code === 'KeyZ' && !e.shiftKey && !inInput && !inModal) {
         e.preventDefault();
         store.undo();
-      } else if ((key === 'y' || (key === 'z' && e.shiftKey)) && !inInput) {
+      } else if ((e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) && !inInput && !inModal) {
         e.preventDefault();
         store.redo();
-      } else if (key === 'w' && !e.shiftKey && store.activeAssetPath) {
+      } else if (e.code === 'KeyW' && !e.shiftKey && store.activeAssetPath) {
         e.preventDefault();
         store.closeTab(store.activeAssetPath);
-      } else if (e.key === 'Tab' && e.ctrlKey) {
+      } else if ((e.code === 'Tab' || e.key === 'Tab') && e.ctrlKey) {
         e.preventDefault();
         const { openTabs, activeAssetPath } = store;
         if (openTabs.length > 1) {
@@ -449,9 +451,17 @@ export function App() {
           />
         </TabContextMenuCtx.Provider>
       </main>
-      <Menu opened={tabCtx !== null} onChange={(open) => { if (!open) setTabCtx(null); }} position="bottom-start" offset={2} width={148}>
+      <Menu
+        opened={tabCtx !== null}
+        onChange={(open) => { if (!open) setTabCtx(null); }}
+        position="bottom-start"
+        offset={0}
+        floatingStrategy="fixed"
+        width={148}
+        middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+      >
         <Menu.Target>
-          <div style={{ position: 'fixed', left: tabCtx?.x ?? -9999, top: tabCtx?.y ?? -9999, width: 1, height: 1, pointerEvents: 'none' }} />
+          <div style={{ position: 'fixed', left: tabCtx?.x ?? -9999, top: tabCtx?.y ?? -9999, width: 0, height: 0, pointerEvents: 'none' }} />
         </Menu.Target>
         <Menu.Dropdown>
           <Menu.Item

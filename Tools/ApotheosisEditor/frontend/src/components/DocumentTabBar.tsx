@@ -61,7 +61,7 @@ export function DocumentTabBar() {
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    setCtxMenu({ x: e.clientX, y: e.clientY, path: tab.path });
+                    setCtxMenu({ x: Math.max(1, e.clientX), y: Math.max(1, e.clientY), path: tab.path });
                   }}
                 >
                   <AssetKindIcon kind={tab.kind} size={14} />
@@ -87,9 +87,17 @@ export function DocumentTabBar() {
         </div>
       )}
 
-      <Menu opened={ctxMenu !== null} onChange={(open) => { if (!open) setCtxMenu(null); }} position="bottom-start" offset={2} width={164}>
+      <Menu
+        opened={ctxMenu !== null}
+        onChange={(open) => { if (!open) setCtxMenu(null); }}
+        position="bottom-start"
+        offset={0}
+        floatingStrategy="fixed"
+        width={164}
+        middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+      >
         <Menu.Target>
-          <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 1, height: 1, pointerEvents: 'none' }} />
+          <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 0, height: 0, pointerEvents: 'none' }} />
         </Menu.Target>
         <Menu.Dropdown>
           <Menu.Item onClick={() => { if (ctxMenu) closeTab(ctxMenu.path); setCtxMenu(null); }}>

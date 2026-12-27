@@ -1,74 +1,22 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Checkbox, Divider, Group, Modal, ScrollArea, Select, Stack, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Button, Divider, Group, Modal, ScrollArea, Select, Stack, Switch, Text, TextInput,
 } from '@mantine/core';
-import { ChevronDown, ChevronRight, Layers, Plus, Search, X } from 'lucide-react';
-import { selectEffectiveSchemas, useEditorStore } from '../../store/editorStore';
-import type { KnownValueType, TimelineSlotData } from '../../types/assets';
-import type { LiveLinkTypeSchema } from '../../types/livelink';
+import { Plus, Search, X } from 'lucide-react';
 import {
-  editorPropertyHostToLiveLinkSchema, resolveSlotSchema, resolveSlotTargetFullTypeName, VALUE_TYPES,
-} from './timelineTypes';
+  buildPropertyHostEntries, filterPropertyHostEntries, PropertyPickerTree, renderSchemaStatusBadge,
+  shortPropertyTypeLabel, type PropertyHostEntry, type PropertyPickerItem, type PropertySelectionValue,
+} from '../../components/PropertyPickerTree';
+import { useEditorStore } from '../../store/editorStore';
+import type { KnownValueType, TimelineSlotData } from '../../types/assets';
+import { resolveSlotTargetFullTypeName, VALUE_TYPES } from './timelineTypes';
 
 export interface PropertyTrackRequest {
   property: string;
   valueType: KnownValueType;
 }
 
-interface PropertyCandidate {
-  property: string;
-  valueType: KnownValueType;
-}
-
-interface ClassGroupEntry {
-  key: string;
-  label: string;
-  subtitle?: string;
-  isSlotMatched: boolean;
-  items: PropertyCandidate[];
-}
-
-const FALLBACK_VANILLA_PLAYER_SCHEMA: LiveLinkTypeSchema = {
-  type: 'Apotheosis.Runtime.Animation.Skeleton.Adapters.VanillaPlayerRig',
-  name: 'VanillaPlayerRig',
-  properties: [
-    { id: 'FrontArmStretch', valueType: 'CompositeArmStretchAmount', canRead: true, canWrite: true },
-    { id: 'BackArmStretch', valueType: 'CompositeArmStretchAmount', canRead: true, canWrite: true },
-    { id: 'LegFrame', valueType: 'int', canRead: true, canWrite: true },
-    { id: 'BodyFrame', valueType: 'int', canRead: true, canWrite: true },
-    { id: 'Direction', valueType: 'int', canRead: true, canWrite: true },
-  ],
-};
-
-function shortTypeLabel(vt: KnownValueType): string {
-  return vt === 'CompositeArmStretchAmount' ? 'stretch' : vt;
-}
-
-function propTypeColor(vt: KnownValueType): string {
-  switch (vt) {
-    case 'float': case 'double': return '#3F51B5';
-    case 'angle': return '#009688';
-    case 'vec2': case 'vec3': case 'vec4': return '#0288D1';
-    case 'quat': case 'transform3d': return '#7E57C2';
-    case 'color': return '#E91E63';
-    case 'bool': case 'int': return '#F57C00';
-    default: return '#546E7A';
-  }
-}
-
-function formatCacheTime(ts: number | null): string {
-  if (!ts) return '已使用本地缓存 Schema';
-  try { return `缓存时间：${new Date(ts).toLocaleString()}`; }
-  catch { return '已使用本地缓存 Schema'; }
-}
-
-function formatIsoTime(iso: string | null | undefined): string {
-  if (!iso) return '已加载主 Mod 编译期离线 Schema';
-  try { return `编译期 Schema 生成时间：${new Date(iso).toLocaleString()}`; }
-  catch { return '已加载主 Mod 编译期离线 Schema'; }
-}
-
-const VALUE_TYPE_OPTIONS = VALUE_TYPES.map((vt) => ({ value: vt, label: shortTypeLabel(vt) }));
+const VALUE_TYPE_OPTIONS = VALUE_TYPES.map((vt) => ({ value: vt, label: shortPropertyTypeLabel(vt) }));
 
 interface TimelineAddPropertyModalProps {
   opened: boolean;
@@ -78,15 +26,16 @@ interface TimelineAddPropertyModalProps {
 }
 
 export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }: TimelineAddPropertyModalProps) {
-  const liveLink = useEditorStore((s) => s.liveLink);
-  const cachedSchemas = useEditorStore((s) => s.cachedSchemas);
-  const cachedSchemasAt = useEditorStore((s) => s.cachedSchemasAt);
   const timelineSchemaSnap = useEditorStore((s) => s.timelineSchema.snapshot);
+  const timelineSchemaLoading = useEditorStore((s) => s.timelineSchema.loading);
+  const timelineSchemaError = useEditorStore((s) => s.timelineSchema.error);
   const editorSchema = timelineSchemaSnap?.status === 'ready' ? timelineSchemaSnap.schema : null;
+  const isInitialLoading = !editorSchema && (timelineSchemaLoading || (!timelineSchemaSnap && !timelineSchemaError));
 
   const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<Map<string, KnownValueType>>(() => new Map());
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState<Map<string, PropertySelectionValue>>(() => new Map());
+  const [collapsedNodes, setCollapsedNodes] = useState<Record<string, boolean>>({});
+  const [showOtherTypes, setShowOtherTypes] = useState(false);
   const [customProp, setCustomProp] = useState('');
   const [customType, setCustomType] = useState<KnownValueType>('float');
   const [customErr, setCustomErr] = useState<string | null>(null);
@@ -95,10 +44,15 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
     if (!opened) return;
     setSearch('');
     setSelected(new Map());
-    setCollapsedGroups({});
+    setCollapsedNodes({});
+    setShowOtherTypes(false);
     setCustomProp('');
     setCustomType('float');
     setCustomErr(null);
+    const { timelineSchema, loadTimelineSchema } = useEditorStore.getState();
+    if (!timelineSchema.loading && (!timelineSchema.snapshot || timelineSchema.snapshot.status !== 'ready')) {
+      void loadTimelineSchema();
+    }
   }, [opened]);
 
   const existingSet = useMemo(() => {
@@ -109,126 +63,75 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
     return set;
   }, [slot]);
 
-  const slotSchemaInfo = useMemo(
-    () => (slot ? resolveSlotSchema(slot, liveLink, editorSchema, cachedSchemas) : { targetId: null, schema: null, writableProps: [], source: 'none' as const }),
-    [slot, liveLink, editorSchema, cachedSchemas],
-  );
-
-  const effectiveSchemaInfo = useMemo(
-    () => selectEffectiveSchemas({
-      liveLink: { connectionState: liveLink.connectionState, schemas: liveLink.schemas },
-      cachedSchemas,
-      cachedSchemasAt,
-    }),
-    [liveLink.connectionState, liveLink.schemas, cachedSchemas, cachedSchemasAt],
-  );
-
-  const mergedSchemaInfo = useMemo<{
-    schemas: LiveLinkTypeSchema[];
-    mode: 'online' | 'editor' | 'cache' | 'fallback';
-  }>(() => {
-    const editorConverted = (editorSchema?.properties ?? []).map(editorPropertyHostToLiveLinkSchema);
-
-    if (effectiveSchemaInfo.source === 'online') {
-      // Merge online LiveLink schemas (priority) with compile-time offline schemas by full type name / simple name
-      const byType = new Map<string, LiveLinkTypeSchema>();
-      const seenNames = new Set<string>();
-      for (const s of effectiveSchemaInfo.schemas) {
-        byType.set(s.type || s.name, s);
-        seenNames.add(s.name);
-      }
-      for (const s of editorConverted) {
-        const key = s.type || s.name;
-        if (!byType.has(key) && !seenNames.has(s.name)) byType.set(key, s);
-      }
-      return { schemas: Array.from(byType.values()), mode: 'online' };
-    }
-
-    if (editorConverted.length > 0) {
-      return { schemas: editorConverted, mode: 'editor' };
-    }
-
-    if (effectiveSchemaInfo.source === 'cache' && effectiveSchemaInfo.schemas.length > 0) {
-      return { schemas: effectiveSchemaInfo.schemas, mode: 'cache' };
-    }
-
-    return { schemas: [FALLBACK_VANILLA_PLAYER_SCHEMA], mode: 'fallback' };
-  }, [effectiveSchemaInfo, editorSchema]);
-
   const normalizedQuery = search.trim().toLowerCase();
 
-  const classGroups = useMemo<ClassGroupEntry[]>(() => {
-    const rawSchemas = mergedSchemaInfo.schemas;
-    const matchedFullType = slotSchemaInfo.schema?.type
-      ?? resolveSlotTargetFullTypeName(slot?.targetType, editorSchema);
-    const matchedSimpleName = slotSchemaInfo.schema?.name ?? (slot?.targetType?.trim() || null);
-    const out: ClassGroupEntry[] = [];
+  // Single source of truth: read property hosts directly from DLL-reflected editorSchema.properties.
+  const allHostEntries = useMemo<PropertyHostEntry[]>(() => {
+    const targetClean = (slot?.targetType ?? '').trim();
+    const matchedFullType = resolveSlotTargetFullTypeName(targetClean, editorSchema);
+    return buildPropertyHostEntries(editorSchema?.properties ?? [], { matchedFullType, rawTarget: targetClean });
+  }, [editorSchema, slot?.targetType]);
 
-    for (const schema of rawSchemas) {
-      const seen = new Set<string>();
-      const writable: PropertyCandidate[] = [];
-      for (const p of schema.properties) {
-        if (p.canWrite === false || seen.has(p.id)) continue;
-        seen.add(p.id);
-        writable.push({ property: p.id, valueType: p.valueType as KnownValueType });
-      }
-      if (writable.length === 0) continue;
+  const hasMatchedHost = useMemo(() => allHostEntries.some((h) => h.isSlotMatched), [allHostEntries]);
+  const otherHostCount = useMemo(() => allHostEntries.filter((h) => !h.isSlotMatched).length, [allHostEntries]);
 
-      const isSlotMatched = Boolean(
-        (matchedFullType && schema.type === matchedFullType)
-        || (matchedSimpleName && (schema.name === matchedSimpleName || schema.type === matchedSimpleName)),
-      );
-      const classMatch = Boolean(
-        normalizedQuery
-        && (schema.name.toLowerCase().includes(normalizedQuery) || schema.type.toLowerCase().includes(normalizedQuery)),
-      );
+  const visibleHostEntries = useMemo<PropertyHostEntry[]>(
+    () => (hasMatchedHost && !showOtherTypes ? allHostEntries.filter((h) => h.isSlotMatched) : allHostEntries),
+    [allHostEntries, hasMatchedHost, showOtherTypes],
+  );
 
-      if (!normalizedQuery || classMatch) {
-        out.push({ key: `class:${schema.type || schema.name}`, label: schema.name, subtitle: schema.type, isSlotMatched, items: writable });
-      } else {
-        const matched = writable.filter(
-          (p) => p.property.toLowerCase().includes(normalizedQuery) || p.valueType.toLowerCase().includes(normalizedQuery),
-        );
-        if (matched.length > 0) {
-          out.push({ key: `class:${schema.type || schema.name}`, label: schema.name, subtitle: schema.type, isSlotMatched, items: matched });
-        }
+  const filteredHosts = useMemo<PropertyHostEntry[]>(
+    () => filterPropertyHostEntries(visibleHostEntries, normalizedQuery),
+    [visibleHostEntries, normalizedQuery],
+  );
+
+  // Only aggregate selections from currently visible hosts (slot-matched hosts come first, winning any name dedup).
+  const dedupedSelectedList = useMemo<PropertyTrackRequest[]>(() => {
+    const seen = new Set<string>();
+    const list: PropertyTrackRequest[] = [];
+    for (const host of visibleHostEntries) {
+      for (const candidate of host.items) {
+        const picked = selected.get(candidate.key);
+        if (!picked || existingSet.has(picked.property) || seen.has(picked.property)) continue;
+        seen.add(picked.property);
+        list.push(picked);
       }
     }
+    return list;
+  }, [visibleHostEntries, selected, existingSet]);
 
-    // Pin the slot's matched host class first, then keep deterministic order
-    return out.sort((a, b) => Number(b.isSlotMatched) - Number(a.isSlotMatched));
-  }, [mergedSchemaInfo.schemas, slotSchemaInfo.schema, slot?.targetType, editorSchema, normalizedQuery]);
-
-  const toggleItem = (property: string, valueType: KnownValueType) => {
-    if (existingSet.has(property)) return;
+  const toggleItem = (item: PropertyPickerItem) => {
+    if (existingSet.has(item.property)) return;
     setSelected((prev) => {
       const next = new Map(prev);
-      if (next.has(property)) next.delete(property);
-      else next.set(property, valueType);
+      if (next.has(item.key)) next.delete(item.key);
+      else next.set(item.key, { property: item.property, valueType: item.valueType });
       return next;
     });
   };
 
-  const toggleGroupSelection = (items: readonly PropertyCandidate[]) => {
-    const selectable = items.filter((it) => !existingSet.has(it.property));
+  const toggleHostSelection = (host: PropertyHostEntry) => {
+    const selectable = host.items.filter((it) => !existingSet.has(it.property));
     if (selectable.length === 0) return;
     setSelected((prev) => {
-      const allSel = selectable.every((it) => prev.has(it.property));
+      const allSel = selectable.every((it) => prev.has(it.key));
       const next = new Map(prev);
-      if (allSel) { for (const it of selectable) next.delete(it.property); }
-      else { for (const it of selectable) next.set(it.property, it.valueType); }
+      if (allSel) {
+        for (const it of selectable) next.delete(it.key);
+      } else {
+        for (const it of selectable) next.set(it.key, { property: it.property, valueType: it.valueType });
+      }
       return next;
     });
+  };
+
+  const toggleCollapse = (nodeKey: string) => {
+    setCollapsedNodes((prev) => ({ ...prev, [nodeKey]: !prev[nodeKey] }));
   };
 
   const submitSelected = () => {
-    if (selected.size === 0) return;
-    const list: PropertyTrackRequest[] = [];
-    for (const [property, valueType] of selected.entries()) {
-      if (!existingSet.has(property)) list.push({ property, valueType });
-    }
-    if (list.length === 0) return;
-    onAddTracks(list);
+    if (dedupedSelectedList.length === 0) return;
+    onAddTracks(dedupedSelectedList);
     onClose();
   };
 
@@ -238,19 +141,17 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
       setCustomErr('请输入属性 ID');
       return;
     }
+    if (existingSet.has(clean)) {
+      setCustomErr(`属性轨「${clean}」已存在`);
+      return;
+    }
     onAddTracks([{ property: clean, valueType: customType }]);
     setCustomProp('');
     setCustomErr(null);
     onClose();
   };
 
-  const schemaBadge = mergedSchemaInfo.mode === 'online'
-    ? <Tooltip label="已连接 Live Link，当前展示实时 Schema（合并编译期 Schema）"><Badge size="xs" variant="light" color="teal">在线 Schema</Badge></Tooltip>
-    : mergedSchemaInfo.mode === 'editor'
-      ? <Tooltip label={formatIsoTime(timelineSchemaSnap?.generatedAtUtc)}><Badge size="xs" variant="light" color="indigo">编译期 Schema</Badge></Tooltip>
-      : mergedSchemaInfo.mode === 'cache'
-        ? <Tooltip label={formatCacheTime(effectiveSchemaInfo.cachedAt)}><Badge size="xs" variant="light" color="blue">离线缓存</Badge></Tooltip>
-        : <Tooltip label="尚未构建主 Mod 且无本地缓存，仅提供 VanillaPlayerRig 保底属性"><Badge size="xs" variant="light" color="gray">离线保底</Badge></Tooltip>;
+  const flatSingleHost = !showOtherTypes && filteredHosts.length === 1 && filteredHosts[0].isSlotMatched;
 
   return (
     <Modal
@@ -259,14 +160,14 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
       title={(
         <Group gap={8} align="center" wrap="nowrap">
           <span>向「{slot?.slotId ?? ''}」添加属性轨</span>
-          {schemaBadge}
+          {renderSchemaStatusBadge(Boolean(editorSchema), isInitialLoading, timelineSchemaSnap?.generatedAtUtc)}
         </Group>
       )}
-      size={480}
+      size={500}
     >
       <Stack gap={8}>
         <TextInput
-          placeholder="搜索类名或属性 ID..."
+          placeholder="搜索模块、类名或属性 ID..."
           data-autofocus
           value={search}
           onChange={(e) => setSearch(e.currentTarget.value)}
@@ -280,89 +181,63 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
           rightSectionWidth={22}
         />
 
-        <ScrollArea.Autosize mah={300} type="auto" offsetScrollbars>
-          <Stack gap={6} pr={2}>
-            {classGroups.length > 0 ? classGroups.map((group) => {
-              const isCollapsed = normalizedQuery ? false : Boolean(collapsedGroups[group.key]);
-              const selectable = group.items.filter((it) => !existingSet.has(it.property));
-              const allExisting = selectable.length === 0;
-              const selectedInGroup = selectable.filter((it) => selected.has(it.property)).length;
-              const allChecked = allExisting || (selectable.length > 0 && selectedInGroup === selectable.length);
-              const indeterminate = !allExisting && selectedInGroup > 0 && selectedInGroup < selectable.length;
-
-              return (
-                <div key={group.key} className="add-track-group">
-                  <div
-                    className="add-track-group-head"
-                    onClick={() => setCollapsedGroups((prev) => ({ ...prev, [group.key]: !prev[group.key] }))}
-                  >
-                    <span className="add-track-group-chev">
-                      {isCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                    </span>
-                    <span onClick={(e) => e.stopPropagation()} style={{ display: 'inline-flex', alignItems: 'center' }}>
-                      <Checkbox
-                        size="xs"
-                        color="indigo"
-                        checked={allChecked}
-                        indeterminate={indeterminate}
-                        disabled={allExisting}
-                        onChange={() => toggleGroupSelection(group.items)}
-                        aria-label={`全选 ${group.label}`}
-                      />
-                    </span>
-                    <Layers size={12} color="#009688" style={{ flexShrink: 0 }} />
-                    <span className="add-track-group-name" title={group.subtitle || group.label}>{group.label}</span>
-                    {group.isSlotMatched && (
-                      <Badge size="xs" variant="light" color="teal" px={5}>当前槽位</Badge>
-                    )}
-                    <span className="add-track-group-meta">
-                      {allExisting ? '已全部添加' : selectedInGroup > 0 ? `已选 ${selectedInGroup}/${selectable.length}` : `${group.items.length} 项`}
-                    </span>
-                  </div>
-
-                  {!isCollapsed && (
-                    <div className="add-track-group-body">
-                      {group.items.map((item) => {
-                        const exists = existingSet.has(item.property);
-                        const checked = exists || selected.has(item.property);
-                        return (
-                          <button
-                            key={item.property}
-                            type="button"
-                            className="add-track-row"
-                            data-existing={exists ? 'true' : undefined}
-                            data-selected={!exists && checked ? 'true' : undefined}
-                            disabled={exists}
-                            onClick={() => toggleItem(item.property, item.valueType)}
-                          >
-                            <Checkbox
-                              size="xs"
-                              color="indigo"
-                              checked={checked}
-                              disabled={exists}
-                              onChange={() => {}}
-                              tabIndex={-1}
-                              style={{ pointerEvents: 'none' }}
-                            />
-                            <span className="add-track-dot" style={{ background: propTypeColor(item.valueType) }} />
-                            <span className="add-track-prop" title={item.property}>{item.property}</span>
-                            {exists && <span className="add-track-added-tag">已添加</span>}
-                            <span className="add-track-type-pill" title={item.valueType}>{shortTypeLabel(item.valueType)}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            }) : (
+        <ScrollArea.Autosize mah={320} type="auto" offsetScrollbars>
+          <div style={{ paddingRight: 2 }}>
+            {filteredHosts.length > 0 ? (
+              <PropertyPickerTree
+                hosts={filteredHosts}
+                existingSet={existingSet}
+                selected={selected}
+                collapsedNodes={collapsedNodes}
+                autoExpand={Boolean(normalizedQuery)}
+                flatSingleHost={flatSingleHost}
+                onToggleCollapse={toggleCollapse}
+                onToggleItem={toggleItem}
+                onToggleHostSelection={toggleHostSelection}
+              />
+            ) : (
               <div className="panel-empty" style={{ padding: '20px 12px' }}>
-                <Text size="xs" c="dimmed">无匹配「{search}」的类或属性</Text>
-                <Button variant="default" size="xs" onClick={() => setSearch('')}>清除搜索</Button>
+                {isInitialLoading ? (
+                  <Text size="xs" c="dimmed">加载属性列表中...</Text>
+                ) : !editorSchema ? (
+                  <Text size="xs" c="dimmed">
+                    {timelineSchemaError
+                      ? `Schema 加载失败：${timelineSchemaError}，请先构建主 Mod 后刷新`
+                      : `${timelineSchemaSnap?.message ?? '运行时 Schema 未就绪'}，请先构建主 Mod 后刷新，或在下方手动输入自定义属性`}
+                  </Text>
+                ) : normalizedQuery ? (
+                  <>
+                    <Text size="xs" c="dimmed">
+                      {hasMatchedHost && !showOtherTypes ? `当前槽位宿主无匹配「${search}」的属性` : `无匹配「${search}」的模块、类或属性`}
+                    </Text>
+                    <Group gap={6}>
+                      {hasMatchedHost && !showOtherTypes && otherHostCount > 0 && (
+                        <Button variant="light" color="indigo" size="xs" onClick={() => setShowOtherTypes(true)}>
+                          显示其他类型
+                        </Button>
+                      )}
+                      <Button variant="default" size="xs" onClick={() => setSearch('')}>清除搜索</Button>
+                    </Group>
+                  </>
+                ) : (
+                  <Text size="xs" c="dimmed">Schema 中暂无可写属性宿主</Text>
+                )}
               </div>
             )}
-          </Stack>
+          </div>
         </ScrollArea.Autosize>
+
+        {hasMatchedHost && otherHostCount > 0 && (
+          <Group justify="space-between" align="center" px={2}>
+            <Switch
+              size="xs"
+              color="indigo"
+              checked={showOtherTypes}
+              onChange={(e) => setShowOtherTypes(e.currentTarget.checked)}
+              label={<Text size="xs" c="dimmed">显示其他类型（+{otherHostCount}）</Text>}
+            />
+          </Group>
+        )}
 
         <Divider label="或手动输入自定义属性" labelPosition="left" />
 
@@ -398,16 +273,16 @@ export function TimelineAddPropertyModal({ opened, slot, onClose, onAddTracks }:
 
         <Group justify="space-between" align="center" pt={4}>
           <div>
-            {selected.size > 0 && (
+            {dedupedSelectedList.length > 0 && (
               <Button variant="subtle" color="gray" size="xs" px={6} onClick={() => setSelected(new Map())}>
-                清空已选 ({selected.size})
+                清空已选 ({dedupedSelectedList.length})
               </Button>
             )}
           </div>
           <Group gap={6}>
             <Button variant="default" onClick={onClose}>取消</Button>
-            <Button variant="filled" color="indigo" disabled={selected.size === 0} onClick={submitSelected}>
-              加入选中 ({selected.size} 条)
+            <Button variant="filled" color="indigo" disabled={dedupedSelectedList.length === 0} onClick={submitSelected}>
+              加入选中 ({dedupedSelectedList.length} 条)
             </Button>
           </Group>
         </Group>

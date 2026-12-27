@@ -24,10 +24,10 @@ public sealed record TimelineFieldSchema(string Name, string ValueType, bool Nul
 public sealed record TimelineNodeSchema(string TypeId, string TypeName, string? TargetFullTypeName, List<string> CompatibleTargets, string? Summary, List<TimelineFieldSchema> Fields);
 
 /// <summary>宿主类型上单个可绑定属性的 Schema 描述。</summary>
-public sealed record TimelinePropertyMemberSchema(string Name, string ValueType, bool CanRead, bool CanWrite);
+public sealed record TimelinePropertyMemberSchema(string Name, string ValueType, bool CanRead, bool CanWrite, string DeclaringType);
 
 /// <summary>单个宿主类型的可绑定属性集合 Schema 描述。</summary>
-public sealed record TimelinePropertyTypeSchema(string TypeName, string FullTypeName, List<TimelinePropertyMemberSchema> Properties);
+public sealed record TimelinePropertyTypeSchema(string TypeName, string FullTypeName, string Category, List<TimelinePropertyMemberSchema> Properties);
 
 /// <summary>面向编辑器的时间轴 Schema 根模型。</summary>
 public sealed record TimelineEditorSchema(int Version, List<TimelineTargetSchema> Targets, List<TimelineNodeSchema> Events, List<TimelineNodeSchema> Windows,
@@ -534,15 +534,36 @@ public sealed class TimelineSchemaService
             {
                 IPropertyBinding binding = bindings[i];
                 PropertyBindingRegistry.GetBindingCapabilities(binding, out bool canRead, out bool canWrite);
-                props.Add(new TimelinePropertyMemberSchema(binding.PropertyId, MapPropertyValueType(binding.ValueType), canRead, canWrite));
+                props.Add(new TimelinePropertyMemberSchema(binding.PropertyId, MapPropertyValueType(binding.ValueType), canRead, canWrite, binding.TargetType.Name));
             }
 
             props.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
-            hosts.Add(new TimelinePropertyTypeSchema(type.Name, FormatFullTypeName(type), props));
+            hosts.Add(new TimelinePropertyTypeSchema(type.Name, FormatFullTypeName(type), ResolvePropertyCategory(type), props));
         }
 
         hosts.Sort(static (a, b) => string.CompareOrdinal(a.FullTypeName, b.FullTypeName));
         return hosts;
+    }
+
+    private static string ResolvePropertyCategory(Type type)
+    {
+        string? ns = type.Namespace?.Trim('.');
+        if (string.IsNullOrWhiteSpace(ns)
+            || string.Equals(ns, "Apotheosis.Runtime", StringComparison.Ordinal)
+            || string.Equals(ns, "Apotheosis", StringComparison.Ordinal))
+        {
+            return "Other";
+        }
+
+        const string runtimePrefix = "Apotheosis.Runtime.";
+        const string rootPrefix = "Apotheosis.";
+        string trimmed = ns.StartsWith(runtimePrefix, StringComparison.Ordinal)
+            ? ns[runtimePrefix.Length..]
+            : ns.StartsWith(rootPrefix, StringComparison.Ordinal)
+                ? ns[rootPrefix.Length..]
+                : ns;
+        trimmed = trimmed.Trim('.');
+        return trimmed.Length == 0 ? "Other" : trimmed.Replace('.', '/');
     }
 
     private static string MapPropertyValueType(Type type)

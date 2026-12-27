@@ -1,7 +1,7 @@
 import type React from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Select, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Portal, Select, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
   AlertTriangle, Check, ChevronDown, ChevronRight, Eye, EyeOff, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
@@ -16,9 +16,9 @@ import type {
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import { TimelineAddPropertyModal, type PropertyTrackRequest } from './TimelineAddPropertyModal';
 import {
-  addAnimationClip, addItemToTrack, deleteSelectedItem, deleteTrackItem, insertPolymorphicNode,
-  MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack, TIMELINE_FPS, TIMELINE_FRAME_SEC,
-  updateTimelineDoc, useTimelineStore,
+  addAnimationClip, addItemToTrack, copySelectedItem, deleteSelectedItem, deleteTrackItem, insertPolymorphicNode,
+  MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack, pasteClipboardAtPlayhead, TIMELINE_FPS,
+  TIMELINE_FRAME_SEC, updateTimelineDoc, useTimelineStore,
 } from './timelineStore';
 import {
   basenameOf, clampTime, collectAnimNodes, computeTimelineDuration, createSlot, createTrack, ensureEnvelope,
@@ -120,6 +120,7 @@ interface LaneContextMenuState {
 
 const RIGHT_DRAG_THRESHOLD_PX = 4;
 const CTX_MENU_LIST_MAX_HEIGHT = 'min(60vh, 360px)';
+const ANIMATION_RUNTIME_FULL_TYPE = 'Apotheosis.Runtime.Animation.AnimationRuntime';
 
 interface DragPreview {
   kind: DragItemKind;
@@ -177,8 +178,13 @@ export function TimelineSequencerPanel() {
 
   // Integrated slot & track management state
   const [renamingSlot, setRenamingSlot] = useState<{ idx: number; value: string } | null>(null);
+  const [renamingTrack, setRenamingTrack] = useState<{ slotIdx: number; trackIdx: number; value: string } | null>(null);
+  const renamingTrackRef = useRef(renamingTrack);
+  renamingTrackRef.current = renamingTrack;
+  const trackRenameDoneRef = useRef(false);
   const [addMenuSlotIdx, setAddMenuSlotIdx] = useState<number | null>(null);
   const [propModalSlotIdx, setPropModalSlotIdx] = useState<number | null>(null);
+  const propModalOpenRef = useRef(false);
   const [ctxMenu, setCtxMenu] = useState<LaneContextMenuState | null>(null);
   const ctxMenuRef = useRef(ctxMenu);
   ctxMenuRef.current = ctxMenu;
@@ -186,6 +192,7 @@ export function TimelineSequencerPanel() {
   const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
   const hasDoc = doc !== null;
   const slots = doc?.slots ?? [];
+  propModalOpenRef.current = propModalSlotIdx !== null && Boolean(slots[propModalSlotIdx]);
   const animNodes = useMemo(() => collectAnimNodes(assetTree), [assetTree]);
   const firstAnimPath = animNodes[0]?.path ?? '';
   const isLive = liveLink.connectionState === 'connected';
@@ -202,6 +209,7 @@ export function TimelineSequencerPanel() {
     setDragPreview(null);
     setSnapGuide(null);
     setRenamingSlot(null);
+    setRenamingTrack(null);
     setAddMenuSlotIdx(null);
     setPropModalSlotIdx(null);
     setCtxMenu(null);
@@ -220,6 +228,13 @@ export function TimelineSequencerPanel() {
   useEffect(() => {
     setCtxMenu(null);
   }, [doc]);
+
+  // Clear stale property-modal slot index if external edits/Undo removed that slot
+  useEffect(() => {
+    if (propModalSlotIdx !== null && !slots[propModalSlotIdx]) {
+      setPropModalSlotIdx(null);
+    }
+  }, [propModalSlotIdx, slots]);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -334,6 +349,7 @@ export function TimelineSequencerPanel() {
   useEffect(() => {
     if (!doc) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (useEditorStore.getState().activeKind !== 'timeline') return;
       if (ctxMenuRef.current) {
         if (e.key === 'Escape') {
@@ -342,8 +358,29 @@ export function TimelineSequencerPanel() {
         }
         return;
       }
+      if (renamingTrackRef.current) return;
+      if (
+        propModalOpenRef.current
+        || useTimelineStore.getState().pendingNodeCreate !== null
+        || Boolean(window.document.querySelector('[role="dialog"][aria-modal="true"]'))
+      ) {
+        return;
+      }
       const el = e.target as HTMLElement | null;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+      if (e.target instanceof Element && Boolean(e.target.closest('[role="menu"], [role="menuitem"]'))) return;
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        const hasTextSel = Boolean(window.getSelection()?.toString());
+        if (!hasTextSel && e.code === 'KeyC') {
+          if (copySelectedItem()) e.preventDefault();
+          return;
+        }
+        if (!hasTextSel && e.code === 'KeyV') {
+          if (pasteClipboardAtPlayhead()) e.preventDefault();
+          return;
+        }
+      }
 
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault();
@@ -369,7 +406,17 @@ export function TimelineSequencerPanel() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [doc]);
 
+  const blurActiveEditable = useCallback((eventTarget?: EventTarget | null) => {
+    const active = window.document.activeElement;
+    if (!(active instanceof HTMLElement)) return;
+    if (eventTarget instanceof Node && active.contains(eventTarget)) return;
+    if (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT' || active.isContentEditable) {
+      active.blur();
+    }
+  }, []);
+
   const startHorizontalPan = useCallback((e: React.PointerEvent) => {
+    blurActiveEditable(e.target);
     e.preventDefault();
     e.stopPropagation();
     activeDragCleanupRef.current?.();
@@ -401,6 +448,7 @@ export function TimelineSequencerPanel() {
   }, []);
 
   const startRightPanOrContextMenu = useCallback((e: React.PointerEvent, target: LaneContextTarget | null) => {
+    blurActiveEditable(e.target);
     e.preventDefault();
     e.stopPropagation();
     activeDragCleanupRef.current?.();
@@ -554,6 +602,7 @@ export function TimelineSequencerPanel() {
     // Allow right/middle button drag to bubble up to Spine-style horizontal pan
     if (e.button === 1 || e.button === 2) return;
     if (e.button !== 0) return;
+    blurActiveEditable(e.target);
     e.stopPropagation();
     e.preventDefault();
 
@@ -659,11 +708,34 @@ export function TimelineSequencerPanel() {
     if (mapped) useEditorStore.getState().setTimelineSlotMapping(nextId, mapped);
   };
 
+  const startRenameTrack = (slotIdx: number, trackIdx: number, currentName: string) => {
+    trackRenameDoneRef.current = false;
+    setRenamingTrack({ slotIdx, trackIdx, value: currentName });
+  };
+
+  const commitRenameTrack = () => {
+    if (trackRenameDoneRef.current || !renamingTrack) return;
+    trackRenameDoneRef.current = true;
+    const { slotIdx, trackIdx, value } = renamingTrack;
+    setRenamingTrack(null);
+    const curTrack = slots[slotIdx]?.tracks?.[trackIdx];
+    if (!curTrack) return;
+    const nextName = value.trim();
+    if (nextName === (curTrack.name ?? '')) return;
+    mutateTrack(slotIdx, trackIdx, (tr) => ({ ...tr, name: nextName }));
+  };
+
+  const cancelRenameTrack = () => {
+    trackRenameDoneRef.current = true;
+    setRenamingTrack(null);
+  };
+
   const handleDeleteSlot = (slotIdx: number) => {
     const sel = useTimelineStore.getState().selection;
     updateTimelineDoc((prev) => ({ ...prev, slots: (prev.slots ?? []).filter((_, i) => i !== slotIdx) }));
     if (addMenuSlotIdx === slotIdx) setAddMenuSlotIdx(null);
     if (propModalSlotIdx === slotIdx) setPropModalSlotIdx(null);
+    setRenamingTrack(null);
     setCtxMenu(null);
     if ('slotIdx' in sel) {
       if (sel.slotIdx === slotIdx) tl.setSelection({ kind: 'timeline' });
@@ -695,6 +767,7 @@ export function TimelineSequencerPanel() {
   const handleDeleteTrack = (slotIdx: number, trackIdx: number) => {
     const sel = useTimelineStore.getState().selection;
     mutateSlot(slotIdx, (slot) => ({ ...slot, tracks: (slot.tracks ?? []).filter((_, i) => i !== trackIdx) }));
+    setRenamingTrack(null);
     setCtxMenu(null);
     if ('slotIdx' in sel && sel.slotIdx === slotIdx && 'trackIdx' in sel) {
       if (sel.trackIdx === trackIdx) tl.setSelection({ kind: 'slot', slotIdx });
@@ -741,6 +814,7 @@ export function TimelineSequencerPanel() {
       return;
     }
     if (e.button !== 0) return;
+    blurActiveEditable(e.target);
     e.preventDefault();
     tl.setPlaying(false);
     const apply = (cx: number, shiftKey: boolean) => {
@@ -757,6 +831,7 @@ export function TimelineSequencerPanel() {
 
   const startDurationDrag = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
+    blurActiveEditable(e.target);
     e.stopPropagation();
     e.preventDefault();
     const rectLeft = rulerHostRef.current?.getBoundingClientRect().left ?? 0;
@@ -1171,6 +1246,15 @@ export function TimelineSequencerPanel() {
                 const collapsed = Boolean(tl.collapsedSlots[slot.slotId]);
                 const isSlotSel = sel.kind === 'slot' && sel.slotIdx === slotIdx;
                 const liveInfo = slotSchemas[slotIdx];
+                const cleanTargetType = (slot.targetType ?? '').trim();
+                const matchedTargetFullType = cleanTargetType && editorSchema
+                  ? (
+                    editorSchema.targets.find((t) => t.key === cleanTargetType || t.fullTypeName === cleanTargetType || t.typeName === cleanTargetType)?.fullTypeName
+                    ?? editorSchema.properties.find((p) => p.fullTypeName === cleanTargetType || p.typeName === cleanTargetType)?.fullTypeName
+                    ?? null
+                  )
+                  : null;
+                const animationTrackBlocked = Boolean(matchedTargetFullType && matchedTargetFullType !== ANIMATION_RUNTIME_FULL_TYPE);
 
                 return (
                   <Fragment key={`${slot.slotId}-${slotIdx}`}>
@@ -1268,12 +1352,22 @@ export function TimelineSequencerPanel() {
                                 >
                                   属性轨 (Property)
                                 </Menu.Item>
-                                <Menu.Item
-                                  leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.animation.color}1F`, color: TRACK_META.animation.color }}>A</span>}
-                                  onClick={() => handleAddSingleTrack(slotIdx, 'animation')}
+                                <Tooltip
+                                  label="仅 AnimationRuntime 槽位（如 player_anim / item_anim）支持动画轨"
+                                  disabled={!animationTrackBlocked}
+                                  position="right"
+                                  withArrow
                                 >
-                                  动画片段轨 (Animation)
-                                </Menu.Item>
+                                  <div>
+                                    <Menu.Item
+                                      disabled={animationTrackBlocked}
+                                      leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.animation.color}1F`, color: TRACK_META.animation.color }}>A</span>}
+                                      onClick={() => { if (!animationTrackBlocked) handleAddSingleTrack(slotIdx, 'animation'); }}
+                                    >
+                                      动画片段轨 (Animation)
+                                    </Menu.Item>
+                                  </div>
+                                </Tooltip>
                                 <Menu.Item
                                   leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.event.color}1F`, color: TRACK_META.event.color }}>E</span>}
                                   onClick={() => handleAddSingleTrack(slotIdx, 'event')}
@@ -1338,7 +1432,46 @@ export function TimelineSequencerPanel() {
                           <span className="tl-badge" style={{ background: `${meta.color}1F`, color: meta.color }}>
                             {meta.badge}
                           </span>
-                          <span className="tree-label">{label}</span>
+                          {renamingTrack?.slotIdx === slotIdx && renamingTrack.trackIdx === trackIdx ? (
+                            <input
+                              type="text"
+                              autoFocus
+                              value={renamingTrack.value}
+                              placeholder={track.kind === 'property' ? track.property : meta.label}
+                              style={{
+                                flex: 1, minWidth: 0, height: 22, padding: '0 5px', fontSize: 11.5,
+                                border: '1px solid var(--accent)', borderRadius: 3, background: '#FFFFFF',
+                                color: 'var(--text)', fontFamily: 'inherit', outline: 'none',
+                              }}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onClick={(e) => e.stopPropagation()}
+                              onDoubleClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setRenamingTrack({ slotIdx, trackIdx, value: e.currentTarget.value })}
+                              onBlur={commitRenameTrack}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitRenameTrack();
+                                } else if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  cancelRenameTrack();
+                                }
+                              }}
+                            />
+                          ) : (
+                            <span
+                              className="tree-label"
+                              title={`${meta.label}: ${label}（双击重命名）`}
+                              onDoubleClick={(e) => {
+                                e.stopPropagation();
+                                startRenameTrack(slotIdx, trackIdx, track.name ?? '');
+                              }}
+                            >
+                              {label}
+                            </span>
+                          )}
                           <Group gap={1} wrap="nowrap" style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
                             <Tooltip label={track.muted ? '启用轨道' : '禁用轨道'}>
                               <ActionIcon
@@ -1608,19 +1741,22 @@ export function TimelineSequencerPanel() {
         )}
       </div>
 
-      <Menu
-        opened={ctxMenu !== null}
-        onChange={(open) => { if (!open) setCtxMenu(null); }}
-        position="bottom-start"
-        offset={2}
-        withinPortal
-        zIndex={1400}
-        middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
-      >
-        <Menu.Target>
-          <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 1, height: 1, pointerEvents: 'none' }} />
-        </Menu.Target>
-        <Menu.Dropdown style={{ minWidth: 204 }} onContextMenu={(e) => e.preventDefault()}>
+      {/* Mount context menu in body Portal so Dockview's contain: layout does not offset fixed anchor coordinates. */}
+      <Portal>
+        <Menu
+          opened={ctxMenu !== null}
+          onChange={(open) => { if (!open) setCtxMenu(null); }}
+          position="bottom-start"
+          offset={0}
+          floatingStrategy="fixed"
+          withinPortal
+          zIndex={1400}
+          middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+        >
+          <Menu.Target>
+            <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 0, height: 0, pointerEvents: 'none' }} />
+          </Menu.Target>
+          <Menu.Dropdown style={{ minWidth: 204 }} onContextMenu={(e) => e.preventDefault()}>
           {ctxMenu && (() => {
             const target = ctxMenu.target;
             if (target.kind === 'item') {
@@ -1789,8 +1925,9 @@ export function TimelineSequencerPanel() {
               </>
             );
           })()}
-        </Menu.Dropdown>
-      </Menu>
+          </Menu.Dropdown>
+        </Menu>
+      </Portal>
 
       <TimelineAddPropertyModal
         opened={propModalSlotIdx !== null && propModalSlot !== null}

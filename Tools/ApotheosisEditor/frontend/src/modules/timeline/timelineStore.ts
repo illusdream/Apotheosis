@@ -1,12 +1,14 @@
 import { create } from 'zustand';
 import { useEditorStore } from '../../store/editorStore';
 import type {
-  TimelineAnimationTrackData, TimelineData, TimelineEventNodeData, TimelinePolymorphicNodeSchema,
-  TimelinePropertyTrackData, TimelineSlotData, TimelineTrackData, TimelineWindowNodeData,
+  KnownValueType, PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData,
+  TimelineEventNodeData, TimelinePolymorphicNodeSchema, TimelinePropertyTrackData, TimelineSlotData,
+  TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import {
-  computeTimelineDuration, createAnimationClip, createEventNode, createPropertyClip, createWindowNode,
-  getNodeTypeId, normalizeWrapMode, partitionCompatibleNodes, roundTime, toCanonicalAssetPath, type TimelineSelection,
+  cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createPropertyClip, createWindowNode,
+  getNodeTypeId, normalizeWrapMode, partitionCompatibleNodes, roundTime, snapTime, toCanonicalAssetPath,
+  type TimelineSelection,
 } from './timelineTypes';
 
 export const TIMELINE_FPS = 60;
@@ -22,12 +24,21 @@ export interface PendingNodeCreateRequest {
   source: 'sequencer' | 'detail';
 }
 
+export type TimelineClipboardEntry =
+  | { kind: 'propertyClip'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; valueType: KnownValueType; item: PropertyClipData }
+  | { kind: 'animationClip'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineAnimationClipData }
+  | { kind: 'event'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineEventNodeData }
+  | { kind: 'window'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineWindowNodeData };
+
 interface TimelineModuleState {
   selection: TimelineSelection; currentTime: number; playing: boolean; speed: number;
   snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number; liveSyncNonce: number;
   collapsedSlots: Record<string, boolean>; animDurations: Record<string, number>;
   pendingNodeCreate: PendingNodeCreateRequest | null;
+  clipboard: TimelineClipboardEntry | null;
   setSelection: (sel: TimelineSelection) => void;
+  validateSelection: (doc: TimelineData | null, clearItemSelection?: boolean) => void;
+  setClipboard: (entry: TimelineClipboardEntry | null) => void;
   setCurrentTime: (t: number) => void;
   stepFrame: (deltaFrames: number) => void;
   resetToStart: () => void;
@@ -49,11 +60,35 @@ interface TimelineModuleState {
 const clampZoom = (px: number) => Math.max(MIN_TIMELINE_ZOOM_PX, Math.min(MAX_TIMELINE_ZOOM_PX, Number.isFinite(px) ? px : 160));
 const clampScroll = (x: number) => (Number.isFinite(x) ? Math.max(0, x) : 0);
 
+function isSelectionValidForDoc(sel: TimelineSelection, doc: TimelineData | null): boolean {
+  if (sel.kind === 'timeline') return true;
+  if (!doc) return false;
+  const slot = doc.slots?.[sel.slotIdx];
+  if (!slot) return false;
+  if (sel.kind === 'slot') return true;
+  const track = slot.tracks?.[sel.trackIdx];
+  if (!track) return false;
+  if (sel.kind === 'track') return true;
+  if (sel.kind === 'propertyClip') return track.kind === 'property' && sel.itemIdx >= 0 && sel.itemIdx < (track.clips?.items?.length ?? 0);
+  if (sel.kind === 'animationClip') return track.kind === 'animation' && sel.itemIdx >= 0 && sel.itemIdx < (track.clips?.length ?? 0);
+  if (sel.kind === 'event') return track.kind === 'event' && sel.itemIdx >= 0 && sel.itemIdx < (track.events?.length ?? 0);
+  return track.kind === 'window' && sel.itemIdx >= 0 && sel.itemIdx < (track.windows?.length ?? 0);
+}
+
+function isItemSelection(sel: TimelineSelection): boolean {
+  return sel.kind === 'propertyClip' || sel.kind === 'animationClip' || sel.kind === 'event' || sel.kind === 'window';
+}
+
 export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   selection: { kind: 'timeline' }, currentTime: 0, playing: false, speed: 1,
   snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0, liveSyncNonce: 0,
-  collapsedSlots: {}, animDurations: {}, pendingNodeCreate: null,
+  collapsedSlots: {}, animDurations: {}, pendingNodeCreate: null, clipboard: null,
   setSelection: (selection) => set({ selection }),
+  validateSelection: (doc, clearItemSelection = false) => set((s) => {
+    if (clearItemSelection && isItemSelection(s.selection)) return { selection: { kind: 'timeline' } };
+    return isSelectionValidForDoc(s.selection, doc) ? s : { selection: { kind: 'timeline' } };
+  }),
+  setClipboard: (clipboard) => set({ clipboard }),
   setCurrentTime: (t) => set({ currentTime: Number.isFinite(t) ? Math.max(0, t) : 0 }),
   stepFrame: (deltaFrames) => {
     if (!deltaFrames) return;
@@ -314,3 +349,156 @@ export function deleteSelectedItem(): boolean {
   if (sel.kind !== 'propertyClip' && sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
   return deleteTrackItem(sel.kind, sel.slotIdx, sel.trackIdx, sel.itemIdx);
 }
+
+export function copySelectedItem(): boolean {
+  const sel = useTimelineStore.getState().selection;
+  if (sel.kind !== 'propertyClip' && sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  const track = doc?.slots?.[sel.slotIdx]?.tracks?.[sel.trackIdx];
+  if (!track) return false;
+
+  if (sel.kind === 'propertyClip' && track.kind === 'property') {
+    const item = track.clips?.items?.[sel.itemIdx];
+    if (!item) return false;
+    useTimelineStore.getState().setClipboard({
+      kind: 'propertyClip', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      valueType: track.clips?.type ?? 'float', item: cloneJsonValue(item),
+    });
+    ed.setStatus('已复制属性片段');
+    return true;
+  }
+  if (sel.kind === 'animationClip' && track.kind === 'animation') {
+    const item = track.clips?.[sel.itemIdx];
+    if (!item) return false;
+    useTimelineStore.getState().setClipboard({
+      kind: 'animationClip', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      item: cloneJsonValue(item),
+    });
+    ed.setStatus('已复制动画片段');
+    return true;
+  }
+  if (sel.kind === 'event' && track.kind === 'event') {
+    const item = track.events?.[sel.itemIdx];
+    if (!item) return false;
+    useTimelineStore.getState().setClipboard({
+      kind: 'event', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      item: cloneJsonValue(item),
+    });
+    ed.setStatus('已复制事件节点');
+    return true;
+  }
+  if (sel.kind === 'window' && track.kind === 'window') {
+    const item = track.windows?.[sel.itemIdx];
+    if (!item) return false;
+    useTimelineStore.getState().setClipboard({
+      kind: 'window', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      item: cloneJsonValue(item),
+    });
+    ed.setStatus('已复制窗口节点');
+    return true;
+  }
+  return false;
+}
+
+function isTrackCompatibleWithClipboard(track: TimelineTrackData | undefined, entry: TimelineClipboardEntry): boolean {
+  if (!track) return false;
+  if (entry.kind === 'propertyClip') return track.kind === 'property' && (track.clips?.type ?? 'float') === entry.valueType;
+  if (entry.kind === 'animationClip') return track.kind === 'animation';
+  if (entry.kind === 'event') return track.kind === 'event';
+  return track.kind === 'window';
+}
+
+export function pasteClipboardAtPlayhead(): boolean {
+  const tl = useTimelineStore.getState();
+  const entry = tl.clipboard;
+  if (!entry) return false;
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  if (!doc) return false;
+
+  const sel = tl.selection;
+  let targetSlotIdx = -1;
+  let targetTrackIdx = -1;
+  if ('slotIdx' in sel && 'trackIdx' in sel && isTrackCompatibleWithClipboard(doc.slots?.[sel.slotIdx]?.tracks?.[sel.trackIdx], entry)) {
+    targetSlotIdx = sel.slotIdx;
+    targetTrackIdx = sel.trackIdx;
+  } else if (entry.sourceDocPath === ed.activeAssetPath) {
+    // Only fall back to the source track when the exact copied track object still lives in the same slot.
+    const sourceTracks = doc.slots?.[entry.sourceSlotIdx]?.tracks;
+    const matchedIdx = sourceTracks ? sourceTracks.indexOf(entry.sourceTrackRef) : -1;
+    if (matchedIdx >= 0 && isTrackCompatibleWithClipboard(sourceTracks?.[matchedIdx], entry)) {
+      targetSlotIdx = entry.sourceSlotIdx;
+      targetTrackIdx = matchedIdx;
+    }
+  }
+
+  if (targetSlotIdx < 0 || targetTrackIdx < 0) {
+    ed.setStatus('请先选中目标轨道再粘贴');
+    return false;
+  }
+
+  const slot = doc.slots?.[targetSlotIdx];
+  const track = slot?.tracks?.[targetTrackIdx];
+  if (!slot || !track) return false;
+
+  const rawT = Math.max(0, tl.currentTime);
+  const pasteTime = tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
+
+  if (entry.kind === 'propertyClip' && track.kind === 'property') {
+    const itemIdx = track.clips?.items?.length ?? 0;
+    const cloned: PropertyClipData = { ...cloneJsonValue(entry.item), start: pasteTime };
+    mutateTrack<TimelinePropertyTrackData>(targetSlotIdx, targetTrackIdx, (tr) => ({
+      ...tr,
+      clips: { type: tr.clips?.type ?? entry.valueType, items: [...(tr.clips?.items ?? []), cloned] },
+    }));
+    tl.setSlotCollapsed(slot.slotId, false);
+    tl.setSelection({ kind: 'propertyClip', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    return true;
+  }
+
+  if (entry.kind === 'animationClip' && track.kind === 'animation') {
+    const itemIdx = (track.clips ?? []).length;
+    const cloned: TimelineAnimationClipData = { ...cloneJsonValue(entry.item), start: pasteTime };
+    mutateTrack<TimelineAnimationTrackData>(targetSlotIdx, targetTrackIdx, (tr) => ({
+      ...tr,
+      clips: [...(tr.clips ?? []), cloned],
+    }));
+    tl.setSlotCollapsed(slot.slotId, false);
+    tl.setSelection({ kind: 'animationClip', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    return true;
+  }
+
+  if (entry.kind === 'event' && track.kind === 'event') {
+    const itemIdx = (track.events ?? []).length;
+    const cloned: TimelineEventNodeData = { ...cloneJsonValue(entry.item), t: pasteTime };
+    mutateTrack(targetSlotIdx, targetTrackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), cloned] } : tr));
+    tl.setSlotCollapsed(slot.slotId, false);
+    tl.setSelection({ kind: 'event', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    return true;
+  }
+
+  if (entry.kind === 'window' && track.kind === 'window') {
+    const itemIdx = (track.windows ?? []).length;
+    const rawStart = Number.isFinite(entry.item.start) ? entry.item.start : 0;
+    const rawEnd = Number.isFinite(entry.item.end) ? entry.item.end : rawStart;
+    const dur = Math.max(0, roundTime(rawEnd - rawStart));
+    const cloned: TimelineWindowNodeData = { ...cloneJsonValue(entry.item), start: pasteTime, end: roundTime(pasteTime + dur) };
+    mutateTrack(targetSlotIdx, targetTrackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), cloned] } : tr));
+    tl.setSlotCollapsed(slot.slotId, false);
+    tl.setSelection({ kind: 'window', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    return true;
+  }
+
+  return false;
+}
+
+// Clear item-level selection on Undo / Redo to prevent index-shift mis-deletion, and validate bounds on other edits.
+useEditorStore.subscribe((state, prev) => {
+  if (state.activeKind !== 'timeline') return;
+  if (state.historyNonce !== prev.historyNonce) {
+    useTimelineStore.getState().validateSelection((state.document as TimelineData | null) ?? null, true);
+  } else if (state.document !== prev.document) {
+    useTimelineStore.getState().validateSelection((state.document as TimelineData | null) ?? null, false);
+  }
+});

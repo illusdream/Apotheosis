@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Curves;
+using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Serialization;
 using Apotheosis.Runtime.Animation.Skeleton;
 using Apotheosis.Runtime.Animation.Timeline;
@@ -218,6 +219,7 @@ public sealed class AssetService
         // 再走主 Mod 真实反序列化强校验，与游戏运行时 100% 同口径拦截非法 $type、字段类型错、非法颜色/枚举与非法 null。
         TimelineData data = JsonSerialization.FromJson<TimelineData>(rawJson);
         ValidateTimelineTimestamps(data);
+        ValidateTimelineAnimationTracks(data);
 
         List<string> warnings = new();
         TimelineSchema.CollectSlotCompatibilityWarnings(root, warnings);
@@ -316,6 +318,77 @@ public sealed class AssetService
                 }
             }
         }
+    }
+
+    private void ValidateTimelineAnimationTracks(TimelineData data)
+    {
+        if (data.Slots is null)
+            return;
+
+        string animRuntimeFullName = typeof(AnimationRuntime).FullName ?? nameof(AnimationRuntime);
+        for (int s = 0; s < data.Slots.Count; s++)
+        {
+            TimelineSlotData? slot = data.Slots[s];
+            if (slot?.Tracks is null || string.IsNullOrWhiteSpace(slot.TargetType))
+                continue;
+
+            string targetKey = slot.TargetType.Trim();
+            if (!TryResolveKnownSlotTargetFullTypeName(targetKey, out string resolvedFullTypeName)
+                || string.Equals(resolvedFullTypeName, animRuntimeFullName, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string slotLabel = string.IsNullOrWhiteSpace(slot.SlotId) ? "<unnamed>" : slot.SlotId;
+            for (int t = 0; t < slot.Tracks.Count; t++)
+            {
+                if (slot.Tracks[t] is TimelineAnimationTrackData animTrack)
+                {
+                    throw new InvalidDataException(
+                        $"Animation track '{animTrack.Name}' in slot '{slotLabel}' requires target type '{animRuntimeFullName}', " +
+                        $"got '{resolvedFullTypeName}' (targetType='{targetKey}').");
+                }
+            }
+        }
+    }
+
+    private bool TryResolveKnownSlotTargetFullTypeName(string targetKey, out string fullTypeName)
+    {
+        if (TimelineTargets.Types.TryGetValue(targetKey, out Type? targetType))
+        {
+            fullTypeName = (targetType.FullName ?? targetType.Name).Replace('+', '.');
+            return true;
+        }
+
+        TimelineEditorSchema? schema = TimelineSchema.GetSnapshot().Schema;
+        if (schema is not null)
+        {
+            for (int i = 0; i < schema.Targets.Count; i++)
+            {
+                TimelineTargetSchema target = schema.Targets[i];
+                if (string.Equals(target.Key, targetKey, StringComparison.Ordinal)
+                    || string.Equals(target.FullTypeName, targetKey, StringComparison.Ordinal)
+                    || string.Equals(target.TypeName, targetKey, StringComparison.Ordinal))
+                {
+                    fullTypeName = target.FullTypeName;
+                    return true;
+                }
+            }
+
+            for (int i = 0; i < schema.Properties.Count; i++)
+            {
+                TimelinePropertyTypeSchema host = schema.Properties[i];
+                if (string.Equals(host.FullTypeName, targetKey, StringComparison.Ordinal)
+                    || string.Equals(host.TypeName, targetKey, StringComparison.Ordinal))
+                {
+                    fullTypeName = host.FullTypeName;
+                    return true;
+                }
+            }
+        }
+
+        fullTypeName = string.Empty;
+        return false;
     }
 
     private static string FormatIndentedJson(JsonElement root)

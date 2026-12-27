@@ -2,8 +2,8 @@ import type {
   AssetTreeNode, BlendEnvelopeData, ClipBlendMode, CurveInterpolation, EaseType, KeyframeData, KnownValueType,
   PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData, TimelineEditorSchema,
   TimelineEventNodeData, TimelineEventTrackData, TimelineFieldSchema, TimelinePolymorphicNodeSchema,
-  TimelinePropertyHostSchema, TimelinePropertyTrackData, TimelineSlotData, TimelineTrackData,
-  TimelineWindowNodeData, TimelineWindowTrackData, TransitionMode, WrapMode,
+  TimelinePropertyHostSchema, TimelinePropertyTrackData, TimelineSlotData,
+  TimelineTrackData, TimelineWindowNodeData, TimelineWindowTrackData, TransitionMode, WrapMode,
 } from '../../types/assets';
 import type { LiveLinkPropertySchema, LiveLinkTypeSchema } from '../../types/livelink';
 import type { LiveLinkStoreState } from '../../store/editorStore';
@@ -130,27 +130,15 @@ export function resolveSlotSchema(
   editorSchema?: TimelineEditorSchema | null,
   cachedSchemas?: readonly LiveLinkTypeSchema[],
 ): ResolvedSlotSchema {
-  // 1. Online LiveLink hit takes highest priority
   const mappedId = liveLink.timelineSlotMappings[slot.slotId] || slot.slotId;
   const target = liveLink.connectionState === 'connected'
     ? (liveLink.targets.find((t) => t.id === mappedId) ?? null)
     : null;
-  if (target) {
-    const schema = liveLink.schemas.find((s) => s.type === target.type || s.name === target.type) ?? null;
-    if (schema) {
-      return {
-        targetId: target.id,
-        schema,
-        writableProps: (schema.properties ?? []).filter((p) => p.canWrite),
-        source: 'online',
-      };
-    }
-  }
 
   const targetTypeClean = (slot.targetType ?? '').trim();
   const resolvedFull = resolveSlotTargetFullTypeName(targetTypeClean, editorSchema);
 
-  // 2. Offline compile-time editorSchema match via slot.targetType -> targets.fullTypeName -> properties (or direct class name)
+  // 1. Prioritize authoritative DLL-reflected editorSchema.properties matched by slot.targetType
   if (editorSchema && targetTypeClean) {
     const host = editorSchema.properties.find(
       (h) => h.fullTypeName === resolvedFull || h.fullTypeName === targetTypeClean || h.typeName === targetTypeClean,
@@ -162,6 +150,19 @@ export function resolveSlotSchema(
         schema,
         writableProps: schema.properties.filter((p) => p.canWrite),
         source: 'editor',
+      };
+    }
+  }
+
+  // 2. Fallback to online LiveLink target schema (e.g. slots without explicit targetType)
+  if (target) {
+    const schema = liveLink.schemas.find((s) => s.type === target.type || s.name === target.type) ?? null;
+    if (schema) {
+      return {
+        targetId: target.id,
+        schema,
+        writableProps: (schema.properties ?? []).filter((p) => p.canWrite),
+        source: 'online',
       };
     }
   }

@@ -87,11 +87,13 @@ export interface TimelinePropertyMemberSchema {
   valueType: string;
   canRead: boolean;
   canWrite: boolean;
+  declaringType?: string;
 }
 
 export interface TimelinePropertyHostSchema {
   typeName: string;
   fullTypeName: string;
+  category: string;
   properties: TimelinePropertyMemberSchema[];
 }
 

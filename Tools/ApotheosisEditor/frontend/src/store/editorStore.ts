@@ -12,14 +12,6 @@ import type {
 
 export const CACHED_SCHEMAS_STORAGE_KEY = 'apotheosis.v2.cachedSchemas';
 
-export type EffectiveSchemaSource = 'online' | 'cache' | 'none';
-
-export interface EffectiveSchemasResult {
-  schemas: LiveLinkTypeSchema[];
-  source: EffectiveSchemaSource;
-  cachedAt: number | null;
-}
-
 export type CameraPreset = '1920x1080' | '1280x720';
 export type EditorPanelId = 'assets' | 'outline' | 'viewport' | 'timeline' | 'detail' | 'livelink';
 
@@ -76,9 +68,10 @@ interface ActiveDocMirror {
 interface EditorState extends ActiveDocMirror {
   rpcConnected: boolean; workspace: WorkspaceInfo | null; assetTree: AssetTreeNode[]; treeLoading: boolean;
   statusMessage: string | null;
+  historyNonce: number;
   viewport: ViewportState; liveLink: LiveLinkStoreState;
   timelineSchema: TimelineSchemaStoreState;
-  cachedSchemas: LiveLinkTypeSchema[]; cachedSchemasAt: number | null;
+  cachedSchemas: LiveLinkTypeSchema[];
   openPanelIds: string[];
   _focusPanel?: (panelId: string) => void;
   _togglePanel?: (panelId: string) => void;
@@ -107,7 +100,6 @@ interface EditorState extends ActiveDocMirror {
   undo: () => void; redo: () => void;
   setViewport: (patch: Partial<ViewportState>) => void; resetViewport: () => void;
   applyLiveLinkSnapshot: (snap: LiveLinkStateSnapshot) => void;
-  getEffectiveSchemas: () => EffectiveSchemasResult;
   connectLiveLink: (pipeName?: string) => Promise<void>; disconnectLiveLink: () => Promise<void>; refreshLiveLink: () => Promise<void>;
   setLiveLinkOptions: (patch: Partial<Pick<LiveLinkStoreState, 'pipeName' | 'syncAnimEnabled' | 'syncAnimTarget' | 'syncTimelineEnabled'>>) => void;
   setTimelineSlotMapping: (slotId: string, targetId: string) => void;
@@ -206,20 +198,6 @@ function saveCachedSchemasToStorage(schemas: LiveLinkTypeSchema[], cachedAt: num
   }
 }
 
-export function selectEffectiveSchemas(state: {
-  liveLink: Pick<LiveLinkStoreState, 'connectionState' | 'schemas'>;
-  cachedSchemas: LiveLinkTypeSchema[];
-  cachedSchemasAt: number | null;
-}): EffectiveSchemasResult {
-  if (state.liveLink.connectionState === 'connected' && state.liveLink.schemas.length > 0) {
-    return { schemas: state.liveLink.schemas, source: 'online', cachedAt: state.cachedSchemasAt };
-  }
-  if (state.cachedSchemas.length > 0) {
-    return { schemas: state.cachedSchemas, source: 'cache', cachedAt: state.cachedSchemasAt };
-  }
-  return { schemas: [], source: 'none', cachedAt: null };
-}
-
 const initialSchemaCache = loadCachedSchemasFromStorage();
 
 function errMsg(err: unknown): string { return err instanceof Error ? err.message : String(err); }
@@ -284,10 +262,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
   return {
     rpcConnected: false, workspace: null, assetTree: [], treeLoading: false,
     openTabs: [], activeAssetPath: null, activeKind: null, document: null, dirty: false, docRevision: 0,
-    undoStack: [], redoStack: [], canUndo: false, canRedo: false, statusMessage: null,
+    undoStack: [], redoStack: [], canUndo: false, canRedo: false, statusMessage: null, historyNonce: 0,
     viewport: { ...DEFAULT_VIEWPORT }, liveLink: { ...DEFAULT_LIVELINK },
     timelineSchema: { ...DEFAULT_TIMELINE_SCHEMA },
-    cachedSchemas: initialSchemaCache.schemas, cachedSchemasAt: initialSchemaCache.cachedAt,
+    cachedSchemas: initialSchemaCache.schemas,
     openPanelIds: EDITOR_PANELS.map((p) => p.id),
 
     setOpenPanelIds: (ids) => set((s) => (
@@ -471,7 +449,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         };
         const openTabs = s.openTabs.slice();
         openTabs[idx] = nextTab;
-        return syncActiveTab(openTabs, activeAssetPath, s.docRevision);
+        return { ...syncActiveTab(openTabs, activeAssetPath, s.docRevision), historyNonce: s.historyNonce + 1 };
       });
     },
 
@@ -493,7 +471,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         };
         const openTabs = s.openTabs.slice();
         openTabs[idx] = nextTab;
-        return syncActiveTab(openTabs, activeAssetPath, s.docRevision);
+        return { ...syncActiveTab(openTabs, activeAssetPath, s.docRevision), historyNonce: s.historyNonce + 1 };
       });
     },
 
@@ -505,12 +483,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const syncAnimTarget = animTargets.some((t) => t.id === s.liveLink.syncAnimTarget)
         ? s.liveLink.syncAnimTarget : (animTargets[0]?.id ?? s.liveLink.syncAnimTarget);
       let cachedSchemas = s.cachedSchemas;
-      let cachedSchemasAt = s.cachedSchemasAt;
       if (snap.schemas.length > 0) {
-        const now = Date.now();
         cachedSchemas = snap.schemas;
-        cachedSchemasAt = now;
-        saveCachedSchemasToStorage(snap.schemas, now);
+        saveCachedSchemasToStorage(snap.schemas, Date.now());
       }
       return {
         liveLink: {
@@ -519,11 +494,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
           activePreview: snap.preview !== undefined ? snap.preview : (snap.state === 'connected' ? s.liveLink.activePreview : null),
         },
         cachedSchemas,
-        cachedSchemasAt,
       };
     }),
-
-    getEffectiveSchemas: () => selectEffectiveSchemas(get()),
 
     connectLiveLink: async (pipeName) => {
       const name = pipeName ?? get().liveLink.pipeName;

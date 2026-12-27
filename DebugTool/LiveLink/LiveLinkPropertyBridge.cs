@@ -25,6 +25,8 @@ namespace Apotheosis.DebugTool.LiveLink
             for (int i = 0; i < types.Length; i++)
             {
                 Type type = types[i];
+                if (type.IsAbstract)
+                    continue;
                 IReadOnlyList<IPropertyBinding> bindings = PropertyBindingRegistry.GetAllBindings(type);
 
                 writer.WriteStartObject();

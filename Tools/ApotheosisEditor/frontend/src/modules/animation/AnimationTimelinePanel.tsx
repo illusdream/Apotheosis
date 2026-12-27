@@ -9,7 +9,8 @@ import {
 } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
 import type { AnimationClipData, AnimationTrackData, KnownValueType } from '../../types/assets';
-import { AnimationAddTrackModal, QUICK_MENU_PRESETS, shortTypeLabel, type TrackAddRequest } from './AnimationAddTrackModal';
+import { shortPropertyTypeLabel } from '../../components/PropertyPickerTree';
+import { AnimationAddTrackModal, QUICK_MENU_PRESETS, type TrackAddRequest } from './AnimationAddTrackModal';
 import {
   defaultValueForType, deleteKeyframes, evaluateTrack, getNumericChannels, moveKeyframesByDelta,
   normalizeWrap, readChannelValue, roundTime, toUiInterpMode, trackColor, upsertTrackKeyframe,
@@ -449,8 +450,10 @@ export function AnimationTimelinePanel() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (
         useEditorStore.getState().activeKind !== 'anim'
+        || Boolean(window.document.querySelector('[role="dialog"][aria-modal="true"]'))
         || e.target instanceof HTMLInputElement
         || e.target instanceof HTMLTextAreaElement
         || e.target instanceof HTMLSelectElement
@@ -981,7 +984,7 @@ export function AnimationTimelinePanel() {
                       key={p.property}
                       disabled={exists}
                       leftSection={<span style={{ width: 7, height: 7, borderRadius: '50%', background: trackColor(p.type), display: 'inline-block' }} />}
-                      rightSection={<Text size="xs" ff="monospace" c="dimmed" style={{ fontSize: 10 }}>{shortTypeLabel(p.type)}</Text>}
+                      rightSection={<Text size="xs" ff="monospace" c="dimmed" style={{ fontSize: 10 }}>{shortPropertyTypeLabel(p.type)}</Text>}
                       onClick={() => { addTrack(p.property, p.type); }}
                     >
                       <Text size="xs" ff="monospace">{p.property}</Text>

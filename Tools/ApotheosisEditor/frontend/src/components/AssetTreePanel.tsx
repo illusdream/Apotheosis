@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
-  ActionIcon, Button, Checkbox, Divider, Group, Menu, Modal, Popover, ScrollArea, Select, Stack, Text, TextInput, Tooltip,
+  ActionIcon, Button, Checkbox, Divider, Group, Menu, Modal, Popover, Portal, ScrollArea, Select, Stack, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
   ChevronDown, ChevronRight, Filter, Folder, FolderOpen, MoreHorizontal,
@@ -169,7 +169,7 @@ export function AssetTreePanel() {
             className={`tree-row${isActive ? ' active' : ''}`}
             style={{ paddingLeft: 6 + depth * INDENT_PX }}
             onClick={() => void handleOpen(node)}
-            onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setCtxMenu({ x: e.clientX, y: e.clientY, node }); }}
+            onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); setCtxMenu({ x: Math.max(1, e.clientX), y: Math.max(1, e.clientY), node }); }}
             title={node.path}
           >
             {Array.from({ length: depth }, (_, i) => (
@@ -199,7 +199,7 @@ export function AssetTreePanel() {
   const ctxDir = ctxMenu?.node ? (ctxMenu.node.isDir ? ctxMenu.node.path : parentDirOf(ctxMenu.node.path)) : 'Animation';
 
   return (
-    <div className="panel" onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: e.clientX, y: e.clientY, node: null }); }}>
+    <div className="panel" onContextMenu={(e) => { e.preventDefault(); setCtxMenu({ x: Math.max(1, e.clientX), y: Math.max(1, e.clientY), node: null }); }}>
       <div className="panel-toolbar">
         <TextInput
           style={{ flex: 1, minWidth: 0 }}
@@ -335,12 +335,25 @@ export function AssetTreePanel() {
         </div>
       </ScrollArea>
 
-      <Menu opened={ctxMenu !== null} onChange={(open) => { if (!open) setCtxMenu(null); }} position="bottom-start" offset={2} width={186}>
-        <Menu.Target>
-          <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 1, height: 1, pointerEvents: 'none' }} />
-        </Menu.Target>
-        <Menu.Dropdown>{renderMenuItems(ctxMenu?.node ?? null, ctxDir)}</Menu.Dropdown>
-      </Menu>
+      {/* Mount context menu in body Portal so Dockview's contain: layout does not offset fixed anchor coordinates. */}
+      <Portal>
+        <Menu
+          opened={ctxMenu !== null}
+          onChange={(open) => { if (!open) setCtxMenu(null); }}
+          position="bottom-start"
+          offset={0}
+          floatingStrategy="fixed"
+          width={186}
+          withinPortal
+          zIndex={1400}
+          middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+        >
+          <Menu.Target>
+            <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 0, height: 0, pointerEvents: 'none' }} />
+          </Menu.Target>
+          <Menu.Dropdown>{renderMenuItems(ctxMenu?.node ?? null, ctxDir)}</Menu.Dropdown>
+        </Menu>
+      </Portal>
 
       <Modal
         opened={modal !== null}

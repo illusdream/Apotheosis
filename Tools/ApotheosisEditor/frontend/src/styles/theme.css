@@ -1048,6 +1048,43 @@ body,
   gap: 6px;
   padding: 0 2px;
 }
+.add-track-folder {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: #FAFBFD;
+  overflow: hidden;
+}
+.add-track-folder-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px 0 6px;
+  background: #F1F3F7;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 100ms ease;
+}
+.add-track-folder-head:hover {
+  background: var(--bg-hover);
+}
+.add-track-folder-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.add-track-folder-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 5px 5px 5px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
 .add-track-group {
   border: 1px solid var(--border);
   border-radius: 5px;
@@ -1143,6 +1180,13 @@ body,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.add-track-origin-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .add-track-added-tag {
   font-size: 10px;
