@@ -4,7 +4,7 @@ import { Search, X } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
 import type { TimelineData, TimelinePolymorphicNodeSchema } from '../../types/assets';
 import { insertPolymorphicNode, useTimelineStore } from './timelineStore';
-import { partitionCompatibleNodes } from './timelineTypes';
+import { groupNodesByCategory, partitionCompatibleNodes } from './timelineTypes';
 
 interface TimelineAddNodeModalProps {
   owner: 'sequencer' | 'detail';
@@ -35,6 +35,7 @@ export function TimelineAddNodeModal({ owner }: TimelineAddNodeModalProps) {
       ? defs.filter((d) => (
         d.typeId.toLowerCase().includes(q)
         || d.typeName.toLowerCase().includes(q)
+        || (d.category ?? '').toLowerCase().includes(q)
         || (d.summary ?? '').toLowerCase().includes(q)
       ))
       : defs;
@@ -50,31 +51,42 @@ export function TimelineAddNodeModal({ owner }: TimelineAddNodeModalProps) {
   const kindLabel = pending?.kind === 'window' ? 'Window 持续窗口' : 'Event 瞬时事件';
   const badgeColor = pending?.kind === 'window' ? 'violet' : 'orange';
 
+  const renderNodeButton = (def: TimelinePolymorphicNodeSchema) => (
+    <button
+      key={def.typeId}
+      type="button"
+      className="add-track-row"
+      style={{ flexDirection: 'column', alignItems: 'stretch', gap: 2, padding: '6px 8px', textAlign: 'left' }}
+      onClick={() => handleSelect(def)}
+    >
+      <Group justify="space-between" gap={6} wrap="nowrap">
+        <Text size="xs" ff="monospace" fw={600} style={{ color: 'var(--text)' }}>{def.typeId}</Text>
+        <Badge size="xs" variant="light" color={badgeColor}>{def.typeName}</Badge>
+      </Group>
+      {def.summary && (
+        <Text size="xs" c="dimmed" style={{ fontSize: 11, lineHeight: 1.35 }}>{def.summary}</Text>
+      )}
+    </button>
+  );
+
   const renderGroup = (title: string, items: readonly TimelinePolymorphicNodeSchema[], isCompat: boolean) => {
     if (items.length === 0) return null;
+    const catGroups = groupNodesByCategory(items);
+    const showCategoryHeaders = catGroups.length > 1;
     return (
       <Stack gap={4}>
         <Group gap={6} align="center">
           <Text size="xs" fw={600} c="dimmed">{title}</Text>
           <Badge size="xs" variant="light" color={isCompat ? 'teal' : 'gray'}>{items.length}</Badge>
         </Group>
-        {items.map((def) => (
-          <button
-            key={def.typeId}
-            type="button"
-            className="add-track-row"
-            style={{ flexDirection: 'column', alignItems: 'stretch', gap: 2, padding: '6px 8px', textAlign: 'left' }}
-            onClick={() => handleSelect(def)}
-          >
-            <Group justify="space-between" gap={6} wrap="nowrap">
-              <Text size="xs" ff="monospace" fw={600} style={{ color: 'var(--text)' }}>{def.typeId}</Text>
-              <Badge size="xs" variant="light" color={badgeColor}>{def.typeName}</Badge>
-            </Group>
-            {def.summary && (
-              <Text size="xs" c="dimmed" style={{ fontSize: 11, lineHeight: 1.35 }}>{def.summary}</Text>
-            )}
-          </button>
-        ))}
+        {showCategoryHeaders ? catGroups.map((cat) => (
+          <Stack key={cat.category} gap={3}>
+            <Text size="xs" fw={600} c="dimmed" style={{ fontSize: 10.5, paddingLeft: 2, marginTop: 2 }}>
+              {cat.category}
+            </Text>
+            {cat.items.map(renderNodeButton)}
+          </Stack>
+        )) : items.map(renderNodeButton)}
       </Stack>
     );
   };

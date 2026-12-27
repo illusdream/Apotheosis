@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -15,13 +16,13 @@ using Microsoft.Xna.Framework;
 namespace ApotheosisEditor.Backend;
 
 /// <summary>时间轴目标短键到运行时类型的 Schema 描述。</summary>
-public sealed record TimelineTargetSchema(string Key, string TypeName, string FullTypeName);
+public sealed record TimelineTargetSchema(string Key, string TypeName, string FullTypeName, string Category);
 
 /// <summary>时间轴事件或窗口节点上的可序列化字段 Schema 描述。</summary>
 public sealed record TimelineFieldSchema(string Name, string ValueType, bool Nullable, List<string>? EnumValues, bool HasDefault, JsonElement? DefaultValue, string? Summary);
 
 /// <summary>时间轴多态事件或窗口节点的 Schema 描述。</summary>
-public sealed record TimelineNodeSchema(string TypeId, string TypeName, string? TargetFullTypeName, List<string> CompatibleTargets, string? Summary, List<TimelineFieldSchema> Fields);
+public sealed record TimelineNodeSchema(string TypeId, string TypeName, string Category, string? TargetFullTypeName, List<string> CompatibleTargets, string? Summary, List<TimelineFieldSchema> Fields);
 
 /// <summary>宿主类型上单个可绑定属性的 Schema 描述。</summary>
 public sealed record TimelinePropertyMemberSchema(string Name, string ValueType, bool CanRead, bool CanWrite, string DeclaringType);
@@ -29,9 +30,15 @@ public sealed record TimelinePropertyMemberSchema(string Name, string ValueType,
 /// <summary>单个宿主类型的可绑定属性集合 Schema 描述。</summary>
 public sealed record TimelinePropertyTypeSchema(string TypeName, string FullTypeName, string Category, List<TimelinePropertyMemberSchema> Properties);
 
+/// <summary>宿主类声明提供的单个时间轴槽位 Schema 描述。</summary>
+public sealed record TimelineHostSlotSchema(string TargetType, string SlotId);
+
+/// <summary>可托管时间轴的宿主类及其提供槽位的 Schema 描述。</summary>
+public sealed record TimelineHostSchema(string TypeName, string FullTypeName, string? BaseHostFullTypeName, bool IsAbstract, string Summary, List<TimelineHostSlotSchema> Slots);
+
 /// <summary>面向编辑器的时间轴 Schema 根模型。</summary>
 public sealed record TimelineEditorSchema(int Version, List<TimelineTargetSchema> Targets, List<TimelineNodeSchema> Events, List<TimelineNodeSchema> Windows,
-    List<TimelinePropertyTypeSchema> Properties);
+    List<TimelinePropertyTypeSchema> Properties, List<TimelineHostSchema> Hosts);
 
 /// <summary>返回给编辑器的时间轴 Schema 状态快照。</summary>
 public sealed record TimelineSchemaSnapshot(string Status, string? Message, DateTime? GeneratedAtUtc, TimelineEditorSchema? Schema);
@@ -122,28 +129,30 @@ public sealed class TimelineSchemaService
         ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
         Dictionary<string, string> xmlDocs = LoadXmlSummaries();
 
-        List<(string Key, Type TargetType)> sortedTargets = new(TimelineTargets.Types.Count);
-        foreach (KeyValuePair<string, Type> kvp in TimelineTargets.Types)
-            sortedTargets.Add((kvp.Key, kvp.Value));
+        List<(string Key, Type TargetType, string Category)> sortedTargets = new(TimelineTargets.Types.Count);
+        foreach (KeyValuePair<string, (Type Type, string Category)> kvp in TimelineTargets.Types)
+            sortedTargets.Add((kvp.Key, kvp.Value.Type, kvp.Value.Category));
         sortedTargets.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
 
         List<TimelineTargetSchema> targets = new(sortedTargets.Count);
         for (int i = 0; i < sortedTargets.Count; i++)
         {
-            (string key, Type targetType) = sortedTargets[i];
-            targets.Add(new TimelineTargetSchema(key, targetType.Name, FormatFullTypeName(targetType)));
+            (string key, Type targetType, string category) = sortedTargets[i];
+            string normalizedCategory = string.IsNullOrWhiteSpace(category) ? "Other" : category.Trim();
+            targets.Add(new TimelineTargetSchema(key, targetType.Name, FormatFullTypeName(targetType), normalizedCategory));
         }
 
         List<TimelineNodeSchema> events = BuildNodeSchemas(JsonPolymorphicRegistry<TimelineEvent>.GetRegisteredEntries(), isEvent: true, sortedTargets, xmlDocs);
         List<TimelineNodeSchema> windows = BuildNodeSchemas(JsonPolymorphicRegistry<TimelineWindow>.GetRegisteredEntries(), isEvent: false, sortedTargets, xmlDocs);
         List<TimelinePropertyTypeSchema> properties = BuildPropertySchemas();
+        List<TimelineHostSchema> hosts = BuildHostSchemas(xmlDocs);
 
-        TimelineEditorSchema schema = new(1, targets, events, windows, properties);
+        TimelineEditorSchema schema = new(1, targets, events, windows, properties, hosts);
         TimelineSchemaSnapshot snapshot = new(StatusReady, null, DateTime.UtcNow, schema);
         return new CachedSchemaState(snapshot, BuildNodeIndex(events), BuildNodeIndex(windows));
     }
 
-    private static List<TimelineNodeSchema> BuildNodeSchemas(JsonPolymorphicEntry[] entries, bool isEvent, List<(string Key, Type TargetType)> targets,
+    private static List<TimelineNodeSchema> BuildNodeSchemas(JsonPolymorphicEntry[] entries, bool isEvent, List<(string Key, Type TargetType, string Category)> targets,
         Dictionary<string, string> xmlDocs)
     {
         Array.Sort(entries, static (a, b) => string.CompareOrdinal(a.TypeId, b.TypeId));
@@ -158,15 +167,34 @@ public sealed class TimelineSchemaService
                 continue;
 
             ResolveTargetConstraints(type, isEvent, targets, out string? targetFullTypeName, out List<string> compatibleTargets);
+            string category = ResolveNodeCategory(entry.TypeId);
             string? summary = LookupTypeSummary(xmlDocs, type);
             List<TimelineFieldSchema> fields = CollectNodeFields(type, isEvent, nullability, xmlDocs);
-            results.Add(new TimelineNodeSchema(entry.TypeId, type.Name, targetFullTypeName, compatibleTargets, summary, fields));
+            results.Add(new TimelineNodeSchema(entry.TypeId, type.Name, category, targetFullTypeName, compatibleTargets, summary, fields));
         }
 
         return results;
     }
 
-    private static void ResolveTargetConstraints(Type nodeType, bool isEvent, List<(string Key, Type TargetType)> targets,
+    private static string ResolveNodeCategory(string typeId)
+    {
+        if (string.IsNullOrWhiteSpace(typeId))
+            return "General";
+
+        int dot = typeId.IndexOf('.');
+        if (dot <= 0)
+            return "General";
+
+        string prefix = typeId[..dot].Trim();
+        if (prefix.Length == 0)
+            return "General";
+
+        return prefix.Length == 1
+            ? char.ToUpperInvariant(prefix[0]).ToString()
+            : char.ToUpperInvariant(prefix[0]) + prefix[1..];
+    }
+
+    private static void ResolveTargetConstraints(Type nodeType, bool isEvent, List<(string Key, Type TargetType, string Category)> targets,
         out string? primaryTargetFullTypeName, out List<string> compatibleTargets)
     {
         Type genericBaseDef = isEvent ? typeof(TimelineEvent<>) : typeof(TimelineWindow<>);
@@ -199,7 +227,7 @@ public sealed class TimelineSchemaService
         compatibleTargets = new List<string>();
         for (int i = 0; i < targets.Count; i++)
         {
-            (string key, Type slotType) = targets[i];
+            (string key, Type slotType, _) = targets[i];
             for (int j = 0; j < constraints.Count; j++)
             {
                 if (constraints[j].IsAssignableFrom(slotType))
@@ -516,8 +544,8 @@ public sealed class TimelineSchemaService
         HashSet<Type> candidates = new();
         foreach (Type type in PropertyBindingRegistry.GetRegisteredTypes())
             candidates.Add(type);
-        foreach (Type type in TimelineTargets.Types.Values)
-            candidates.Add(type);
+        foreach ((Type Type, string Category) entry in TimelineTargets.Types.Values)
+            candidates.Add(entry.Type);
 
         List<TimelinePropertyTypeSchema> hosts = new();
         foreach (Type type in candidates)
@@ -543,6 +571,120 @@ public sealed class TimelineSchemaService
 
         hosts.Sort(static (a, b) => string.CompareOrdinal(a.FullTypeName, b.FullTypeName));
         return hosts;
+    }
+
+    private static List<TimelineHostSchema> BuildHostSchemas(Dictionary<string, string> xmlDocs)
+    {
+        Type?[] assemblyTypes = GetLoadableTypes(typeof(TimelineTargets).Assembly);
+        HashSet<Type> hostSet = new();
+        for (int i = 0; i < assemblyTypes.Length; i++)
+        {
+            Type? type = assemblyTypes[i];
+            if (type is null || !type.IsClass || type.IsInterface || type.IsGenericTypeDefinition || IsCompilerGeneratedType(type))
+                continue;
+
+            // 凡直接或继承声明了 [TimelineProvidesSlot] 的宿主类（含抽象基类与具体子类）均纳入宿主树。
+            if (HasAnyProvidedSlotAttribute(type))
+                hostSet.Add(type);
+        }
+
+        List<TimelineHostSchema> hosts = new(hostSet.Count);
+        foreach (Type type in hostSet)
+        {
+            string? baseHostFullTypeName = FindNearestBaseHostFullTypeName(type, hostSet);
+            List<TimelineHostSlotSchema> slots = CollectHostSlots(type);
+            string summary = LookupTypeSummary(xmlDocs, type) ?? string.Empty;
+            hosts.Add(new TimelineHostSchema(type.Name, FormatFullTypeName(type), baseHostFullTypeName, type.IsAbstract, summary, slots));
+        }
+
+        hosts.Sort(static (a, b) => string.CompareOrdinal(a.FullTypeName, b.FullTypeName));
+        return hosts;
+    }
+
+    private static Type?[] GetLoadableTypes(Assembly assembly)
+    {
+        try
+        {
+            return assembly.GetTypes();
+        }
+        catch (ReflectionTypeLoadException ex)
+        {
+            return ex.Types;
+        }
+    }
+
+    private static bool IsCompilerGeneratedType(Type type)
+    {
+        for (Type? cur = type; cur is not null; cur = cur.DeclaringType)
+        {
+            if (cur.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false) || cur.Name.StartsWith('<'))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsValidProvidedSlotAttribute(TimelineProvidesSlotAttribute attr)
+        => !string.IsNullOrWhiteSpace(attr.TargetType)
+            && !string.IsNullOrWhiteSpace(attr.SlotId)
+            && TimelineTargets.Types.ContainsKey(attr.TargetType);
+
+    private static bool HasAnyProvidedSlotAttribute(Type type)
+    {
+        foreach (TimelineProvidesSlotAttribute attr in type.GetCustomAttributes<TimelineProvidesSlotAttribute>(inherit: true))
+        {
+            if (IsValidProvidedSlotAttribute(attr))
+                return true;
+        }
+        return false;
+    }
+
+    private static string? FindNearestBaseHostFullTypeName(Type type, HashSet<Type> hostSet)
+    {
+        for (Type? cur = type.BaseType; cur is not null && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (hostSet.Contains(cur))
+                return FormatFullTypeName(cur);
+        }
+        return null;
+    }
+
+    private static List<TimelineHostSlotSchema> CollectHostSlots(Type type)
+    {
+        List<Type> chain = new();
+        for (Type? cur = type; cur is not null && cur != typeof(object); cur = cur.BaseType)
+            chain.Add(cur);
+        chain.Reverse();
+
+        // 按根基类到当前类顺序合并，子类同名 SlotId 覆盖基类；最终按 SlotId 序保持确定性输出。
+        Dictionary<string, TimelineHostSlotSchema> bySlotId = new(StringComparer.Ordinal);
+        List<TimelineProvidesSlotAttribute> declared = new();
+        for (int c = 0; c < chain.Count; c++)
+        {
+            declared.Clear();
+            foreach (TimelineProvidesSlotAttribute attr in chain[c].GetCustomAttributes<TimelineProvidesSlotAttribute>(inherit: false))
+            {
+                // 忽略空白或未在 TimelineTargets.Types 中注册的无效条目，避免单处拼写错误破坏整个 Schema 缓存。
+                if (IsValidProvidedSlotAttribute(attr))
+                    declared.Add(attr);
+            }
+            declared.Sort(static (a, b) =>
+            {
+                int cmp = string.CompareOrdinal(a.SlotId, b.SlotId);
+                return cmp != 0 ? cmp : string.CompareOrdinal(a.TargetType, b.TargetType);
+            });
+
+            for (int i = 0; i < declared.Count; i++)
+            {
+                TimelineProvidesSlotAttribute attr = declared[i];
+                bySlotId[attr.SlotId] = new TimelineHostSlotSchema(attr.TargetType, attr.SlotId);
+            }
+        }
+
+        List<TimelineHostSlotSchema> slots = new(bySlotId.Count);
+        foreach (TimelineHostSlotSchema slot in bySlotId.Values)
+            slots.Add(slot);
+        slots.Sort(static (a, b) => string.CompareOrdinal(a.SlotId, b.SlotId));
+        return slots;
     }
 
     private static string ResolvePropertyCategory(Type type)

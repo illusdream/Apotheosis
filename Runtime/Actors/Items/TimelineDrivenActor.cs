@@ -19,6 +19,11 @@ using Terraria;
 namespace Apotheosis.Runtime.Actors.Items
 {
     /// <summary>由时间轴驱动人物动画、使用锁、原版发射与物品变换的手持 Actor 基类。</summary>
+    [TimelineProvidesSlot(TimelineTargets.Player)]
+    [TimelineProvidesSlot(TimelineTargets.PlayerAnim)]
+    [TimelineProvidesSlot(TimelineTargets.PlayerRig)]
+    [TimelineProvidesSlot(TimelineTargets.Item)]
+    [TimelineProvidesSlot(TimelineTargets.ItemAnim)]
     public class TimelineDrivenActor : HeldItemActor
     {
         private struct CachedTimelineEntry

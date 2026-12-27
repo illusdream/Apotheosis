@@ -2,14 +2,16 @@ import { create } from 'zustand';
 import { useEditorStore } from '../../store/editorStore';
 import type {
   KnownValueType, PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData,
-  TimelineEventNodeData, TimelinePolymorphicNodeSchema, TimelinePropertyTrackData, TimelineSlotData,
+  TimelineEventNodeData, TimelineHostSchema, TimelinePolymorphicNodeSchema, TimelinePropertyTrackData, TimelineSlotData,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import {
   cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createPropertyClip, createWindowNode,
-  getNodeTypeId, normalizeWrapMode, partitionCompatibleNodes, roundTime, snapTime, toCanonicalAssetPath,
+  getNodeTypeId, normalizeAssetPath, normalizeWrapMode, partitionCompatibleNodes, roundTime, snapTime, toCanonicalAssetPath,
   type TimelineSelection,
 } from './timelineTypes';
+
+export const TIMELINE_HOST_STORAGE_KEY = 'apotheosis.v2.timelineHostByFile';
 
 export const TIMELINE_FPS = 60;
 export const TIMELINE_FRAME_SEC = 1 / TIMELINE_FPS;
@@ -34,6 +36,7 @@ interface TimelineModuleState {
   selection: TimelineSelection; currentTime: number; playing: boolean; speed: number;
   snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number; liveSyncNonce: number;
   collapsedSlots: Record<string, boolean>; animDurations: Record<string, number>;
+  hostByFile: Record<string, string>;
   pendingNodeCreate: PendingNodeCreateRequest | null;
   clipboard: TimelineClipboardEntry | null;
   setSelection: (sel: TimelineSelection) => void;
@@ -53,12 +56,42 @@ interface TimelineModuleState {
   toggleSlotCollapsed: (slotId: string) => void;
   setSlotCollapsed: (slotId: string, collapsed: boolean) => void;
   setAnimDuration: (clipPath: string, duration: number) => void;
+  setHostForFile: (assetPath: string | null | undefined, hostFullTypeName: string | null) => void;
   setPendingNodeCreate: (req: PendingNodeCreateRequest | null) => void;
   resetForDocument: () => void;
 }
 
 const clampZoom = (px: number) => Math.max(MIN_TIMELINE_ZOOM_PX, Math.min(MAX_TIMELINE_ZOOM_PX, Number.isFinite(px) ? px : 160));
 const clampScroll = (x: number) => (Number.isFinite(x) ? Math.max(0, x) : 0);
+
+function loadHostByFileFromStorage(): Record<string, string> {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return {};
+    const raw = window.localStorage.getItem(TIMELINE_HOST_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      const normKey = normalizeAssetPath(k);
+      if (normKey && typeof v === 'string' && v.trim()) out[normKey] = v.trim();
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveHostByFileToStorage(map: Record<string, string>): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(TIMELINE_HOST_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or restricted storage access.
+  }
+}
+
+const initialHostByFile = loadHostByFileFromStorage();
 
 function isSelectionValidForDoc(sel: TimelineSelection, doc: TimelineData | null): boolean {
   if (sel.kind === 'timeline') return true;
@@ -82,7 +115,7 @@ function isItemSelection(sel: TimelineSelection): boolean {
 export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   selection: { kind: 'timeline' }, currentTime: 0, playing: false, speed: 1,
   snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0, liveSyncNonce: 0,
-  collapsedSlots: {}, animDurations: {}, pendingNodeCreate: null, clipboard: null,
+  collapsedSlots: {}, animDurations: {}, hostByFile: initialHostByFile, pendingNodeCreate: null, clipboard: null,
   setSelection: (selection) => set({ selection }),
   validateSelection: (doc, clearItemSelection = false) => set((s) => {
     if (clearItemSelection && isItemSelection(s.selection)) return { selection: { kind: 'timeline' } };
@@ -131,9 +164,36 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     if (!key) return;
     set((s) => (s.animDurations[key] === duration ? s : { animDurations: { ...s.animDurations, [key]: duration } }));
   },
+  setHostForFile: (assetPath, hostFullTypeName) => {
+    const key = normalizeAssetPath(assetPath ?? '');
+    if (!key) return;
+    const cleanHost = (hostFullTypeName ?? '').trim();
+    set((s) => {
+      const prev = s.hostByFile[key] ?? '';
+      if (prev === cleanHost) return s;
+      const next = { ...s.hostByFile };
+      if (cleanHost) next[key] = cleanHost;
+      else delete next[key];
+      saveHostByFileToStorage(next);
+      return { hostByFile: next };
+    });
+  },
   setPendingNodeCreate: (pendingNodeCreate) => set({ pendingNodeCreate }),
   resetForDocument: () => set({ selection: { kind: 'timeline' }, currentTime: 0, playing: false, scrollX: 0, pendingNodeCreate: null }),
 }));
+
+/** Resolve the active host schema for the given file path without clearing unmatched persisted IDs. */
+export function resolveActiveHostForFile(
+  hostByFile: Readonly<Record<string, string>>,
+  assetPath: string | null | undefined,
+  hosts: readonly TimelineHostSchema[] | null | undefined,
+): TimelineHostSchema | null {
+  const key = normalizeAssetPath(assetPath ?? '');
+  if (!key || !hosts || hosts.length === 0) return null;
+  const hostFullName = hostByFile[key];
+  if (!hostFullName) return null;
+  return hosts.find((h) => h.fullTypeName === hostFullName) ?? null;
+}
 
 export function updateTimelineDoc(updater: (prev: TimelineData) => TimelineData, recordUndo = true): void {
   const s = useEditorStore.getState();

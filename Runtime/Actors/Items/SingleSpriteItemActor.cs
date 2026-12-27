@@ -19,6 +19,7 @@ using Terraria.ModLoader;
 namespace Apotheosis.Runtime.Actors.Items
 {
     /// <summary>基于单骨骨架与持久化精灵实例的极简手持物品 Actor 基类。</summary>
+    [TimelineProvidesSlot(TimelineTargets.ItemSprite)]
     public abstract class SingleSpriteItemActor : TimelineDrivenActor
     {
         // 零分配单令牌精灵挂点覆写：旧窗口晚退出不会冲掉已生效的新精灵挂点。

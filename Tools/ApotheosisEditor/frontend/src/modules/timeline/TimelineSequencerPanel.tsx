@@ -1,11 +1,11 @@
 import type React from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Portal, Select, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Popover, Portal, ScrollArea, Select, Stack, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
-  AlertTriangle, Check, ChevronDown, ChevronRight, Eye, EyeOff, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
-  SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
+  AlertTriangle, Box, Check, ChevronDown, ChevronRight, Eye, EyeOff, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
+  Search, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
 import type {
@@ -17,13 +17,15 @@ import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import { TimelineAddPropertyModal, type PropertyTrackRequest } from './TimelineAddPropertyModal';
 import {
   addAnimationClip, addItemToTrack, copySelectedItem, deleteSelectedItem, deleteTrackItem, insertPolymorphicNode,
-  MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack, pasteClipboardAtPlayhead, TIMELINE_FPS,
-  TIMELINE_FRAME_SEC, updateTimelineDoc, useTimelineStore,
+  MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateSlot, mutateTrack, pasteClipboardAtPlayhead, resolveActiveHostForFile,
+  TIMELINE_FPS, TIMELINE_FRAME_SEC, updateTimelineDoc, useTimelineStore,
 } from './timelineStore';
 import {
-  basenameOf, clampTime, collectAnimNodes, computeTimelineDuration, createSlot, createTrack, ensureEnvelope,
-  normalizeWrapMode, partitionCompatibleNodes, PLAYBACK_SPEEDS, resolveSlotSchema, roundTime, snapTime,
-  toCanonicalAssetPath, TRACK_META, type TrackKind,
+  basenameOf, buildHostInheritanceTree, buildTargetCategoryTree, clampTime, collectAnimNodes, computeTimelineDuration,
+  createSlot, createTrack, ensureEnvelope, filterHostInheritanceTree, flattenTargetCategoryTree, getSlotHostBindingStatus,
+  groupNodesByCategory, normalizeWrapMode, partitionCompatibleNodes, PLAYBACK_SPEEDS, resolveSlotSchema,
+  roundTime, snapTime, toCanonicalAssetPath, TRACK_META, type FlattenedTargetCategoryGroup, type TimelineHostTreeNode,
+  type TrackKind,
 } from './timelineTypes';
 import { useTimelineLiveLink } from './useTimelineLiveLink';
 
@@ -185,6 +187,11 @@ export function TimelineSequencerPanel() {
   const [addMenuSlotIdx, setAddMenuSlotIdx] = useState<number | null>(null);
   const [propModalSlotIdx, setPropModalSlotIdx] = useState<number | null>(null);
   const propModalOpenRef = useRef(false);
+  const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
+  const hostPopoverOpenRef = useRef(false);
+  hostPopoverOpenRef.current = hostPopoverOpen;
+  const [hostQuery, setHostQuery] = useState('');
+  const [collapsedHosts, setCollapsedHosts] = useState<Record<string, boolean>>({});
   const [ctxMenu, setCtxMenu] = useState<LaneContextMenuState | null>(null);
   const ctxMenuRef = useRef(ctxMenu);
   ctxMenuRef.current = ctxMenu;
@@ -198,6 +205,34 @@ export function TimelineSequencerPanel() {
   const isLive = liveLink.connectionState === 'connected';
   const schemaSnap = timelineSchema.snapshot;
   const editorSchema = schemaSnap?.status === 'ready' ? schemaSnap.schema : null;
+  const allHosts = editorSchema?.hosts ?? [];
+  const standardTargets = editorSchema?.targets ?? [];
+  const activeHost = useMemo(
+    () => resolveActiveHostForFile(tl.hostByFile, activeAssetPath, editorSchema?.hosts),
+    [tl.hostByFile, activeAssetPath, editorSchema?.hosts],
+  );
+  const hostTargetTypes = useMemo(
+    () => new Set((activeHost?.slots ?? []).map((s) => s.targetType)),
+    [activeHost],
+  );
+  const allTargetGroups = useMemo(
+    () => flattenTargetCategoryTree(buildTargetCategoryTree(standardTargets)),
+    [standardTargets],
+  );
+  const { boundTargetGroups, unboundTargetGroups, unboundTargetCount } = useMemo(() => {
+    if (!activeHost) {
+      return { boundTargetGroups: allTargetGroups, unboundTargetGroups: [] as FlattenedTargetCategoryGroup[], unboundTargetCount: 0 };
+    }
+    const bound = standardTargets.filter((t) => hostTargetTypes.has(t.key));
+    const unbound = standardTargets.filter((t) => !hostTargetTypes.has(t.key));
+    return {
+      boundTargetGroups: flattenTargetCategoryTree(buildTargetCategoryTree(bound)),
+      unboundTargetGroups: flattenTargetCategoryTree(buildTargetCategoryTree(unbound)),
+      unboundTargetCount: unbound.length,
+    };
+  }, [activeHost, allTargetGroups, standardTargets, hostTargetTypes]);
+  const hostTree = useMemo(() => buildHostInheritanceTree(allHosts), [allHosts]);
+  const filteredHostTree = useMemo(() => filterHostInheritanceTree(hostTree, hostQuery), [hostTree, hostQuery]);
   const slotSchemas = useMemo(
     () => slots.map((s) => resolveSlotSchema(s, liveLink, editorSchema, cachedSchemas)),
     [slots, liveLink, editorSchema, cachedSchemas],
@@ -212,6 +247,8 @@ export function TimelineSequencerPanel() {
     setRenamingTrack(null);
     setAddMenuSlotIdx(null);
     setPropModalSlotIdx(null);
+    setHostPopoverOpen(false);
+    setHostQuery('');
     setCtxMenu(null);
   }, [activeAssetPath]);
 
@@ -361,6 +398,7 @@ export function TimelineSequencerPanel() {
       if (renamingTrackRef.current) return;
       if (
         propModalOpenRef.current
+        || hostPopoverOpenRef.current
         || useTimelineStore.getState().pendingNodeCreate !== null
         || Boolean(window.document.querySelector('[role="dialog"][aria-modal="true"]'))
       ) {
@@ -688,7 +726,7 @@ export function TimelineSequencerPanel() {
 
   // Slot & track CRUD handlers (integrated directly in Sequencer left list)
   const handleAddSlot = (targetType?: string) => {
-    const newSlot = createSlot(targetType, slots);
+    const newSlot = createSlot(targetType, slots, activeHost);
     updateTimelineDoc((prev) => ({ ...prev, slots: [...(prev.slots ?? []), newSlot] }));
     tl.setSlotCollapsed(newSlot.slotId, false);
     tl.setSelection({ kind: 'slot', slotIdx: slots.length });
@@ -893,25 +931,76 @@ export function TimelineSequencerPanel() {
     return `刷新 Schema（${schemaSnap.status}：${schemaSnap.message ?? '请先构建主 Mod'}）`;
   })();
   const showSchemaBanner = Boolean(timelineSchema.error || (schemaSnap && (schemaSnap.status === 'not_built' || schemaSnap.status === 'error')));
-  const standardTargets = editorSchema?.targets ?? [];
-
-  const renderAddSlotMenu = (trigger: React.ReactNode) => (
-    <Menu position="bottom-start" offset={2} width={236} withinPortal zIndex={1350}>
-      <Menu.Target>{trigger}</Menu.Target>
-      <Menu.Dropdown>
-        <Menu.Label>标准槽位目标 (TimelineTargets)</Menu.Label>
-        {standardTargets.length > 0 ? standardTargets.map((t) => (
+  const renderTargetFolderGroups = (groups: readonly FlattenedTargetCategoryGroup[], showBoundMark: boolean) => (
+    groups.map((group, gIdx) => (
+      <Fragment key={group.key}>
+        {gIdx > 0 && <Menu.Divider />}
+        <Menu.Label>{group.label}</Menu.Label>
+        {group.targets.map((t) => (
           <Menu.Item
             key={t.key}
             onClick={() => handleAddSlot(t.key)}
-            rightSection={<Text size="xs" c="dimmed" style={{ fontSize: 10.5 }}>{t.typeName}</Text>}
+            rightSection={(
+              <Group gap={4} wrap="nowrap">
+                <Text size="xs" c="dimmed" style={{ fontSize: 10.5 }}>{t.typeName}</Text>
+                {showBoundMark && <Check size={11} color="var(--teal)" />}
+              </Group>
+            )}
           >
             <Text size="xs" ff="monospace" fw={500}>{t.key}</Text>
           </Menu.Item>
-        )) : (
+        ))}
+      </Fragment>
+    ))
+  );
+
+  const renderAddSlotMenu = (trigger: React.ReactNode) => (
+    <Menu position="bottom-start" offset={2} width={250} withinPortal zIndex={1350}>
+      <Menu.Target>{trigger}</Menu.Target>
+      <Menu.Dropdown>
+        {standardTargets.length === 0 ? (
           <Menu.Item disabled>
             <Text size="xs" c="dimmed">未加载编译期 Schema</Text>
           </Menu.Item>
+        ) : !activeHost ? (
+          <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
+            {renderTargetFolderGroups(allTargetGroups, false)}
+          </div>
+        ) : (
+          <>
+            <Menu.Label>宿主提供目标 · {activeHost.typeName}</Menu.Label>
+            <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
+              {boundTargetGroups.length > 0 ? (
+                renderTargetFolderGroups(boundTargetGroups, true)
+              ) : (
+                <Menu.Item disabled>
+                  <Text size="xs" c="dimmed">当前宿主无匹配标准目标</Text>
+                </Menu.Item>
+              )}
+            </div>
+            {unboundTargetCount > 0 && (
+              <>
+                <Menu.Divider />
+                <Menu.Sub
+                  position="right-start"
+                  offset={4}
+                  closeDelay={120}
+                  middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+                >
+                  <Menu.Sub.Target>
+                    <Menu.Sub.Item rightSection={<ChevronRight size={11} />}>
+                      未绑定目标 ({unboundTargetCount})
+                    </Menu.Sub.Item>
+                  </Menu.Sub.Target>
+                  <Menu.Sub.Dropdown
+                    style={{ minWidth: 236, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
+                  >
+                    {renderTargetFolderGroups(unboundTargetGroups, false)}
+                  </Menu.Sub.Dropdown>
+                </Menu.Sub>
+              </>
+            )}
+          </>
         )}
         <Menu.Divider />
         <Menu.Item leftSection={<Plus size={11} />} onClick={() => handleAddSlot('')}>
@@ -919,6 +1008,79 @@ export function TimelineSequencerPanel() {
         </Menu.Item>
       </Menu.Dropdown>
     </Menu>
+  );
+
+  const renderHostTreeNodes = (nodes: readonly TimelineHostTreeNode[], depth: number): React.ReactNode => (
+    nodes.map((node) => {
+      const { host, children } = node;
+      const hasChildren = children.length > 0;
+      const isExpanded = Boolean(hostQuery.trim()) || !collapsedHosts[host.fullTypeName];
+      const isSelected = activeHost?.fullTypeName === host.fullTypeName;
+      const slotPreview = host.slots.map((s) => s.slotId).join(', ');
+      const tooltipContent = (
+        <div className="tl-host-tooltip">
+          <div className="tl-host-tooltip-fqn">{host.fullTypeName}</div>
+          {host.summary && <div className="tl-host-tooltip-summary">{host.summary}</div>}
+          {slotPreview && <div className="tl-host-tooltip-slots">槽位: {slotPreview}</div>}
+        </div>
+      );
+
+      return (
+        <Fragment key={host.fullTypeName}>
+          <Tooltip
+            label={tooltipContent}
+            multiline
+            styles={{ tooltip: { maxWidth: 'calc(100vw - 24px)' } }}
+            position="left"
+            openDelay={350}
+            withinPortal
+            zIndex={1450}
+          >
+            <div
+              role="button"
+              tabIndex={0}
+              className={`tl-host-tree-row${isSelected ? ' active' : ''}`}
+              style={{ paddingLeft: depth * 14 + 4 }}
+              onClick={() => {
+                tl.setHostForFile(activeAssetPath, host.fullTypeName);
+                setHostPopoverOpen(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  tl.setHostForFile(activeAssetPath, host.fullTypeName);
+                  setHostPopoverOpen(false);
+                }
+              }}
+            >
+              {hasChildren ? (
+                <span
+                  className="tl-host-tree-chev"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!hostQuery.trim()) {
+                      setCollapsedHosts((prev) => ({ ...prev, [host.fullTypeName]: !prev[host.fullTypeName] }));
+                    }
+                  }}
+                >
+                  {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                </span>
+              ) : (
+                <span style={{ width: 16, flexShrink: 0 }} />
+              )}
+              <span className={`tl-host-tree-name${host.isAbstract ? ' tl-host-tree-abstract' : ''}`}>
+                {host.typeName}
+              </span>
+              <Badge size="xs" variant="light" color={isSelected ? 'indigo' : 'gray'} style={{ flexShrink: 0 }}>
+                {host.slots.length}
+              </Badge>
+              {isSelected && <Check size={12} color="var(--accent)" style={{ flexShrink: 0 }} />}
+            </div>
+          </Tooltip>
+          {hasChildren && isExpanded && renderHostTreeNodes(children, depth + 1)}
+        </Fragment>
+      );
+    })
   );
 
   return (
@@ -1056,6 +1218,112 @@ export function TimelineSequencerPanel() {
             Live Sync
           </Badge>
         )}
+
+        <Popover
+          opened={hostPopoverOpen}
+          onChange={(open) => {
+            setHostPopoverOpen(open);
+            if (open) setHostQuery('');
+          }}
+          position="bottom-end"
+          offset={4}
+          width={300}
+          withinPortal
+          zIndex={1380}
+          shadow="md"
+          trapFocus
+          closeOnEscape
+          closeOnClickOutside
+        >
+          <Popover.Target>
+            <Tooltip
+              label={activeHost ? (
+                <div className="tl-host-tooltip">
+                  <div className="tl-host-tooltip-fqn">当前宿主：{activeHost.fullTypeName}</div>
+                  {activeHost.summary && <div className="tl-host-tooltip-summary">{activeHost.summary}</div>}
+                </div>
+              ) : '选择时间轴宿主上下文（仅本地编辑辅助，不写入 .timeline 文件）'}
+              multiline
+              styles={{ tooltip: { maxWidth: 'calc(100vw - 24px)' } }}
+              disabled={hostPopoverOpen}
+            >
+              <Button
+                variant={activeHost ? 'light' : 'default'}
+                color={activeHost ? 'indigo' : undefined}
+                px={6}
+                style={{ flexShrink: 0, maxWidth: 210 }}
+                leftSection={<Box size={11} />}
+                rightSection={<ChevronDown size={11} />}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHostPopoverOpen((prev) => {
+                    const next = !prev;
+                    if (next) setHostQuery('');
+                    return next;
+                  });
+                }}
+              >
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', maxWidth: 152 }}>
+                  宿主: {activeHost ? activeHost.typeName : '不限'}
+                </span>
+              </Button>
+            </Tooltip>
+          </Popover.Target>
+          <Popover.Dropdown
+            p={8}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <Stack gap={6}>
+              <TextInput
+                size="xs"
+                data-autofocus
+                placeholder="搜索宿主类名..."
+                value={hostQuery}
+                onChange={(e) => setHostQuery(e.currentTarget.value)}
+                leftSection={<Search size={12} color="var(--text-dim)" />}
+                leftSectionWidth={26}
+                rightSection={hostQuery ? (
+                  <ActionIcon variant="subtle" color="gray" w={18} h={18} onClick={() => setHostQuery('')} aria-label="清除宿主搜索">
+                    <X size={11} />
+                  </ActionIcon>
+                ) : null}
+                rightSectionWidth={22}
+              />
+
+              <ScrollArea.Autosize mah={280} type="auto" offsetScrollbars>
+                <Stack gap={2} pr={2}>
+                  <button
+                    type="button"
+                    className={`tl-host-tree-row${activeHost === null ? ' active' : ''}`}
+                    onClick={() => {
+                      tl.setHostForFile(activeAssetPath, null);
+                      setHostPopoverOpen(false);
+                    }}
+                  >
+                    <span className="tl-host-tree-name">不限宿主（全部目标）</span>
+                    {activeHost === null && <Check size={12} color="var(--accent)" style={{ flexShrink: 0 }} />}
+                  </button>
+
+                  <Divider my={2} />
+
+                  {allHosts.length === 0 ? (
+                    <Text size="xs" c="dimmed" ta="center" py={12}>
+                      暂无已标注 [TimelineProvidesSlot] 的宿主类
+                    </Text>
+                  ) : filteredHostTree.length === 0 ? (
+                    <Text size="xs" c="dimmed" ta="center" py={12}>
+                      无匹配「{hostQuery}」的宿主类
+                    </Text>
+                  ) : (
+                    renderHostTreeNodes(filteredHostTree, 0)
+                  )}
+                </Stack>
+              </ScrollArea.Autosize>
+            </Stack>
+          </Popover.Dropdown>
+        </Popover>
 
         <Tooltip label={schemaTooltip}>
           <Button
@@ -1246,6 +1514,7 @@ export function TimelineSequencerPanel() {
                 const collapsed = Boolean(tl.collapsedSlots[slot.slotId]);
                 const isSlotSel = sel.kind === 'slot' && sel.slotIdx === slotIdx;
                 const liveInfo = slotSchemas[slotIdx];
+                const hostBinding = getSlotHostBindingStatus(slot, activeHost);
                 const cleanTargetType = (slot.targetType ?? '').trim();
                 const matchedTargetFullType = cleanTargetType && editorSchema
                   ? (
@@ -1312,6 +1581,23 @@ export function TimelineSequencerPanel() {
                           {isLive && liveInfo?.targetId && (
                             <Tooltip label={`Live Link: ${liveInfo.targetId}`}>
                               <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--teal)', flexShrink: 0 }} />
+                            </Tooltip>
+                          )}
+                          {activeHost && (hostBinding.kind === 'unbound' || hostBinding.kind === 'slot-id-mismatch') && (
+                            <Tooltip
+                              label={
+                                hostBinding.kind === 'slot-id-mismatch'
+                                  ? `槽位 ID "${slot.slotId}" 与宿主 ${activeHost.typeName} 声明不一致（期望：${hostBinding.expectedSlotIds.join(', ')}）`
+                                  : (cleanTargetType
+                                    ? `宿主 ${activeHost.typeName} 未绑定目标类型 "${cleanTargetType}"`
+                                    : `宿主 ${activeHost.typeName} 未绑定当前未指定 targetType 的槽位`)
+                              }
+                              multiline
+                              maw={260}
+                            >
+                              <span style={{ display: 'inline-flex', alignItems: 'center', color: '#E6A100', flexShrink: 0 }}>
+                                <AlertTriangle size={12} />
+                              </span>
                             </Tooltip>
                           )}
                           {/*
@@ -1888,13 +2174,25 @@ export function TimelineSequencerPanel() {
               </Menu.Item>
             );
 
+            const renderCategorizedNodeMenuItems = (items: readonly TimelinePolymorphicNodeSchema[]) => {
+              const groups = groupNodesByCategory(items);
+              if (groups.length <= 1) return items.map(renderNodeMenuItem);
+              return groups.map((g, gIdx) => (
+                <Fragment key={g.category}>
+                  {gIdx > 0 && <Menu.Divider />}
+                  <Menu.Label>{g.category}</Menu.Label>
+                  {g.items.map(renderNodeMenuItem)}
+                </Fragment>
+              ));
+            };
+
             const { compatible, others } = partitionCompatibleNodes(defs, slot.targetType);
             return (
               <>
                 <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
                 {compatible.length > 0 ? (
                   <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
-                    {compatible.map(renderNodeMenuItem)}
+                    {renderCategorizedNodeMenuItems(compatible)}
                   </div>
                 ) : (
                   <Menu.Item disabled>
@@ -1918,7 +2216,7 @@ export function TimelineSequencerPanel() {
                       style={{ minWidth: 210, maxWidth: 320, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
                       onContextMenu={(e) => e.preventDefault()}
                     >
-                      {others.map(renderNodeMenuItem)}
+                      {renderCategorizedNodeMenuItems(others)}
                     </Menu.Sub.Dropdown>
                   </Menu.Sub>
                 )}

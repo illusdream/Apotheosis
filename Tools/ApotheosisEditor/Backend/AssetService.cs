@@ -354,9 +354,9 @@ public sealed class AssetService
 
     private bool TryResolveKnownSlotTargetFullTypeName(string targetKey, out string fullTypeName)
     {
-        if (TimelineTargets.Types.TryGetValue(targetKey, out Type? targetType))
+        if (TimelineTargets.Types.TryGetValue(targetKey, out (Type Type, string Category) entry))
         {
-            fullTypeName = (targetType.FullName ?? targetType.Name).Replace('+', '.');
+            fullTypeName = (entry.Type.FullName ?? entry.Type.Name).Replace('+', '.');
             return true;
         }
 

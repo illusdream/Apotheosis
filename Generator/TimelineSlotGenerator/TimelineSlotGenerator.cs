@@ -99,7 +99,7 @@ public sealed class TimelineSlotGenerator : IIncrementalGenerator
         Compilation compilation = context.SemanticModel.Compilation;
         if (!SymbolEqualityComparer.Default.Equals(field.ContainingAssembly, compilation.Assembly))
             return null;
-        if (!IsSupportedDictionaryType(field.Type))
+        if (!IsSupportedDictionaryType(field.Type, out bool isTupleValue))
             return null;
 
         var entries = ImmutableArray.CreateBuilder<TimelineSlotEntry>();
@@ -129,7 +129,10 @@ public sealed class TimelineSlotGenerator : IIncrementalGenerator
         {
             if (!TryExtractEntryExpressions(expr, out ExpressionSyntax? keyExpr, out ExpressionSyntax? valueExpr) || keyExpr is null || valueExpr is null)
             {
-                issues.Add(CreateIssue(InvalidEntry, "仅支持 [\"key\"] = typeof(T) 或 { \"key\", typeof(T) } 语法", expr.GetLocation()));
+                string expectedSyntax = isTupleValue
+                    ? "仅支持 [\"key\"] = (typeof(T), \"Category\") 或 { \"key\", (typeof(T), \"Category\") } 语法"
+                    : "仅支持 [\"key\"] = typeof(T) 或 { \"key\", typeof(T) } 语法";
+                issues.Add(CreateIssue(InvalidEntry, expectedSyntax, expr.GetLocation()));
                 continue;
             }
 
@@ -143,9 +146,10 @@ public sealed class TimelineSlotGenerator : IIncrementalGenerator
                 continue;
             }
 
-            if (valueExpr is not TypeOfExpressionSyntax typeOfExpr)
+            if (!TryExtractTargetTypeOf(valueExpr, isTupleValue, out TypeOfExpressionSyntax? typeOfExpr) || typeOfExpr is null)
             {
-                issues.Add(CreateIssue(InvalidEntry, $"键“{key}”的值必须是 typeof(...) 表达式", valueExpr.GetLocation()));
+                string expectedValue = isTupleValue ? "(typeof(...), category) 元组表达式" : "typeof(...) 表达式";
+                issues.Add(CreateIssue(InvalidEntry, $"键“{key}”的值必须是 {expectedValue}", valueExpr.GetLocation()));
                 continue;
             }
 
@@ -184,8 +188,9 @@ public sealed class TimelineSlotGenerator : IIncrementalGenerator
             new EquatableArray<TimelineSlotIssue>(issues.ToImmutable()));
     }
 
-    private static bool IsSupportedDictionaryType(ITypeSymbol type)
+    private static bool IsSupportedDictionaryType(ITypeSymbol type, out bool isTupleValue)
     {
+        isTupleValue = false;
         if (type is not INamedTypeSymbol { IsGenericType: true, TypeArguments.Length: 2 } named)
             return false;
 
@@ -194,8 +199,51 @@ public sealed class TimelineSlotGenerator : IIncrementalGenerator
             && defName != "System.Collections.Generic.Dictionary<TKey, TValue>")
             return false;
 
-        return named.TypeArguments[0].SpecialType == SpecialType.System_String
-            && named.TypeArguments[1].ToDisplayString() == "System.Type";
+        if (named.TypeArguments[0].SpecialType != SpecialType.System_String)
+            return false;
+
+        ITypeSymbol valueType = named.TypeArguments[1];
+        if (valueType.ToDisplayString() == "System.Type")
+            return true;
+
+        // 兼容命名或匿名二元组 (Type, string) / (Type Type, string Category) 及显式 ValueTuple<Type, string>。
+        if (valueType is INamedTypeSymbol { IsTupleType: true, TupleElements.Length: 2 } tuple
+            && tuple.TupleElements[0].Type.ToDisplayString() == "System.Type"
+            && tuple.TupleElements[1].Type.SpecialType == SpecialType.System_String)
+        {
+            isTupleValue = true;
+            return true;
+        }
+
+        if (valueType is INamedTypeSymbol { IsGenericType: true, TypeArguments.Length: 2 } valueTuple
+            && valueTuple.OriginalDefinition.ToDisplayString() == "System.ValueTuple<T1, T2>"
+            && valueTuple.TypeArguments[0].ToDisplayString() == "System.Type"
+            && valueTuple.TypeArguments[1].SpecialType == SpecialType.System_String)
+        {
+            isTupleValue = true;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryExtractTargetTypeOf(ExpressionSyntax valueExpr, bool isTupleValue, out TypeOfExpressionSyntax? typeOfExpr)
+    {
+        if (!isTupleValue)
+        {
+            typeOfExpr = valueExpr as TypeOfExpressionSyntax;
+            return typeOfExpr is not null;
+        }
+
+        if (valueExpr is TupleExpressionSyntax { Arguments.Count: 2 } tupleExpr)
+        {
+            ExpressionSyntax? firstExpr = UnwrapParentheses(tupleExpr.Arguments[0].Expression);
+            typeOfExpr = firstExpr as TypeOfExpressionSyntax;
+            return typeOfExpr is not null;
+        }
+
+        typeOfExpr = null;
+        return false;
     }
 
     private static ExpressionSyntax? UnwrapParentheses(ExpressionSyntax? expression)

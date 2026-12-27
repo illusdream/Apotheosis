@@ -61,6 +61,7 @@ export interface TimelineTargetSchema {
   key: string;
   typeName: string;
   fullTypeName: string;
+  category: string;
 }
 
 export interface TimelineFieldSchema {
@@ -76,6 +77,7 @@ export interface TimelineFieldSchema {
 export interface TimelinePolymorphicNodeSchema {
   typeId: string;
   typeName: string;
+  category: string;
   targetFullTypeName: string | null;
   compatibleTargets: string[];
   summary: string | null;
@@ -97,12 +99,27 @@ export interface TimelinePropertyHostSchema {
   properties: TimelinePropertyMemberSchema[];
 }
 
+export interface TimelineHostSlotSchema {
+  targetType: string;
+  slotId: string;
+}
+
+export interface TimelineHostSchema {
+  typeName: string;
+  fullTypeName: string;
+  baseHostFullTypeName: string | null;
+  isAbstract: boolean;
+  summary: string;
+  slots: TimelineHostSlotSchema[];
+}
+
 export interface TimelineEditorSchema {
   version: number;
   targets: TimelineTargetSchema[];
   events: TimelinePolymorphicNodeSchema[];
   windows: TimelinePolymorphicNodeSchema[];
   properties: TimelinePropertyHostSchema[];
+  hosts: TimelineHostSchema[];
 }
 
 export type TimelineSchemaStatus = 'ready' | 'not_built' | 'error';

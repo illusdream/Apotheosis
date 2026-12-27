@@ -127,35 +127,79 @@ export function filterPropertyHostEntries(
   return out;
 }
 
-interface RawFolderNode {
-  segment: string;
+export interface CompressedCategoryFolder<T> {
   path: string;
-  children: Map<string, RawFolderNode>;
-  hosts: PropertyHostEntry[];
+  label: string;
+  items: T[];
+  subfolders: CompressedCategoryFolder<T>[];
 }
 
-function finalizeFolderNode(raw: RawFolderNode): PropertyFolderNode {
-  // Compress single-child folder chains (e.g. Animation / Skeleton / Adapters) when intermediate levels hold no hosts.
+interface RawCompressedFolder<T> {
+  segment: string;
+  path: string;
+  children: Map<string, RawCompressedFolder<T>>;
+  items: T[];
+}
+
+function finalizeCompressedFolder<T>(raw: RawCompressedFolder<T>): CompressedCategoryFolder<T> {
+  // Compress single-child folder chains (e.g. Animation / Skeleton / Adapters) when intermediate levels hold no items.
   let cur = raw;
   const labels = [raw.segment];
-  while (cur.hosts.length === 0 && cur.children.size === 1) {
-    const onlyChild = cur.children.values().next().value as RawFolderNode;
+  while (cur.items.length === 0 && cur.children.size === 1) {
+    const onlyChild = cur.children.values().next().value as RawCompressedFolder<T>;
     labels.push(onlyChild.segment);
     cur = onlyChild;
   }
 
-  const subfolders = Array.from(cur.children.values())
-    .map(finalizeFolderNode)
+  return {
+    path: cur.path,
+    label: labels.join(' / '),
+    items: cur.items,
+    subfolders: Array.from(cur.children.values()).map(finalizeCompressedFolder),
+  };
+}
+
+/** Group items by '/'-separated category path with single-child intermediate folder compression. */
+export function buildCompressedCategoryTree<T>(
+  items: readonly T[],
+  getCategory: (item: T) => string | null | undefined,
+): CompressedCategoryFolder<T>[] {
+  const roots = new Map<string, RawCompressedFolder<T>>();
+  for (const item of items) {
+    const segments = (getCategory(item) ?? '').split('/').map((s) => s.trim()).filter(Boolean);
+    const effectiveSegments = segments.length > 0 ? segments : ['Other'];
+    let curMap = roots;
+    let curNode: RawCompressedFolder<T> | null = null;
+    let pathAcc = '';
+    for (const seg of effectiveSegments) {
+      pathAcc = pathAcc ? `${pathAcc}/${seg}` : seg;
+      let next = curMap.get(seg);
+      if (!next) {
+        next = { segment: seg, path: pathAcc, children: new Map(), items: [] };
+        curMap.set(seg, next);
+      }
+      curNode = next;
+      curMap = next.children;
+    }
+    curNode!.items.push(item);
+  }
+
+  return Array.from(roots.values()).map(finalizeCompressedFolder);
+}
+
+function toPropertyFolderNode(node: CompressedCategoryFolder<PropertyHostEntry>): PropertyFolderNode {
+  const subfolders = node.subfolders
+    .map(toPropertyFolderNode)
     .sort((a, b) => Number(b.hasSlotMatched) - Number(a.hasSlotMatched) || a.label.localeCompare(b.label));
-  const hosts = cur.hosts.slice().sort(
+  const hosts = node.items.slice().sort(
     (a, b) => Number(b.isSlotMatched) - Number(a.isSlotMatched) || a.typeName.localeCompare(b.typeName),
   );
   const hasSlotMatched = hosts.some((h) => h.isSlotMatched) || subfolders.some((sf) => sf.hasSlotMatched);
   const hostCount = hosts.length + subfolders.reduce((acc, sf) => acc + sf.hostCount, 0);
 
   return {
-    key: `folder:${cur.path}`,
-    label: labels.join(' / '),
+    key: `folder:${node.path}`,
+    label: node.label,
     hasSlotMatched,
     subfolders,
     hosts,
@@ -164,28 +208,8 @@ function finalizeFolderNode(raw: RawFolderNode): PropertyFolderNode {
 }
 
 export function buildCategoryFolderTree(hosts: readonly PropertyHostEntry[]): PropertyFolderNode[] {
-  const roots = new Map<string, RawFolderNode>();
-  for (const host of hosts) {
-    const segments = host.category.split('/').map((s) => s.trim()).filter(Boolean);
-    const effectiveSegments = segments.length > 0 ? segments : ['Other'];
-    let curMap = roots;
-    let curNode: RawFolderNode | null = null;
-    let pathAcc = '';
-    for (const seg of effectiveSegments) {
-      pathAcc = pathAcc ? `${pathAcc}/${seg}` : seg;
-      let next = curMap.get(seg);
-      if (!next) {
-        next = { segment: seg, path: pathAcc, children: new Map(), hosts: [] };
-        curMap.set(seg, next);
-      }
-      curNode = next;
-      curMap = next.children;
-    }
-    curNode!.hosts.push(host);
-  }
-
-  return Array.from(roots.values())
-    .map(finalizeFolderNode)
+  return buildCompressedCategoryTree(hosts, (h) => h.category)
+    .map(toPropertyFolderNode)
     .sort((a, b) => Number(b.hasSlotMatched) - Number(a.hasSlotMatched) || a.label.localeCompare(b.label));
 }
 
