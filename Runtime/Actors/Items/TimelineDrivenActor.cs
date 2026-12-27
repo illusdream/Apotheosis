@@ -2,13 +2,16 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
 using Apotheosis.Runtime.Animation.Timeline;
 #if DEBUG
 using Apotheosis.Runtime.Foundation.Serialization.Hosting;
+using Terraria.ModLoader;
 #endif
+using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -35,6 +38,10 @@ namespace Apotheosis.Runtime.Actors.Items
         private int _playVersion;
         private bool _startedThisFrame;
         private bool _hasPendingVanillaUse;
+        // 零分配单令牌挂点覆写：仅持有当前生效覆写令牌与名称，旧窗口晚退出不会冲掉新窗口。
+        private int _attachSocketOverrideToken;
+        private int _nextAttachSocketToken;
+        private string? _attachSocketOverrideName;
 
         public TimelineDrivenActor(Player player, Item item) : base(player, item) { }
 
@@ -56,11 +63,19 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <summary>当前是否处于使用锁窗口内。</summary>
         public bool IsInUseLock => _lockDepth > 0;
 
+        /// <summary>默认自动挂载的玩家骨架挂点名称；返回空值时跳过父子级挂接并回退手工同步。</summary>
+        protected virtual string? AttachPlayerSocketName => VanillaPlayerRig.SocketFrontHand;
+
         protected internal override void Build()
         {
             ComponentHandle<TransformComponent> handle = ActorSystem.AddComponent<TransformComponent>(Handle);
             if (handle.TryGet(out TransformComponent? transform))
+            {
                 Transform = transform;
+                // 玩家挂点释放时仅将物品脱离至世界根，防止级联销毁由 HeldItemActorModPlayer 托管的物品 Actor。
+                if (transform.TryGetNode(out ActorTransformNode? node))
+                    node.ParentCleanupPolicy = TransformParentCleanupPolicy.DetachToWorld;
+            }
         }
 
         /// <summary>供子类在首次构建时间轴运行时绑定自定义槽位。</summary>
@@ -167,11 +182,63 @@ namespace Apotheosis.Runtime.Actors.Items
 #endif
         }
 
-        protected internal override void OnDisable() => CancelTimeline(restoreInitial: true);
+        /// <summary>临时覆写物品挂载的玩家骨架挂点名，返回用于精准撤销的非零令牌；目标挂点无效时返回 <c>0</c> 且不修改原覆写状态。</summary>
+        public int SetAttachSocketOverride(string socketName)
+        {
+            if (string.IsNullOrEmpty(socketName) || Transform is null || !Transform.TryGetNode(out ActorTransformNode? node)
+                || !TryGetValidPlayer(out Player? player) || !player.TryGetModPlayer(out PlayerAnimationModPlayer animPlayer))
+                return 0;
+
+            VanillaPlayerRig rig = animPlayer.GetOrCreateRig();
+            rig.EnsureSyncedFromPlayer(player);
+
+            TransformHandle socketHandle = rig.Pose.GetOrCreateSocketTransform(socketName);
+            if (!socketHandle.TryGetNode(out TransformNode? socketNode))
+            {
+#if DEBUG
+                ModContent.GetInstance<global::Apotheosis.Apotheosis>()?.Logger.Warn($"[TimelineDrivenActor] 玩家骨架挂点 \"{socketName}\" 不存在（物品 {GetType().Name}）。");
+#endif
+                return 0;
+            }
+
+            int token = unchecked(++_nextAttachSocketToken);
+            if (token == 0)
+                token = ++_nextAttachSocketToken;
+
+            _attachSocketOverrideToken = token;
+            _attachSocketOverrideName = socketName;
+            node.SetParent(socketNode, worldPositionStays: false);
+            node.LocalTransform = Transform3D.Identity;
+            return token;
+        }
+
+        /// <summary>撤销匹配令牌的玩家挂点覆写并还原默认挂点；令牌为 <c>0</c> 或已被新覆写取代时忽略。</summary>
+        public void ClearAttachSocketOverride(int token)
+        {
+            if (token == 0 || _attachSocketOverrideToken != token)
+                return;
+
+            _attachSocketOverrideToken = 0;
+            _attachSocketOverrideName = null;
+            AttachToActivePlayerSocket();
+        }
+
+        protected internal override void OnEnable() => AttachToActivePlayerSocket();
+
+        protected internal override void OnDisable()
+        {
+            CancelTimeline(restoreInitial: true);
+            _attachSocketOverrideToken = 0;
+            _attachSocketOverrideName = null;
+            Transform?.Node?.SetParent(null, worldPositionStays: false);
+        }
 
         protected internal override void OnDestroy()
         {
             CancelTimeline(restoreInitial: true);
+            _attachSocketOverrideToken = 0;
+            _attachSocketOverrideName = null;
+            Transform?.Node?.SetParent(null, worldPositionStays: false);
             _cachedTimelines.Clear();
 #if DEBUG
             _cacheEpoch = JsonAssetManager.ReloadEpoch;
@@ -210,8 +277,13 @@ namespace Apotheosis.Runtime.Actors.Items
 
         protected internal override void OnHeldPostPlayerAnimation(float deltaTime)
         {
-            Player.GetAnimationPlayer().TryGetRig(out VanillaPlayerRig? rig);
-            SyncItemTransform(rig);
+            // 已挂接玩家挂点时由父节点 WorldMatrix 自动惰性传递，仅在无父节点时回退手工同步。
+            if (Transform?.Node?.Parent is null)
+            {
+                Player.GetAnimationPlayer().TryGetRig(out VanillaPlayerRig? rig);
+                SyncItemTransform(rig);
+            }
+
             ItemAnimation.Step(deltaTime);
         }
 
@@ -277,6 +349,73 @@ namespace Apotheosis.Runtime.Actors.Items
 
         /// <summary>可选覆写原版发射方向向量（返回 <c>null</c> 使用原版朝向鼠标方向）。</summary>
         protected virtual Vector2? GetShootDirection() => null;
+
+        private void AttachToActivePlayerSocket()
+        {
+            if (Transform is null || !Transform.TryGetNode(out ActorTransformNode? node))
+                return;
+
+            bool isOverride = _attachSocketOverrideToken != 0;
+            string? socketName = isOverride ? _attachSocketOverrideName : AttachPlayerSocketName;
+            if (!TryGetValidPlayer(out Player? player))
+            {
+                node.SetParent(null, worldPositionStays: false);
+                return;
+            }
+
+            if (string.IsNullOrEmpty(socketName))
+            {
+                node.SetParent(null, worldPositionStays: false);
+                VanillaPlayerRig? fallbackRig = null;
+                if (player.TryGetModPlayer(out PlayerAnimationModPlayer fallbackAnimPlayer) && fallbackAnimPlayer.TryGetRig(out VanillaPlayerRig? existingRig))
+                {
+                    existingRig.EnsureSyncedFromPlayer(player);
+                    fallbackRig = existingRig;
+                }
+                SyncItemTransform(fallbackRig);
+                return;
+            }
+
+            if (!player.TryGetModPlayer(out PlayerAnimationModPlayer animPlayer))
+            {
+                node.SetParent(null, worldPositionStays: false);
+                SyncItemTransform(null);
+                return;
+            }
+
+            VanillaPlayerRig rig = animPlayer.GetOrCreateRig();
+            rig.EnsureSyncedFromPlayer(player);
+
+            TransformHandle socketHandle = rig.Pose.GetOrCreateSocketTransform(socketName);
+            if (socketHandle.TryGetNode(out TransformNode? socketNode))
+            {
+                node.SetParent(socketNode, worldPositionStays: false);
+                node.LocalTransform = Transform3D.Identity;
+                return;
+            }
+
+#if DEBUG
+            ModContent.GetInstance<global::Apotheosis.Apotheosis>()?.Logger.Warn($"[TimelineDrivenActor] 玩家骨架挂点 \"{socketName}\" 不存在（物品 {GetType().Name}）。");
+#endif
+            // 覆写挂点名无效时保留原父节点避免丢飞；默认挂点名无效时脱离父节点并立刻同步到玩家位置，防止首帧停留在原点。
+            if (!isOverride)
+            {
+                node.SetParent(null, worldPositionStays: false);
+                SyncItemTransform(rig);
+            }
+        }
+
+        private bool TryGetValidPlayer([NotNullWhen(true)] out Player? player)
+        {
+            if (Main.player is not null && (uint)PlayerIndex < (uint)Main.player.Length)
+            {
+                player = Main.player[PlayerIndex];
+                return player is not null;
+            }
+
+            player = null;
+            return false;
+        }
 
         private TimelineRuntime GetOrCreateTimelineRuntime(TimelineAsset asset)
         {

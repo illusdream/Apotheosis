@@ -3,6 +3,7 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Foundation.Transform;
 using Terraria;
 using Terraria.DataStructures;
 using Terraria.ModLoader;
@@ -52,6 +53,16 @@ namespace Apotheosis.Runtime.Animation.Hosting
             return rig is not null;
         }
 
+        /// <summary>释放并归还当前玩家骨架姿态已创建的全部挂点变换节点，并失效根空间同步状态。</summary>
+        public void ReleaseRigSocketTransforms(TransformCleanupReason reason)
+        {
+            if (_rig is null)
+                return;
+
+            _rig.Pose.ReleaseSocketTransforms(reason);
+            _rig.InvalidateSyncState();
+        }
+
         /// <inheritdoc/>
         public override void PostUpdate()
         {
@@ -91,6 +102,9 @@ namespace Apotheosis.Runtime.Animation.Hosting
             _runtime?.Stop(false);
             _rig?.ResetOverrides(Player);
         }
+
+        /// <inheritdoc/>
+        public override void PlayerDisconnect() => ReleaseRigSocketTransforms(TransformCleanupReason.Manual);
 
         /// <inheritdoc/>
         public override void UpdateDead()

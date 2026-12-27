@@ -1,7 +1,9 @@
 #nullable enable
 
+using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Foundation.Transform;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using ReLogic.Content;
@@ -60,6 +62,39 @@ namespace Apotheosis.Runtime.Animation.Hosting
             {
                 On_PlayerDrawLayers.DrawPlayer_12_Skin -= Hook_DrawPlayer_12_Skin;
                 On_PlayerDrawLayers.DrawPlayer_TransformDrawData -= Hook_DrawPlayer_TransformDrawData;
+            }
+
+            ReleaseAllPlayerSocketTransforms(TransformCleanupReason.WorldUnload);
+        }
+
+        /// <inheritdoc/>
+        public override void PostUpdatePlayers()
+        {
+            if (Main.gameMenu || Main.player is null)
+                return;
+
+            int count = Math.Min(Main.maxPlayers, Main.player.Length);
+            for (int i = 0; i < count; i++)
+            {
+                Player? player = Main.player[i];
+                if (player is not null && !player.active && player.TryGetModPlayer(out PlayerAnimationModPlayer modPlayer) && modPlayer.HasRuntime)
+                    modPlayer.ReleaseRigSocketTransforms(TransformCleanupReason.Manual);
+            }
+        }
+
+        /// <inheritdoc/>
+        public override void OnWorldUnload() => ReleaseAllPlayerSocketTransforms(TransformCleanupReason.WorldUnload);
+
+        private static void ReleaseAllPlayerSocketTransforms(TransformCleanupReason reason)
+        {
+            if (Main.player is null)
+                return;
+
+            for (int i = 0; i < Main.player.Length; i++)
+            {
+                Player? player = Main.player[i];
+                if (player is not null && player.TryGetModPlayer(out PlayerAnimationModPlayer modPlayer) && modPlayer.HasRuntime)
+                    modPlayer.ReleaseRigSocketTransforms(reason);
             }
         }
 

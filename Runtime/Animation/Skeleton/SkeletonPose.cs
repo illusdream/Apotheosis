@@ -2,6 +2,7 @@
 
 using System;
 using Apotheosis.Runtime.Foundation.Transform;
+using Apotheosis.Runtime.Foundation.Transform.Pooling;
 using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Skeleton
@@ -11,6 +12,8 @@ namespace Apotheosis.Runtime.Animation.Skeleton
     {
         private readonly Transform3D[] _local;
         private readonly Matrix[] _world;
+        // 懒分配数组：未请求任何挂点变换节点时保持 null，零额外开销。
+        private TransformHandle[]? _socketNodes;
 
         public SkeletonAsset Asset { get; }
         public Transform3D RootTransform { get; set; } = Transform3D.Identity;
@@ -57,6 +60,7 @@ namespace Apotheosis.Runtime.Animation.Skeleton
                 Matrix local = _local[i].ToMatrix();
                 _world[i] = parent < 0 ? local * rootWorldMatrix : local * _world[parent];
             }
+            SyncSocketTransforms();
         }
 
         public Matrix GetWorldMatrix(int boneIndex) => _world[boneIndex];
@@ -89,6 +93,73 @@ namespace Apotheosis.Runtime.Animation.Skeleton
         {
             Matrix world = GetSocketWorldMatrix(socketIndex);
             return Transform3D.ExtractSprite2D(in world, preferHorizontalFlip);
+        }
+
+        /// <summary>按挂点索引获取或懒创建对应的独立世界空间变换节点句柄。</summary>
+        public TransformHandle GetOrCreateSocketTransform(int socketIndex)
+        {
+            int socketCount = Asset.SocketCount;
+            if ((uint)socketIndex >= (uint)socketCount)
+                return TransformHandle.Invalid;
+
+            _socketNodes ??= new TransformHandle[socketCount];
+            TransformHandle existing = _socketNodes[socketIndex];
+            if (existing.TryGetNode(out _))
+                return existing;
+
+            // 借出独立无父级节点，直接以挂点世界矩阵分解结果作为其 LocalTransform。
+            Matrix socketWorld = GetSocketWorldMatrix(socketIndex);
+            TransformNode node = TransformNodePool.Rent(Transform3D.DecomposeMatrix(in socketWorld), Asset.SocketsSpan[socketIndex].Name);
+            TransformHandle handle = node.GetHandle();
+            _socketNodes[socketIndex] = handle;
+            return handle;
+        }
+
+        /// <summary>按挂点名称获取或懒创建对应的独立世界空间变换节点句柄。</summary>
+        public TransformHandle GetOrCreateSocketTransform(string socketName)
+        {
+            if (string.IsNullOrEmpty(socketName) || !Asset.TryGetSocketIndex(socketName, out int socketIndex))
+                return TransformHandle.Invalid;
+
+            return GetOrCreateSocketTransform(socketIndex);
+        }
+
+        /// <summary>清理并归还所有已创建的挂点变换节点到对象池。</summary>
+        public void ReleaseSocketTransforms(TransformCleanupReason reason = TransformCleanupReason.Manual)
+        {
+            if (_socketNodes is null)
+                return;
+
+            TransformHandle[] nodes = _socketNodes;
+            _socketNodes = null;
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                if (nodes[i].TryGetNode(out TransformNode? node))
+                    node.Cleanup(reason);
+            }
+        }
+
+        private void SyncSocketTransforms()
+        {
+            if (_socketNodes is null)
+                return;
+
+            for (int i = 0; i < _socketNodes.Length; i++)
+            {
+                TransformHandle handle = _socketNodes[i];
+                if (handle == TransformHandle.Invalid)
+                    continue;
+
+                if (handle.TryGetNode(out TransformNode? node))
+                {
+                    Matrix socketWorld = GetSocketWorldMatrix(i);
+                    node.LocalTransform = Transform3D.DecomposeMatrix(in socketWorld);
+                }
+                else
+                {
+                    _socketNodes[i] = TransformHandle.Invalid;
+                }
+            }
         }
     }
 }

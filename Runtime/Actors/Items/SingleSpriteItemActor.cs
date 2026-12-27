@@ -2,7 +2,6 @@
 
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton;
-using Apotheosis.Runtime.Animation.Skeleton.Adapters;
 using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Rendering;
@@ -13,19 +12,23 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Terraria;
 using Terraria.GameContent;
+#if DEBUG
+using Terraria.ModLoader;
+#endif
 
 namespace Apotheosis.Runtime.Actors.Items
 {
     /// <summary>基于单骨骨架与持久化精灵实例的极简手持物品 Actor 基类。</summary>
     public abstract class SingleSpriteItemActor : TimelineDrivenActor
     {
+        // 零分配单令牌精灵挂点覆写：旧窗口晚退出不会冲掉已生效的新精灵挂点。
+        private int _spriteSocketOverrideToken;
+        private int _nextSpriteSocketToken;
+
         protected SingleSpriteItemActor(Player player, Item item) : base(player, item) { }
 
         /// <summary>物品自身的骨架姿态实例。</summary>
         public SkeletonPose? ItemPose { get; private set; }
-
-        /// <summary>物品骨架挂点对应的持久化变换节点集合。</summary>
-        public SkeletonSocketTransforms? SocketTransforms { get; private set; }
 
         /// <summary>托管精灵渲染实例的代际句柄。</summary>
         public RenderInstanceHandle SpriteHandle { get; private set; }
@@ -33,11 +36,8 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <summary>解析物品骨架资产，默认使用内置单骨单挂点骨架。</summary>
         protected virtual SkeletonAsset ResolveSkeletonAsset() => Assets.Animation.Items.SingleSpriteItem.Value;
 
-        /// <summary>精灵挂载在物品骨架上的挂点索引。</summary>
-        protected virtual int SpriteSocketIndex => 0;
-
-        /// <summary>自动挂接的玩家骨架挂点索引；返回负值时跳过玩家骨骼挂接。</summary>
-        protected virtual int AttachPlayerSocketIndex => VanillaPlayerRig.FrontHandSocketIndex;
+        /// <summary>精灵默认绑定的物品骨架挂点名称。</summary>
+        protected virtual string SpriteSocketName => "Sprite";
 
         /// <summary>精灵提交到的玩家夹层渲染槽位。</summary>
         protected virtual PlayerRenderSlot RenderSlot => PlayerRenderSlot.BehindFrontArm;
@@ -61,14 +61,38 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <summary>当前帧精灵是否可见。</summary>
         protected virtual bool IsSpriteVisible => true;
 
-        /// <summary>解析物品骨架的世界根矩阵。</summary>
-        protected virtual Matrix ResolveSkeletonRootMatrix(VanillaPlayerRig? rig)
+        /// <summary>临时覆写精灵绑定的物品骨架挂点名，返回用于精准撤销的非零令牌；目标挂点无效时返回 <c>0</c> 且不修改原覆写状态。</summary>
+        public int SetSpriteSocketOverride(string socketName)
         {
-            int attachSocket = AttachPlayerSocketIndex;
-            if (attachSocket >= 0 && rig is not null && (uint)attachSocket < (uint)rig.Pose.Asset.SocketCount)
-                return rig.Pose.GetSocketWorldMatrix(attachSocket);
+            if (string.IsNullOrEmpty(socketName) || ItemPose is null || !SpriteHandle.IsValid || !RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
+                return 0;
 
-            return Transform?.Node?.WorldMatrix ?? Matrix.CreateTranslation(Player.MountedCenter.X, Player.MountedCenter.Y + Player.gfxOffY, 0f);
+            TransformHandle socketHandle = ItemPose.GetOrCreateSocketTransform(socketName);
+            if (!socketHandle.TryGetNode(out _))
+            {
+#if DEBUG
+                ModContent.GetInstance<global::Apotheosis.Apotheosis>()?.Logger.Warn($"[SingleSpriteItemActor] 物品骨架挂点 \"{socketName}\" 不存在（物品 {GetType().Name}）。");
+#endif
+                return 0;
+            }
+
+            int token = unchecked(++_nextSpriteSocketToken);
+            if (token == 0)
+                token = ++_nextSpriteSocketToken;
+
+            _spriteSocketOverrideToken = token;
+            sprite.TransformNodeHandle = socketHandle;
+            return token;
+        }
+
+        /// <summary>撤销匹配令牌的精灵挂点覆写并还原默认物品挂点；令牌为 <c>0</c> 或已被新覆写取代时忽略。</summary>
+        public void ClearSpriteSocketOverride(int token)
+        {
+            if (token == 0 || _spriteSocketOverrideToken != token)
+                return;
+
+            _spriteSocketOverrideToken = 0;
+            RestoreDefaultSpriteSocket();
         }
 
         protected internal override void Build()
@@ -80,8 +104,7 @@ namespace Apotheosis.Runtime.Actors.Items
 
             if (!Main.dedServ && !RenderManager.IsUnloading)
             {
-                SocketTransforms = new SkeletonSocketTransforms(ItemPose);
-                TransformHandle socketHandle = SocketTransforms.GetOrCreate(SpriteSocketIndex);
+                TransformHandle socketHandle = ItemPose.GetOrCreateSocketTransform(SpriteSocketName);
                 // 挂点无效时跳过创建，避免 Invalid 句柄退化为无父节点并在世界原点渲染。
                 if (socketHandle.IsValid)
                 {
@@ -110,8 +133,11 @@ namespace Apotheosis.Runtime.Actors.Items
         {
             base.OnEnable();
 
-            // 提前触发玩家骨架懒初始化并同步挂点，防止切枪首帧在 PostUpdatePlayers 前闪原点或旧位置。
-            SyncSkeletonAndSockets();
+            if (ItemPose is not null)
+            {
+                Matrix rootMatrix = Transform?.Node?.WorldMatrix ?? Matrix.Identity;
+                ItemPose.UpdateWorldTransforms(in rootMatrix);
+            }
 
             if (!Main.dedServ && !RenderManager.IsUnloading && SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
             {
@@ -123,8 +149,14 @@ namespace Apotheosis.Runtime.Actors.Items
 
         protected internal override void OnDisable()
         {
-            // 先停止时间轴并还原属性初值，再强制隐藏，杜绝收枪后残留显示。
+            // 先停止时间轴并还原属性初值，清理残留精灵挂点覆写后再强制隐藏，杜绝收枪后残留显示或错挂。
             base.OnDisable();
+
+            if (_spriteSocketOverrideToken != 0)
+            {
+                _spriteSocketOverrideToken = 0;
+                RestoreDefaultSpriteSocket();
+            }
 
             if (SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
                 sprite.Visible = false;
@@ -135,38 +167,37 @@ namespace Apotheosis.Runtime.Actors.Items
             // 先停止时间轴并还原属性初值，再释放精灵与挂点节点，杜绝 RestoreInitial 写回已归池对象。
             base.OnDestroy();
 
+            _spriteSocketOverrideToken = 0;
+
             if (SpriteHandle.IsValid)
             {
                 RenderManager.Instances.Release(SpriteHandle);
                 SpriteHandle = RenderInstanceHandle.Invalid;
             }
 
-            SocketTransforms?.ReleaseAll(ActorSystem.IsClearingWorld ? TransformCleanupReason.WorldUnload : TransformCleanupReason.Manual);
-            SocketTransforms = null;
+            ItemPose?.ReleaseSocketTransforms(ActorSystem.IsClearingWorld ? TransformCleanupReason.WorldUnload : TransformCleanupReason.Manual);
             ItemPose = null;
         }
 
         protected internal override void OnHeldPostPlayerAnimation(float deltaTime)
         {
             base.OnHeldPostPlayerAnimation(deltaTime);
-            SyncSkeletonAndSockets();
+
+            if (ItemPose is not null)
+            {
+                Matrix rootMatrix = Transform?.Node?.WorldMatrix ?? Matrix.Identity;
+                ItemPose.UpdateWorldTransforms(in rootMatrix);
+            }
         }
 
-        private void SyncSkeletonAndSockets()
+        private void RestoreDefaultSpriteSocket()
         {
-            if (ItemPose is null)
+            if (ItemPose is null || !SpriteHandle.IsValid || !RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
                 return;
 
-            PlayerAnimationModPlayer animPlayer = Player.GetAnimationPlayer();
-            VanillaPlayerRig? rig;
-            if (AttachPlayerSocketIndex >= 0)
-                rig = animPlayer.GetOrCreateRig();
-            else
-                animPlayer.TryGetRig(out rig);
-
-            Matrix rootMatrix = ResolveSkeletonRootMatrix(rig);
-            ItemPose.UpdateWorldTransforms(in rootMatrix);
-            SocketTransforms?.SyncAll();
+            TransformHandle socketHandle = ItemPose.GetOrCreateSocketTransform(SpriteSocketName);
+            if (socketHandle.TryGetNode(out _))
+                sprite.TransformNodeHandle = socketHandle;
         }
     }
 }

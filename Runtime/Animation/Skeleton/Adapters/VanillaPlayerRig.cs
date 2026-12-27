@@ -188,6 +188,7 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
         private Player.CompositeArmStretchAmount _appliedBackArmStretch = Player.CompositeArmStretchAmount.Full;
         private int _appliedLegFrameIndex;
         private int _appliedBodyFrameIndex;
+        private bool _hasSyncedFromPlayer;
 
         /// <summary>当前人物的骨架姿态实例。</summary>
         public SkeletonPose Pose { get; }
@@ -253,6 +254,19 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             return null;
         }
 
+        /// <summary>将玩家根空间坐标、朝向与重力翻转同步到骨架根变换。</summary>
+        public void SyncFromPlayer(Player player)
+        {
+            ArgumentNullException.ThrowIfNull(player);
+
+            Vector2 center = player.Center;
+            Pose.RootTransform = new Transform3D(
+                new Vector3(center.X, center.Y + player.gfxOffY, 0f),
+                Quaternion.Identity,
+                new Vector3(player.direction < 0 ? -1f : 1f, player.gravDir < 0f ? -1f : 1f, 1f));
+            _hasSyncedFromPlayer = true;
+        }
+
         /// <summary>将玩家环境状态与根空间同步到混合器全局遮罩和骨架根变换。</summary>
         public void SyncFromPlayer(Player player, AnimationMixer mixer)
         {
@@ -260,12 +274,21 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             ArgumentNullException.ThrowIfNull(mixer);
 
             mixer.GlobalMask = ResolveEnvironmentMask(player);
-            Vector2 center = player.Center;
-            Pose.RootTransform = new Transform3D(
-                new Vector3(center.X, center.Y + player.gfxOffY, 0f),
-                Quaternion.Identity,
-                new Vector3(player.direction < 0 ? -1f : 1f, player.gravDir < 0f ? -1f : 1f, 1f));
+            SyncFromPlayer(player);
         }
+
+        /// <summary>仅在骨架尚未同步过玩家根空间时补做一次同步并刷新世界矩阵，防首帧原点闪现且不覆盖运行中的动画姿态。</summary>
+        public void EnsureSyncedFromPlayer(Player player)
+        {
+            if (_hasSyncedFromPlayer)
+                return;
+
+            SyncFromPlayer(player);
+            Pose.UpdateWorldTransforms();
+        }
+
+        /// <summary>标记玩家根空间同步状态失效，迫使下次 <see cref="EnsureSyncedFromPlayer"/> 重新对齐玩家坐标。</summary>
+        public void InvalidateSyncState() => _hasSyncedFromPlayer = false;
 
         /// <summary>按本帧驱动状态将骨架姿态与离散通道写回原版玩家字段，并清理退出部位的残留。</summary>
         public void ApplyToPlayer(Player player, AnimationMixer mixer)
@@ -548,6 +571,7 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             _legFrame = 0;
             _bodyFrame = 0;
             _direction = 1;
+            _hasSyncedFromPlayer = false;
             Pose.ResetToRestPose();
             Pose.UpdateWorldTransforms();
         }
