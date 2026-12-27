@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Actors.Items;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Rendering.Instances;
 using Apotheosis.Runtime.Rendering.PostProcess;
 using Terraria;
 
@@ -20,6 +21,7 @@ namespace Apotheosis.Runtime.Animation.Hosting
             ["player_rig"] = typeof(VanillaPlayerRig),
             ["item"] = typeof(TimelineDrivenActor),
             ["item_anim"] = typeof(AnimationRuntime),
+            ["item_sprite"] = typeof(SpriteRenderInstance),
             ["npc"] = typeof(NPC),
             ["projectile"] = typeof(Projectile),
             ["bloom"] = typeof(BloomSettings),

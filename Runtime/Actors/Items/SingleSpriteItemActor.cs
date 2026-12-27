@@ -3,6 +3,7 @@
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Instances;
@@ -22,6 +23,9 @@ namespace Apotheosis.Runtime.Actors.Items
 
         /// <summary>物品自身的骨架姿态实例。</summary>
         public SkeletonPose? ItemPose { get; private set; }
+
+        /// <summary>物品骨架挂点对应的持久化变换节点集合。</summary>
+        public SkeletonSocketTransforms? SocketTransforms { get; private set; }
 
         /// <summary>托管精灵渲染实例的代际句柄。</summary>
         public RenderInstanceHandle SpriteHandle { get; private set; }
@@ -76,55 +80,80 @@ namespace Apotheosis.Runtime.Actors.Items
 
             if (!Main.dedServ && !RenderManager.IsUnloading)
             {
-                RenderTargetHandle target = RenderManager.PlayerLayers.GetTarget(Player, RenderSlot);
-                SpriteHandle = SpriteRenderInstance.Create(target, ResolveSpriteTexture(), size: SpriteSize, useWorldLight: UseWorldLight);
-                if (SpriteHandle.IsValid && RenderManager.Instances.TryGet<SpriteRenderInstance>(SpriteHandle, out SpriteRenderInstance? sprite))
+                SocketTransforms = new SkeletonSocketTransforms(ItemPose);
+                TransformHandle socketHandle = SocketTransforms.GetOrCreate(SpriteSocketIndex);
+                // 挂点无效时跳过创建，避免 Invalid 句柄退化为无父节点并在世界原点渲染。
+                if (socketHandle.IsValid)
                 {
-                    sprite.Pivot = SpritePivot;
-                    // 首帧先隐藏，避免在 OnHeldPostPlayerAnimation 写入真实世界矩阵前于世界原点闪烁。
-                    sprite.Visible = false;
+                    RenderTargetHandle target = RenderManager.PlayerLayers.GetTarget(Player, RenderSlot);
+                    SpriteHandle = SpriteRenderInstance.Create(target, ResolveSpriteTexture(), transformNodeHandle: socketHandle, size: SpriteSize, useWorldLight: UseWorldLight);
+                    if (SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
+                    {
+                        sprite.Pivot = SpritePivot;
+                        // 构造阶段尚未进入持有启用态，先隐藏直至 OnEnable 同步挂点后按需显示。
+                        sprite.Visible = false;
+                    }
                 }
             }
+        }
+
+        protected override void BindTimelineSlots(TimelineRuntime runtime)
+        {
+            base.BindTimelineSlots(runtime);
+
+            // 服务端未创建精灵实例时 SpriteHandle 无效，自动跳过绑定。
+            if (SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
+                runtime.TryBindItemSprite(sprite);
         }
 
         protected internal override void OnEnable()
         {
             base.OnEnable();
 
-            // 提前触发玩家骨架懒初始化，确保切出装备首帧 PostUpdate 即推进玩家骨骼而不错位。
-            if (AttachPlayerSocketIndex >= 0)
-                Player.GetAnimationPlayer().GetOrCreateRig();
+            // 提前触发玩家骨架懒初始化并同步挂点，防止切枪首帧在 PostUpdatePlayers 前闪原点或旧位置。
+            SyncSkeletonAndSockets();
 
-            if (!Main.dedServ && !RenderManager.IsUnloading && SpriteHandle.IsValid && RenderManager.Instances.TryGet<SpriteRenderInstance>(SpriteHandle, out SpriteRenderInstance? sprite))
+            if (!Main.dedServ && !RenderManager.IsUnloading && SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
             {
                 sprite.Target = RenderManager.PlayerLayers.GetTarget(Player, RenderSlot);
-                sprite.Visible = false;
+                // 按业务基态设置显隐，确保首帧立即 PlayTimeline 时 PropertyTrack 捕获正确初值。
+                sprite.Visible = IsSpriteVisible;
             }
         }
 
         protected internal override void OnDisable()
         {
+            // 先停止时间轴并还原属性初值，再强制隐藏，杜绝收枪后残留显示。
             base.OnDisable();
 
-            if (SpriteHandle.IsValid && RenderManager.Instances.TryGet<SpriteRenderInstance>(SpriteHandle, out SpriteRenderInstance? sprite))
+            if (SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
                 sprite.Visible = false;
         }
 
         protected internal override void OnDestroy()
         {
+            // 先停止时间轴并还原属性初值，再释放精灵与挂点节点，杜绝 RestoreInitial 写回已归池对象。
+            base.OnDestroy();
+
             if (SpriteHandle.IsValid)
             {
                 RenderManager.Instances.Release(SpriteHandle);
                 SpriteHandle = RenderInstanceHandle.Invalid;
             }
 
+            SocketTransforms?.ReleaseAll(ActorSystem.IsClearingWorld ? TransformCleanupReason.WorldUnload : TransformCleanupReason.Manual);
+            SocketTransforms = null;
             ItemPose = null;
-            base.OnDestroy();
         }
 
         protected internal override void OnHeldPostPlayerAnimation(float deltaTime)
         {
             base.OnHeldPostPlayerAnimation(deltaTime);
+            SyncSkeletonAndSockets();
+        }
+
+        private void SyncSkeletonAndSockets()
+        {
             if (ItemPose is null)
                 return;
 
@@ -137,22 +166,7 @@ namespace Apotheosis.Runtime.Actors.Items
 
             Matrix rootMatrix = ResolveSkeletonRootMatrix(rig);
             ItemPose.UpdateWorldTransforms(in rootMatrix);
-
-            if (SpriteHandle.IsValid && RenderManager.Instances.TryGet<SpriteRenderInstance>(SpriteHandle, out SpriteRenderInstance? sprite))
-            {
-                int socketIndex = SpriteSocketIndex;
-                if (IsSpriteVisible && (uint)socketIndex < (uint)ItemPose.Asset.SocketCount)
-                {
-                    // 直接向无父节点的 SpriteRenderInstance 写入挂点分解后的世界变换，保持 FlipX/FlipY 为 false 以免双重镜像。
-                    Matrix socketWorld = ItemPose.GetSocketWorldMatrix(socketIndex);
-                    sprite.LocalTransform = Transform3D.DecomposeMatrix(in socketWorld);
-                    sprite.Visible = true;
-                }
-                else
-                {
-                    sprite.Visible = false;
-                }
-            }
+            SocketTransforms?.SyncAll();
         }
     }
 }
