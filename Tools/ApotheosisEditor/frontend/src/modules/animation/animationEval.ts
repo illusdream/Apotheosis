@@ -1,6 +1,6 @@
 import type {
   AnimationClipData, AnimationTrackData, EaseType, KeyframeData, KnownValueType,
-  Quat, SkeletonData, Vec2, Vec3, WrapMode,
+  Quat, SkeletonData, Vec2, Vec3, Vec4, WrapMode,
 } from '../../types/assets';
 import {
   IDENTITY_MAT4, mulMat4, normalizeTransform, quatFromEuler, quatNormalize, quatToEuler, transformToMatrix, type Mat4,
@@ -26,7 +26,7 @@ export const EASE_TYPES: readonly EaseType[] = ['Linear', 'InQuad', 'OutQuad', '
 
 const TYPE_COLORS: Record<string, string> = {
   float: '#3F51B5', double: '#3F51B5', int: '#5C6BC0', angle: '#F57C00',
-  vec2: '#009688', vec3: '#00897B', quat: '#EF6C00', color: '#D81B60',
+  vec2: '#009688', vec3: '#00897B', vec4: '#00796B', quat: '#EF6C00', color: '#D81B60',
   bool: '#7E57C2', string: '#607D8B', CompositeArmStretchAmount: '#0288D1',
 };
 
@@ -47,6 +47,7 @@ export function defaultValueForType(type: KnownValueType): unknown {
   if (type === 'bool') return false;
   if (type === 'vec2') return [0, 0] as Vec2;
   if (type === 'vec3') return [0, 0, 0] as Vec3;
+  if (type === 'vec4') return [0, 0, 0, 0] as Vec4;
   if (type === 'quat') return [0, 0, 0, 1] as Quat;
   if (type === 'color') return [255, 255, 255, 255];
   if (type === 'CompositeArmStretchAmount') return 'Full';
@@ -157,7 +158,7 @@ export function evaluateTrack(track: AnimationTrackData, rawTime: number): unkno
       }
       return normQuat(a.map((av, i) => hermite(av, mo[i], b[i], mi[i], dt, u)));
     }
-    if (vt === 'vec2' || vt === 'vec3' || vt === 'color') {
+    if (vt === 'vec2' || vt === 'vec3' || vt === 'vec4' || vt === 'color') {
       const len = vt === 'vec2' ? 2 : vt === 'vec3' ? 3 : 4;
       const a = asVec(k0.v, len), b = asVec(k1.v, len), mo = asVec(k0.out, len), mi = asVec(k1.in, len);
       const out = a.map((av, i) => hermite(av, mo[i], b[i], mi[i], dt, u));
@@ -175,7 +176,7 @@ export function evaluateTrack(track: AnimationTrackData, rawTime: number): unkno
     const a = asNum(k0.v), b = asNum(k1.v);
     return wrapSignedRadians(a + shortestDeltaRadians(a, b) * e);
   }
-  if (vt === 'vec2' || vt === 'vec3' || vt === 'color') {
+  if (vt === 'vec2' || vt === 'vec3' || vt === 'vec4' || vt === 'color') {
     const len = vt === 'vec2' ? 2 : vt === 'vec3' ? 3 : 4;
     const a = asVec(k0.v, len), b = asVec(k1.v, len);
     const out = a.map((av, i) => av + (b[i] - av) * e);
@@ -253,6 +254,7 @@ export function getNumericChannels(type: KnownValueType): Array<{ label: string;
     case 'quat': return [{ label: 'RotX°', color: '#3F51B5' }, { label: 'RotY°', color: '#009688' }, { label: 'RotZ°', color: '#F57C00' }];
     case 'vec2': return [{ label: 'X', color: '#3F51B5' }, { label: 'Y', color: '#009688' }];
     case 'vec3': return [{ label: 'X', color: '#3F51B5' }, { label: 'Y', color: '#009688' }, { label: 'Z', color: '#F57C00' }];
+    case 'vec4': return [{ label: 'X', color: '#3F51B5' }, { label: 'Y', color: '#009688' }, { label: 'Z', color: '#F57C00' }, { label: 'W', color: '#7E57C2' }];
     case 'color': return [{ label: 'R', color: '#F57C00' }, { label: 'G', color: '#009688' }, { label: 'B', color: '#3F51B5' }, { label: 'A', color: '#616161' }];
     default: return [];
   }
@@ -264,7 +266,7 @@ export function readChannelValue(type: KnownValueType, v: unknown, ch: number): 
     const euler = quatToEulerRad(v);
     return (euler[ch] ?? euler[2]) * RAD_TO_DEG;
   }
-  return type === 'vec2' || type === 'vec3' || type === 'color' ? (Array.isArray(v) ? asNum(v[ch]) : 0) : asNum(v);
+  return type === 'vec2' || type === 'vec3' || type === 'vec4' || type === 'color' ? (Array.isArray(v) ? asNum(v[ch]) : 0) : asNum(v);
 }
 
 export function writeChannelValue(type: KnownValueType, prev: unknown, ch: number, num: number): unknown {
@@ -276,7 +278,7 @@ export function writeChannelValue(type: KnownValueType, prev: unknown, ch: numbe
     euler[idx] = num * DEG_TO_RAD;
     return quatFromEuler(euler[0], euler[1], euler[2]);
   }
-  if (type === 'vec2' || type === 'vec3' || type === 'color') {
+  if (type === 'vec2' || type === 'vec3' || type === 'vec4' || type === 'color') {
     const arr = asVec(prev, type === 'vec2' ? 2 : type === 'vec3' ? 3 : 4);
     arr[ch] = type === 'color' ? Math.max(0, Math.min(255, Math.round(num))) : num;
     return arr;
@@ -323,7 +325,7 @@ export function readChannelTangent(type: KnownValueType, tan: unknown, ch: numbe
     const rates = quatTangentToEulerRates(q, asVec(tan, 4, 0));
     return (rates[ch] ?? rates[2]) * RAD_TO_DEG;
   }
-  return type === 'vec2' || type === 'vec3' || type === 'color' ? (Array.isArray(tan) ? asNum(tan[ch]) : 0) : asNum(tan);
+  return type === 'vec2' || type === 'vec3' || type === 'vec4' || type === 'color' ? (Array.isArray(tan) ? asNum(tan[ch]) : 0) : asNum(tan);
 }
 
 export function writeChannelTangent(type: KnownValueType, prev: unknown, ch: number, slope: number, keyValue?: unknown): unknown {
@@ -336,7 +338,11 @@ export function writeChannelTangent(type: KnownValueType, prev: unknown, ch: num
     rates[idx] = slope * DEG_TO_RAD;
     return eulerRatesToQuatTangent(q, rates);
   }
-  if (type === 'vec2' || type === 'vec3' || type === 'color') { const arr = asVec(prev, type === 'vec2' ? 2 : type === 'vec3' ? 3 : 4); arr[ch] = slope; return arr; }
+  if (type === 'vec2' || type === 'vec3' || type === 'vec4' || type === 'color') {
+    const arr = asVec(prev, type === 'vec2' ? 2 : type === 'vec3' ? 3 : 4);
+    arr[ch] = slope;
+    return arr;
+  }
   return slope;
 }
 

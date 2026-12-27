@@ -8,6 +8,8 @@ import type {
 import { buildCompressedCategoryTree, type CompressedCategoryFolder } from '../../components/PropertyPickerTree';
 import type { LiveLinkPropertySchema, LiveLinkTypeSchema } from '../../types/livelink';
 import type { LiveLinkStoreState } from '../../store/editorStore';
+import type { KeyRef } from '../animation/animationEval';
+import type { CurveTimeTransform } from '../animation/AnimationInlineCurveDrawer';
 
 export type SafeWrapMode = 'Clamp' | 'Loop';
 export type TrackKind = TimelineTrackData['kind'];
@@ -15,7 +17,9 @@ export type TimelineSelection =
   | { kind: 'timeline' }
   | { kind: 'slot'; slotIdx: number }
   | { kind: 'track'; slotIdx: number; trackIdx: number }
-  | { kind: 'propertyClip' | 'animationClip' | 'event' | 'window'; slotIdx: number; trackIdx: number; itemIdx: number };
+  | { kind: 'propertyClip' | 'animationClip' | 'event' | 'window'; slotIdx: number; trackIdx: number; itemIdx: number }
+  | { kind: 'inlineAnimTrack'; slotIdx: number; trackIdx: number; itemIdx: number; animPath: string; animTrackIdx: number }
+  | { kind: 'inlineAnimKeys'; slotIdx: number; trackIdx: number; itemIdx: number; animPath: string; selectedKeys: KeyRef[] };
 
 export const SAFE_WRAP_MODES: readonly SafeWrapMode[] = ['Clamp', 'Loop'];
 export const PLAYBACK_SPEEDS: readonly number[] = [0.25, 0.5, 1, 2];
@@ -268,6 +272,45 @@ export const createAnimationClip = (start: number, duration = 0.5, clipPath = ''
   clip: toCanonicalAssetPath(clipPath), start: clampTime(start), duration: clampTime(duration, 0),
   clipIn: 0, speed: 1, weight: 1, blend: 'Override', wrap: 'Clamp', envelope: ensureEnvelope(null),
 });
+
+export function makeInlineClipKey(slotIdx: number, trackIdx: number, itemIdx: number): string {
+  return `${slotIdx}:${trackIdx}:${itemIdx}`;
+}
+
+export function makeInlineCurveKey(clipKey: string, animProperty: string): string {
+  return `${clipKey}::${animProperty}`;
+}
+
+/** Build bidirectional display<->anim time transform aligned with TimelineAnimationTrack.cs:32-78. */
+export function createInlineClipTimeTransform(clip: TimelineAnimationClipData): CurveTimeTransform {
+  const speed = typeof clip.speed === 'number' && Number.isFinite(clip.speed) ? clip.speed : 1;
+  const clipIn = typeof clip.clipIn === 'number' && Number.isFinite(clip.clipIn) ? clip.clipIn : 0;
+  const start = typeof clip.start === 'number' && Number.isFinite(clip.start) ? clip.start : 0;
+  return {
+    toDisplayTime: (animTime: number) => (speed === 0 ? start : start + (animTime - clipIn) / speed),
+    toAnimTime: (displayTime: number) => clipIn + (displayTime - start) * speed,
+    speedScale: speed,
+  };
+}
+
+/** Effective clip duration in display time (falls back to animDuration when clip.duration === 0). */
+export function resolveInlineClipDuration(clip: TimelineAnimationClipData, fallbackAnimDuration = 0.5): number {
+  const explicit = typeof clip.duration === 'number' && Number.isFinite(clip.duration) && clip.duration > 0 ? clip.duration : 0;
+  if (explicit > 0) return explicit;
+  return Number.isFinite(fallbackAnimDuration) && fallbackAnimDuration > 0 ? fallbackAnimDuration : 0.5;
+}
+
+/** Whether a display-space timestamp lies inside a clip's active [start, start + duration] window. */
+export function isDisplayTimeInsideClip(
+  displayTime: number,
+  clip: TimelineAnimationClipData,
+  fallbackAnimDuration = 0.5,
+): boolean {
+  if (!Number.isFinite(displayTime)) return false;
+  const start = typeof clip.start === 'number' && Number.isFinite(clip.start) ? clip.start : 0;
+  const dur = resolveInlineClipDuration(clip, fallbackAnimDuration);
+  return displayTime >= start - 1e-4 && displayTime <= start + dur + 1e-4;
+}
 
 export const TIMELINE_POLYMORPHIC_TYPE_KEY = '$type' as const;
 

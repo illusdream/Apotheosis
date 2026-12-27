@@ -3,7 +3,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Group, SegmentedControl, Text, Tooltip } from '@mantine/core';
 import { Maximize2 } from 'lucide-react';
 import { create } from 'zustand';
-import { useEditorStore } from '../../store/editorStore';
+import { canonicalDocKey, useEditorStore } from '../../store/editorStore';
 import {
   COMPOSITE_ARM_STRETCH_VALUES,
   type AnimationClipData, type AnimationTrackData, type KeyframeData,
@@ -13,7 +13,6 @@ import {
   readChannelValue, roundTime, toUiInterpMode, trackColor, upsertTrackKeyframe, writeChannelTangent,
   writeChannelValue, type KeyRef, type UiInterpMode,
 } from './animationEval';
-import { requestViewportRedraw } from './animationStore';
 
 export const DRAWER_H = 240;
 export const MIN_DRAWER_H = 160;
@@ -21,6 +20,7 @@ export const MAX_DRAWER_H = 480;
 const CURVE_PAD_Y = 20;
 const DISCRETE_PAD_Y = 22;
 const TANGENT_HANDLE_PX = 38;
+const MIN_TANGENT_PX = 4;
 
 interface DrawerUiStore {
   heights: Record<string, number>;
@@ -56,22 +56,54 @@ const INTERP_SEG_DATA: Array<{ value: UiInterpMode; label: string }> = [
 
 export interface CurveYRange { min: number; max: number; }
 
+export interface CurveTimeTransform {
+  toDisplayTime: (animTime: number) => number;
+  toAnimTime: (displayTime: number) => number;
+  speedScale: number;
+}
+
+export const IDENTITY_TIME_TRANSFORM: CurveTimeTransform = {
+  toDisplayTime: (t) => t,
+  toAnimTime: (t) => t,
+  speedScale: 1,
+};
+
+export type MutateAnimDocFn = (
+  updater: (prev: AnimationClipData) => AnimationClipData,
+  opts?: { recordUndo?: boolean; ownerTabKey?: string },
+) => boolean | void;
+
 interface DiscreteLevel { label: string; value: unknown; }
 
 function hasRef(list: KeyRef[], ti: number, ki: number): boolean {
   return list.some((r) => r.trackIndex === ti && r.keyIndex === ki);
 }
 
-function bindPointerDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent) => void): void {
-  const handleUp = (ev: PointerEvent) => {
+function bindPointerDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent | null) => void): () => void {
+  let settled = false;
+  const teardown = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', handleUp);
     window.removeEventListener('pointercancel', handleUp);
+    window.removeEventListener('blur', handleAbort);
+  };
+  const handleUp = (ev: PointerEvent) => {
+    if (settled) return;
+    settled = true;
+    teardown();
     onUp?.(ev);
+  };
+  const handleAbort = () => {
+    if (settled) return;
+    settled = true;
+    teardown();
+    onUp?.(null);
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', handleUp);
   window.addEventListener('pointercancel', handleUp);
+  window.addEventListener('blur', handleAbort);
+  return handleAbort;
 }
 
 function startDrawerHeightResize(e: React.PointerEvent, drawerKey: string, startH: number): void {
@@ -190,22 +222,26 @@ function computeAutoYBounds(track: AnimationTrackData, visibleIndices: readonly 
 }
 
 export interface InlineCurveHeaderProps {
+  clipKey: string;
   track: AnimationTrackData;
   trackIndex: number;
   currentTime: number;
   activeChannel: number;
   selectedKeys: KeyRef[];
   dimmed: boolean;
+  onMutateDoc: MutateAnimDocFn;
+  onAfterMutate?: () => void;
+  timeTransform?: CurveTimeTransform;
   onSelectChannel: (ch: number) => void;
   onFitY: () => void;
 }
 
 export const InlineCurveHeader = memo(function InlineCurveHeader({
-  track, trackIndex, currentTime, activeChannel: _activeChannel, selectedKeys, dimmed, onSelectChannel, onFitY,
+  clipKey, track, trackIndex, currentTime, activeChannel: _activeChannel, selectedKeys, dimmed,
+  onMutateDoc, onAfterMutate, timeTransform, onSelectChannel, onFitY,
 }: InlineCurveHeaderProps) {
-  const activeAssetPath = useEditorStore((s) => s.activeAssetPath);
-  const updateDocument = useEditorStore((s) => s.updateDocument);
-  const drawerKey = `${activeAssetPath ?? ''}::${track.property}`;
+  const tx = timeTransform ?? IDENTITY_TIME_TRANSFORM;
+  const drawerKey = `${clipKey}::${track.property}`;
   const drawerH = useDrawerUiStore((s) => s.heights[drawerKey] ?? DRAWER_H);
   const isResizing = useDrawerUiStore((s) => s.resizingKey === drawerKey);
   const storedVisible = useDrawerUiStore((s) => s.visibleChannels[drawerKey]);
@@ -226,7 +262,7 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
     ? toUiInterpMode(keys[selOnTrack[0].keyIndex])
     : null;
 
-  const liveRaw = evaluateTrack(track, currentTime);
+  const liveRaw = evaluateTrack(track, tx.toAnimTime(currentTime));
   const liveLabel = isNumeric
     ? (!hasAnyVisible
       ? '—'
@@ -317,7 +353,7 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
             onChange={(m) => {
               if (!selOnTrack.length) return;
               const idxSet = new Set(selOnTrack.map((r) => r.keyIndex));
-              updateDocument<AnimationClipData>((prev) => ({
+              onMutateDoc((prev) => ({
                 ...prev,
                 tracks: prev.tracks.map((tItem, tIdx) => (
                   tIdx !== trackIndex
@@ -325,7 +361,7 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
                     : { ...tItem, curve: { ...tItem.curve, keys: tItem.curve.keys.map((k, kIdx) => (idxSet.has(kIdx) ? applyUiInterpMode(k, m as UiInterpMode, tItem.type) : k)) } }
                 )),
               }));
-              requestViewportRedraw();
+              onAfterMutate?.();
             }}
           />
           <Text size="xs" c="dimmed" style={{ fontSize: 10, lineHeight: 1.3 }}>
@@ -384,6 +420,8 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
 });
 
 export interface InlineCurveCanvasProps {
+  clipKey: string;
+  doc: AnimationClipData;
   track: AnimationTrackData;
   trackIndex: number;
   duration: number;
@@ -395,28 +433,42 @@ export interface InlineCurveCanvasProps {
   customYRange: CurveYRange | null;
   selectedKeys: KeyRef[];
   dimmed: boolean;
+  ownerTabKey?: string;
+  onMutateDoc: MutateAnimDocFn;
+  onAfterMutate?: () => void;
+  timeTransform?: CurveTimeTransform;
   onChangeCustomYRange: (range: CurveYRange | null) => void;
   onSelectTrack: (ti: number) => void;
   onSelectKeys: (keys: KeyRef[]) => void;
 }
 
 export const InlineCurveCanvas = memo(function InlineCurveCanvas({
-  track, trackIndex, duration, currentTime, zoomPxPerSec, scrollX, width,
-  activeChannel: _activeChannel, customYRange, selectedKeys, dimmed,
+  clipKey, doc, track, trackIndex, duration, currentTime, zoomPxPerSec, scrollX, width,
+  activeChannel: _activeChannel, customYRange, selectedKeys, dimmed, ownerTabKey,
+  onMutateDoc, onAfterMutate, timeTransform,
   onChangeCustomYRange, onSelectTrack, onSelectKeys,
 }: InlineCurveCanvasProps) {
-  const activeAssetPath = useEditorStore((s) => s.activeAssetPath);
-  const updateDocument = useEditorStore((s) => s.updateDocument);
-  const drawerKey = `${activeAssetPath ?? ''}::${track.property}`;
+  const tx = timeTransform ?? IDENTITY_TIME_TRANSFORM;
+  const isZeroSpeed = !Number.isFinite(tx.speedScale) || Math.abs(tx.speedScale) <= 1e-6;
+  const speedScale = isZeroSpeed ? 0 : tx.speedScale;
+  const speedSign: 1 | -1 = speedScale < 0 ? -1 : 1;
+  const absSpeedScale = Math.abs(speedScale);
+  const drawerKey = `${clipKey}::${track.property}`;
   const drawerH = useDrawerUiStore((s) => s.heights[drawerKey] ?? DRAWER_H);
   const isResizing = useDrawerUiStore((s) => s.resizingKey === drawerKey);
   const storedVisible = useDrawerUiStore((s) => s.visibleChannels[drawerKey]);
   const storedActive = useDrawerUiStore((s) => s.activeChannels[drawerKey]);
 
   const hostRef = useRef<HTMLDivElement>(null);
+  const activeDragAbortRef = useRef<(() => void) | null>(null);
   const [frozenYRange, setFrozenYRange] = useState<CurveYRange | null>(null);
   const [dragHud, setDragHud] = useState<string | null>(null);
   const [isPanningY, setIsPanningY] = useState(false);
+
+  useEffect(() => () => {
+    activeDragAbortRef.current?.();
+    activeDragAbortRef.current = null;
+  }, []);
 
   const channels = useMemo(() => getNumericChannels(track.type), [track.type]);
   const isNumeric = channels.length > 0;
@@ -435,7 +487,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   );
 
   const keys = track.curve?.keys ?? [];
-  const canEditTangents = isNumeric && track.type !== 'color' && track.type !== 'int';
+  const canEditTangents = isNumeric && track.type !== 'color' && track.type !== 'int' && !isZeroSpeed;
 
   const autoYBounds = useMemo(
     () => (isNumeric ? computeAutoYBounds(track, visibleIndices) : { min: 0, max: 1 }),
@@ -470,11 +522,19 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
     return () => el.removeEventListener('wheel', onWheel);
   }, [isNumeric]);
 
-  const timeToX = (t: number) => t * zoomPxPerSec - scrollX + 12;
-  const xToTime = (x: number) => Math.max(0, (x - 12 + scrollX) / zoomPxPerSec);
+  const timeToX = (displayT: number) => displayT * zoomPxPerSec - scrollX + 12;
+  const xToDisplayTimeRaw = (x: number) => (x - 12 + scrollX) / zoomPxPerSec;
+  const animTimeToX = (animT: number) => timeToX(tx.toDisplayTime(animT));
+  const xToAnimTime = (x: number) => Math.max(0, tx.toAnimTime(xToDisplayTimeRaw(x)));
   const svgW = Math.max(160, width);
-  const visibleStartT = Math.max(0, xToTime(-12));
-  const visibleEndT = xToTime(svgW + 24);
+  const visAnimA = isZeroSpeed ? 0 : tx.toAnimTime(xToDisplayTimeRaw(-12));
+  const visAnimB = isZeroSpeed ? duration : tx.toAnimTime(xToDisplayTimeRaw(svgW + 24));
+  const safeVisA = Number.isFinite(visAnimA) ? visAnimA : 0;
+  const safeVisB = Number.isFinite(visAnimB) ? visAnimB : duration;
+  const visibleStartT = Math.max(0, Math.min(safeVisA, safeVisB));
+  const visibleEndT = Math.max(safeVisA, safeVisB);
+  const rawLiveAnimTime = tx.toAnimTime(currentTime);
+  const liveAnimTime = Number.isFinite(rawLiveAnimTime) ? rawLiveAnimTime : 0;
 
   const renderResizer = () => (
     <div
@@ -506,27 +566,27 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
       const segs: string[] = [];
       let prevY = levelToY(matchDiscreteIndex(levels, keys[0].v));
       const startT = Math.min(0, keys[0].t);
-      segs.push(`M${timeToX(startT).toFixed(1)},${prevY.toFixed(1)}`);
+      segs.push(`M${animTimeToX(startT).toFixed(1)},${prevY.toFixed(1)}`);
       for (let i = 0; i < keys.length; i++) {
         const k = keys[i];
         const nextY = levelToY(matchDiscreteIndex(levels, k.v));
         if (i > 0) {
           const prevK = keys[i - 1];
           const switchT = prevK.mode === 'Step' ? k.t : (prevK.t + k.t) * 0.5;
-          const sx = timeToX(switchT).toFixed(1);
+          const sx = animTimeToX(switchT).toFixed(1);
           segs.push(`L${sx},${prevY.toFixed(1)} L${sx},${nextY.toFixed(1)}`);
         }
-        const kx = timeToX(k.t).toFixed(1);
+        const kx = animTimeToX(k.t).toFixed(1);
         segs.push(`L${kx},${nextY.toFixed(1)}`);
         prevY = nextY;
       }
       if (drawEnd > keys[keys.length - 1].t) {
-        segs.push(`L${timeToX(drawEnd).toFixed(1)},${prevY.toFixed(1)}`);
+        segs.push(`L${animTimeToX(drawEnd).toFixed(1)},${prevY.toFixed(1)}`);
       }
       return segs.join(' ');
     })();
 
-    const liveIdx = matchDiscreteIndex(levels, evaluateTrack(track, currentTime));
+    const liveIdx = matchDiscreteIndex(levels, evaluateTrack(track, liveAnimTime));
     const liveY = levelToY(liveIdx);
     const color = trackColor(track.type);
 
@@ -534,21 +594,33 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
       if (e.button !== 0) return;
       e.stopPropagation();
       e.preventDefault();
+      activeDragAbortRef.current?.();
       const svgRect = (e.currentTarget.ownerSVGElement ?? e.currentTarget).getBoundingClientRect();
-      const baseClip = useEditorStore.getState().document as AnimationClipData;
+      const baseClip = doc;
       const origKey = baseClip.tracks[trackIndex]?.curve?.keys?.[ki];
       if (!origKey) return;
+      const initEditor = useEditorStore.getState();
+      const lockedActivePath = initEditor.activeAssetPath;
+      const lockedHistoryNonce = initEditor.historyNonce;
+      const lockedOwnerTabKey = ownerTabKey ?? (lockedActivePath ? canonicalDocKey(lockedActivePath) : undefined);
       onSelectTrack(trackIndex);
       onSelectKeys([{ trackIndex, keyIndex: ki }]);
-      document.body.style.cursor = 'move';
+      document.body.style.cursor = isZeroSpeed ? 'ns-resize' : 'move';
       document.body.style.userSelect = 'none';
       let recorded = false;
-      bindPointerDrag(
+      let abortDrag: () => void = () => {};
+      abortDrag = bindPointerDrag(
         (ev) => {
-          const nextT = roundTime(xToTime(ev.clientX - svgRect.left));
+          const liveEditor = useEditorStore.getState();
+          if (liveEditor.historyNonce !== lockedHistoryNonce || liveEditor.activeAssetPath !== lockedActivePath) {
+            abortDrag();
+            return;
+          }
+          const rawAnimT = isZeroSpeed ? origKey.t : xToAnimTime(ev.clientX - svgRect.left);
+          const nextT = isZeroSpeed || !Number.isFinite(rawAnimT) ? origKey.t : roundTime(rawAnimT);
           const nextLv = yToLevel(ev.clientY - svgRect.top);
           let nextIdx = ki;
-          updateDocument<AnimationClipData>(() => {
+          const ok = onMutateDoc(() => {
             const nextTracks = [...baseClip.tracks];
             const nextKeys = [...nextTracks[trackIndex].curve.keys];
             const updated: KeyframeData = { ...origKey, t: nextT, v: nextLv.value };
@@ -557,16 +629,19 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
             nextIdx = nextKeys.indexOf(updated);
             nextTracks[trackIndex] = { ...nextTracks[trackIndex], curve: { ...nextTracks[trackIndex].curve, keys: nextKeys } };
             return { ...baseClip, tracks: nextTracks };
-          }, { recordUndo: !recorded });
+          }, { recordUndo: !recorded, ownerTabKey: lockedOwnerTabKey });
+          if (ok === false) return;
           recorded = true;
           onSelectKeys([{ trackIndex, keyIndex: nextIdx }]);
-          requestViewportRedraw();
+          onAfterMutate?.();
         },
         () => {
+          if (activeDragAbortRef.current === abortDrag) activeDragAbortRef.current = null;
           document.body.style.cursor = '';
           document.body.style.userSelect = '';
         },
       );
+      activeDragAbortRef.current = abortDrag;
     };
 
     return (
@@ -589,16 +664,19 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
           }}
           onDoubleClick={(e) => {
             e.stopPropagation();
+            if (isZeroSpeed) return;
             const rect = e.currentTarget.getBoundingClientRect();
-            const t = roundTime(xToTime(e.clientX - rect.left));
+            const rawT = xToAnimTime(e.clientX - rect.left);
+            if (!Number.isFinite(rawT)) return;
+            const t = roundTime(rawT);
             const lv = yToLevel(e.clientY - rect.top);
-            updateDocument<AnimationClipData>((prev) => {
+            onMutateDoc((prev) => {
               const res = upsertTrackKeyframe(prev, track.property, track.type, t, lv.value);
               onSelectTrack(res.trackIndex);
               onSelectKeys([{ trackIndex: res.trackIndex, keyIndex: res.keyIndex }]);
               return res.nextClip;
             });
-            requestViewportRedraw();
+            onAfterMutate?.();
           }}
         >
           {levels.map((lv, idx) => {
@@ -629,7 +707,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
           {keys.map((k, ki) => {
             const sel = hasRef(selectedKeys, trackIndex, ki);
             const idx = matchDiscreteIndex(levels, k.v);
-            const kx = timeToX(k.t);
+            const kx = animTimeToX(k.t);
             const ky = levelToY(idx);
             const label = levels[idx]?.label ?? String(k.v ?? '');
             return (
@@ -643,7 +721,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
                   fill={sel ? '#3F51B5' : color}
                   stroke={sel ? '#1A237E' : '#FFFFFF'}
                   strokeWidth={1.5}
-                  style={{ cursor: 'move' }}
+                  style={{ cursor: isZeroSpeed ? 'ns-resize' : 'move' }}
                   onPointerDown={(e) => startDiscreteDrag(e, ki)}
                 >
                   <title>{`${track.property} @ ${k.t.toFixed(3)}s = ${label}`}</title>
@@ -675,8 +753,9 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   const yToVal = (y: number) => minV + (1 - (y - CURVE_PAD_Y) / usableH) * valSpan;
 
   const tangentHandleEnd = (kx: number, ky: number, slope: number, dir: -1 | 1): [number, number] => {
-    const dxPx = zoomPxPerSec * dir;
-    const dyPx = -(slope * dir) * (usableH / valSpan);
+    // Flip horizontal handle direction when speedScale < 0 (reverse playback) while scaling vertical slope by |speedScale|.
+    const dxPx = zoomPxPerSec * dir * speedSign;
+    const dyPx = -(slope * absSpeedScale * dir) * (usableH / valSpan);
     const mag = Math.hypot(dxPx, dyPx) || 1;
     return [kx + (dxPx / mag) * TANGENT_HANDLE_PX, ky + (dyPx / mag) * TANGENT_HANDLE_PX];
   };
@@ -686,7 +765,8 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
     const t0 = Math.max(keys[0].t, visibleStartT);
     const t1 = Math.min(keys[keys.length - 1].t, visibleEndT);
     if (t1 < t0) return '';
-    const steps = Math.max(40, Math.min(240, Math.floor(((t1 - t0) * zoomPxPerSec) / 3)));
+    const displaySpan = Math.abs(tx.toDisplayTime(t1) - tx.toDisplayTime(t0));
+    const steps = Math.max(40, Math.min(240, Math.floor((displaySpan * zoomPxPerSec) / 3)));
     const rawTimes: number[] = [];
     for (let i = 0; i <= steps; i++) rawTimes.push(t0 + ((t1 - t0) * i) / steps);
     for (let i = 0; i < keys.length; i++) {
@@ -708,7 +788,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
       const t = times[i];
       const v = readChannelValue(track.type, evaluateTrack(track, t), cIdx);
       const breakPath = i === 0 || (isAngular && prevV !== null && Math.abs(v - prevV) > 180);
-      segs.push(`${breakPath ? 'M' : 'L'}${timeToX(t).toFixed(1)},${valToY(v).toFixed(1)}`);
+      segs.push(`${breakPath ? 'M' : 'L'}${animTimeToX(t).toFixed(1)},${valToY(v).toFixed(1)}`);
       prevV = v;
     }
     return segs.join(' ');
@@ -748,10 +828,15 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
     if (e.button !== 0 || e.altKey) return;
     e.stopPropagation();
     e.preventDefault();
+    activeDragAbortRef.current?.();
     const svgRect = (e.currentTarget.ownerSVGElement ?? e.currentTarget).getBoundingClientRect();
-    const baseClip = useEditorStore.getState().document as AnimationClipData;
+    const baseClip = doc;
     const origKey = baseClip.tracks[trackIndex]?.curve?.keys?.[ki];
     if (!origKey) return;
+    const initEditor = useEditorStore.getState();
+    const lockedActivePath = initEditor.activeAssetPath;
+    const lockedHistoryNonce = initEditor.historyNonce;
+    const lockedOwnerTabKey = ownerTabKey ?? (lockedActivePath ? canonicalDocKey(lockedActivePath) : undefined);
     const dragMin = minV;
     const dragMax = maxV;
     const chLabel = channels[cIdx]?.label ?? 'V';
@@ -759,19 +844,26 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
     setFrozenYRange({ min: dragMin, max: dragMax });
     onSelectTrack(trackIndex);
     onSelectKeys([{ trackIndex, keyIndex: ki }]);
-    document.body.style.cursor = 'move';
+    document.body.style.cursor = isZeroSpeed ? 'ns-resize' : 'move';
     document.body.style.userSelect = 'none';
     const yToValDrag = (y: number) => dragMin + (1 - (y - CURVE_PAD_Y) / usableH) * (dragMax - dragMin);
     let recorded = false;
-    bindPointerDrag(
+    let abortDrag: () => void = () => {};
+    abortDrag = bindPointerDrag(
       (ev) => {
-        const nextT = roundTime(xToTime(ev.clientX - svgRect.left));
+        const liveEditor = useEditorStore.getState();
+        if (liveEditor.historyNonce !== lockedHistoryNonce || liveEditor.activeAssetPath !== lockedActivePath) {
+          abortDrag();
+          return;
+        }
+        const rawAnimT = isZeroSpeed ? origKey.t : xToAnimTime(ev.clientX - svgRect.left);
+        const nextT = isZeroSpeed || !Number.isFinite(rawAnimT) ? origKey.t : roundTime(rawAnimT);
         const rawNum = yToValDrag(ev.clientY - svgRect.top);
         const roundedNum = track.type === 'int' ? Math.round(rawNum) : Number(rawNum.toFixed(3));
         const nextVal = writeChannelValue(track.type, origKey.v, cIdx, roundedNum);
         setDragHud(`${chLabel}: ${track.type === 'int' ? roundedNum : roundedNum.toFixed(2)} @ ${nextT.toFixed(3)}s`);
         let nextIdx = ki;
-        updateDocument<AnimationClipData>(() => {
+        const ok = onMutateDoc(() => {
           const nextTracks = [...baseClip.tracks];
           const nextKeys = [...nextTracks[trackIndex].curve.keys];
           const updated: KeyframeData = { ...origKey, t: nextT, v: nextVal };
@@ -780,46 +872,64 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
           nextIdx = nextKeys.indexOf(updated);
           nextTracks[trackIndex] = { ...nextTracks[trackIndex], curve: { ...nextTracks[trackIndex].curve, keys: nextKeys } };
           return { ...baseClip, tracks: nextTracks };
-        }, { recordUndo: !recorded });
+        }, { recordUndo: !recorded, ownerTabKey: lockedOwnerTabKey });
+        if (ok === false) return;
         recorded = true;
         onSelectKeys([{ trackIndex, keyIndex: nextIdx }]);
-        requestViewportRedraw();
+        onAfterMutate?.();
       },
       () => {
+        if (activeDragAbortRef.current === abortDrag) activeDragAbortRef.current = null;
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
         setFrozenYRange(null);
         setDragHud(null);
       },
     );
+    activeDragAbortRef.current = abortDrag;
   };
 
   const startTangentDrag = (e: React.PointerEvent<SVGCircleElement>, ki: number, side: 'in' | 'out', cIdx: number) => {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || isZeroSpeed) return;
     e.stopPropagation();
     e.preventDefault();
+    activeDragAbortRef.current?.();
     const svgRect = (e.currentTarget.ownerSVGElement ?? e.currentTarget).getBoundingClientRect();
     const k = keys[ki];
     if (!k) return;
+    const initEditor = useEditorStore.getState();
+    const lockedActivePath = initEditor.activeAssetPath;
+    const lockedHistoryNonce = initEditor.historyNonce;
+    const lockedOwnerTabKey = ownerTabKey ?? (lockedActivePath ? canonicalDocKey(lockedActivePath) : undefined);
     const kv = readChannelValue(track.type, k.v, cIdx);
     const dragMin = minV;
     const dragMax = maxV;
     const initAutoPrev = ki > 0 ? estimateAutoSlope(track, keys, ki - 1, cIdx) : 0;
     const initAutoSelf = estimateAutoSlope(track, keys, ki, cIdx);
+    const minDtAnim = Math.max(1e-5, (MIN_TANGENT_PX / Math.max(1, zoomPxPerSec)) * absSpeedScale);
     setFrozenYRange({ min: dragMin, max: dragMax });
     document.body.style.cursor = 'grabbing';
     document.body.style.userSelect = 'none';
     const yToValDrag = (y: number) => dragMin + (1 - (y - CURVE_PAD_Y) / usableH) * (dragMax - dragMin);
     let recorded = false;
-    bindPointerDrag(
+    let abortDrag: () => void = () => {};
+    abortDrag = bindPointerDrag(
       (ev) => {
-        const dtRaw = xToTime(ev.clientX - svgRect.left) - k.t;
-        const dt = side === 'out' ? Math.max(0.008, dtRaw) : Math.min(-0.008, dtRaw);
-        const slope = Number(((yToValDrag(ev.clientY - svgRect.top) - kv) / dt).toFixed(3));
+        const liveEditor = useEditorStore.getState();
+        if (liveEditor.historyNonce !== lockedHistoryNonce || liveEditor.activeAssetPath !== lockedActivePath) {
+          abortDrag();
+          return;
+        }
+        const dtDisplayRaw = xToDisplayTimeRaw(ev.clientX - svgRect.left) - tx.toDisplayTime(k.t);
+        const dtRaw = dtDisplayRaw * speedScale;
+        const dt = side === 'out' ? Math.max(minDtAnim, dtRaw) : Math.min(-minDtAnim, dtRaw);
+        const rawSlope = (yToValDrag(ev.clientY - svgRect.top) - kv) / dt;
+        if (!Number.isFinite(rawSlope)) return;
+        const slope = Number(rawSlope.toFixed(3));
         const broken = ev.altKey;
         setDragHud(`${channels[cIdx]?.label ?? ''} ${side === 'in' ? '入切线' : '出切线'}: ${slope.toFixed(2)} ${broken ? '· Alt 已断开尖角' : '· 联动平滑 (Alt 断开)'}`);
 
-        updateDocument<AnimationClipData>((prev) => {
+        const ok = onMutateDoc((prev) => {
           const nextTracks = [...prev.tracks];
           const nextKeys = [...nextTracks[trackIndex].curve.keys];
           const cur = nextKeys[ki];
@@ -849,20 +959,23 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
           }
           nextTracks[trackIndex] = { ...nextTracks[trackIndex], curve: { ...nextTracks[trackIndex].curve, keys: nextKeys } };
           return { ...prev, tracks: nextTracks };
-        }, { recordUndo: !recorded });
+        }, { recordUndo: !recorded, ownerTabKey: lockedOwnerTabKey });
+        if (ok === false) return;
         recorded = true;
-        requestViewportRedraw();
+        onAfterMutate?.();
       },
       () => {
+        if (activeDragAbortRef.current === abortDrag) activeDragAbortRef.current = null;
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
         setFrozenYRange(null);
         setDragHud(null);
       },
     );
+    activeDragAbortRef.current = abortDrag;
   };
 
-  const liveRaw = evaluateTrack(track, currentTime);
+  const liveRaw = evaluateTrack(track, liveAnimTime);
 
   return (
     <div
@@ -888,18 +1001,20 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
         }}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          if (e.altKey || !visibleIndices.length) return;
+          if (e.altKey || !visibleIndices.length || isZeroSpeed) return;
           const rect = e.currentTarget.getBoundingClientRect();
-          const t = roundTime(xToTime(e.clientX - rect.left));
+          const rawT = xToAnimTime(e.clientX - rect.left);
+          if (!Number.isFinite(rawT)) return;
+          const t = roundTime(rawT);
           const rawNum = yToVal(e.clientY - rect.top);
           const nextVal = writeChannelValue(track.type, evaluateTrack(track, t), ch, track.type === 'int' ? Math.round(rawNum) : Number(rawNum.toFixed(3)));
-          updateDocument<AnimationClipData>((prev) => {
+          onMutateDoc((prev) => {
             const res = upsertTrackKeyframe(prev, track.property, track.type, t, nextVal);
             onSelectTrack(res.trackIndex);
             onSelectKeys([{ trackIndex: res.trackIndex, keyIndex: res.keyIndex }]);
             return res.nextClip;
           });
-          requestViewportRedraw();
+          onAfterMutate?.();
         }}
       >
         {[0, 0.25, 0.5, 0.75, 1].map((f) => {
@@ -968,7 +1083,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
             <g key={`keys-${cIdx}`}>
               {keys.map((k, ki) => {
                 const sel = hasRef(selectedKeys, trackIndex, ki);
-                const kx = timeToX(k.t);
+                const kx = animTimeToX(k.t);
                 const kv = readChannelValue(track.type, k.v, cIdx);
                 const ky = valToY(kv);
                 const showHandles = isPrimary && sel && canEditTangents && k.mode !== 'Step';
@@ -1038,7 +1153,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
                       cy={ky}
                       r={9.5}
                       fill="transparent"
-                      style={{ cursor: 'move' }}
+                      style={{ cursor: isZeroSpeed ? 'ns-resize' : 'move' }}
                       onPointerDown={(e) => startPointDrag(e, ki, cIdx)}
                     >
                       <title>{`${track.property}.${chLabel} @ ${k.t.toFixed(3)}s = ${track.type === 'int' ? Math.round(kv) : kv.toFixed(2)}`}</title>

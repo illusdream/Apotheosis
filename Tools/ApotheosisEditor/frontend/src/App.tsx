@@ -349,16 +349,17 @@ export function App() {
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const inInput = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLElement && e.target.isContentEditable);
       const inModal = Boolean(window.document.querySelector('[role="dialog"][aria-modal="true"]'));
+      const inMenu = e.target instanceof Element && Boolean(e.target.closest('[role="menu"], [role="menuitem"]'));
       const store = useEditorStore.getState();
 
       // Use physical e.code so shortcuts keep working regardless of active IME or keyboard layout.
       if (e.code === 'KeyS' && !e.shiftKey) {
         e.preventDefault();
         void store.saveAsset();
-      } else if (e.code === 'KeyZ' && !e.shiftKey && !inInput && !inModal) {
+      } else if (e.code === 'KeyZ' && !e.shiftKey && !inInput && !inModal && !inMenu) {
         e.preventDefault();
         store.undo();
-      } else if ((e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) && !inInput && !inModal) {
+      } else if ((e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) && !inInput && !inModal && !inMenu) {
         e.preventDefault();
         store.redo();
       } else if (e.code === 'KeyW' && !e.shiftKey && store.activeAssetPath) {

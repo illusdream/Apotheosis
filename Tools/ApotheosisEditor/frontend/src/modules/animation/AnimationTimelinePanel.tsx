@@ -1237,12 +1237,15 @@ export function AnimationTimelinePanel() {
 
                       {expanded && (
                         <InlineCurveHeader
+                          clipKey={activeAssetPath ?? ''}
                           track={tr}
                           trackIndex={ti}
                           currentTime={currentTime}
                           activeChannel={activeCh}
                           selectedKeys={selectedKeys}
                           dimmed={dimmed}
+                          onMutateDoc={updateDocument}
+                          onAfterMutate={requestViewportRedraw}
                           onSelectChannel={(ch) => handleSelectChannel(tr.property, ch)}
                           onFitY={() => handleChangeCustomY(tr.property, null)}
                         />
@@ -1359,6 +1362,8 @@ export function AnimationTimelinePanel() {
 
                       {expanded && (
                         <InlineCurveCanvas
+                          clipKey={activeAssetPath ?? ''}
+                          doc={doc}
                           track={tr}
                           trackIndex={ti}
                           duration={effectiveDuration}
@@ -1370,6 +1375,8 @@ export function AnimationTimelinePanel() {
                           customYRange={customYRanges[tr.property] ?? null}
                           selectedKeys={selectedKeys}
                           dimmed={dimmed}
+                          onMutateDoc={updateDocument}
+                          onAfterMutate={requestViewportRedraw}
                           onChangeCustomYRange={(range) => handleChangeCustomY(tr.property, range)}
                           onSelectTrack={setSelectedTrackIndex}
                           onSelectKeys={setSelectedKeys}

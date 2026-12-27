@@ -568,3 +568,156 @@
   overflow-wrap: break-word;
   opacity: 0.78;
 }
+
+/* Inline .anim expansion trigger button on AnimationClip card */
+.tl-anim-expand-btn {
+  position: relative;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.22);
+  color: #FFFFFF;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 100ms ease;
+}
+.tl-anim-expand-btn:hover {
+  background: rgba(255, 255, 255, 0.36);
+}
+.tl-anim-expand-btn.expanded {
+  background: rgba(26, 35, 126, 0.42);
+}
+
+/* Inline .anim sub-header & sub-track rows — visually indented beneath parent AnimationTrack */
+.tl-hdr-inline-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 22px;
+  margin: 0;
+  background: #EEF7F6;
+  border-left: 3px solid #009688;
+  border-bottom: 1px solid rgba(0, 150, 136, 0.24);
+  font-size: 11px;
+  color: #004D40;
+  box-sizing: border-box;
+  user-select: none;
+}
+
+.tl-hdr-inline-track {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 4px 0 28px;
+  margin: 0;
+  background: #F7FBFA;
+  border-left: 3px solid rgba(0, 150, 136, 0.48);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+  box-sizing: border-box;
+  user-select: none;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+.tl-hdr-inline-track:hover {
+  background: #EAF4F2;
+  color: var(--text);
+}
+.tl-hdr-inline-track.active {
+  background: #E4ECFB;
+  border-left-color: #3F51B5;
+  color: #1A237E;
+  font-weight: 500;
+}
+.tl-hdr-inline-track.muted {
+  opacity: 0.45;
+}
+.tl-hdr-inline-track .tl-row-hover-btn {
+  opacity: 0.45;
+  transition: opacity 100ms ease;
+}
+.tl-hdr-inline-track:hover .tl-row-hover-btn,
+.tl-hdr-inline-track.active .tl-row-hover-btn,
+.tl-hdr-inline-track:focus-within .tl-row-hover-btn {
+  opacity: 1;
+}
+
+.tl-inline-dirty-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #F57C00;
+  flex-shrink: 0;
+}
+
+/* Right-side inline .anim lanes — exact 1:1 height & border match */
+.tl-lane-inline-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  gap: 6px;
+  margin: 0;
+  background: rgba(238, 247, 246, 0.72);
+  border-bottom: 1px solid rgba(0, 150, 136, 0.24);
+  box-sizing: border-box;
+  overflow: hidden;
+  z-index: 1;
+}
+
+.tl-lane-inline-track {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  background: rgba(247, 251, 250, 0.65);
+  border-bottom: 1px solid var(--border-subtle);
+  box-sizing: border-box;
+  z-index: 1;
+  transition: background-color 100ms ease, opacity 120ms ease;
+}
+.tl-lane-inline-track.active {
+  background: rgba(63, 81, 181, 0.085);
+}
+.tl-lane-inline-track.muted {
+  opacity: 0.45;
+}
+
+/* Active clip playback window highlight inside inline .anim lanes */
+.tl-inline-window-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(0, 150, 136, 0.09);
+  border-left: 1px solid rgba(0, 150, 136, 0.35);
+  border-right: 1px solid rgba(0, 150, 136, 0.35);
+  pointer-events: none;
+  z-index: 0;
+}
+.tl-lane-inline-head .tl-inline-window-band {
+  background: rgba(0, 150, 136, 0.14);
+}
+
+/* Inline .anim keyframe diamond modifier for keys outside [clip.start, clip.start + clip.duration] */
+.tl-inline-key-outside {
+  opacity: 0.42;
+}
+.tl-inline-key-outside:hover {
+  opacity: 0.85;
+}
+
+/* Compact .anim context header bar inside TimelineDetailPanel */
+.tl-inline-detail-ctx {
+  padding: 8px 10px;
+  background: #EEF7F6;
+  border-bottom: 1px solid rgba(0, 150, 136, 0.25);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}

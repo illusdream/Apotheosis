@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { ActionIcon, Badge, Button, Divider, Group, Menu, Modal, Select, Stack, Text, TextInput, Tooltip } from '@mantine/core';
 import { Check, ChevronDown, LayoutGrid, Plus, Redo2, RotateCcw, Save, Sparkles, Undo2, WifiOff } from 'lucide-react';
-import { useEditorStore, type EditorPanelId } from '../store/editorStore';
+import { canonicalDocKey, tabHasUnsavedChanges, useEditorStore, type EditorPanelId } from '../store/editorStore';
 import type { AssetKind, AssetTemplate } from '../types/assets';
 import { AssetKindIcon } from './AssetKindIcon';
 
@@ -73,7 +73,12 @@ export function TopBar() {
   const rpcConnected = useEditorStore((s) => s.rpcConnected);
   const activeAssetPath = useEditorStore((s) => s.activeAssetPath);
   const activeKind = useEditorStore((s) => s.activeKind);
-  const dirty = useEditorStore((s) => s.dirty);
+  const hasUnsaved = useEditorStore((s) => {
+    if (!s.activeAssetPath) return false;
+    const activeKey = canonicalDocKey(s.activeAssetPath);
+    const activeTab = s.openTabs.find((t) => canonicalDocKey(t.path) === activeKey);
+    return tabHasUnsavedChanges(s, activeTab);
+  });
   const canUndo = useEditorStore((s) => s.canUndo);
   const canRedo = useEditorStore((s) => s.canRedo);
   const statusMessage = useEditorStore((s) => s.statusMessage);
@@ -118,7 +123,7 @@ export function TopBar() {
         <Divider orientation="vertical" h={16} my="auto" />
         <Group gap={4} wrap="nowrap">
           <Tooltip label="保存 (Ctrl+S)">
-            <Button variant={dirty ? 'filled' : 'light'} color="indigo" disabled={!activeAssetPath || !dirty} onClick={() => void saveAsset()} leftSection={<Save size={13} />}>
+            <Button variant={hasUnsaved ? 'filled' : 'light'} color="indigo" disabled={!activeAssetPath || !hasUnsaved} onClick={() => void saveAsset()} leftSection={<Save size={13} />}>
               保存
             </Button>
           </Tooltip>
