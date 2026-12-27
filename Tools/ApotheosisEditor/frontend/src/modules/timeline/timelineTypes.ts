@@ -1,8 +1,8 @@
 import type {
-  AssetTreeNode, BlendEnvelopeData, ClipBlendMode, CurveInterpolation, EaseType, KeyframeData, KnownValueType,
-  PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData, TimelineEditorSchema,
+  AssetTreeNode, BlendEnvelopeData, ClipBlendMode, EaseType, KnownValueType,
+  TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData, TimelineEditorSchema,
   TimelineEventNodeData, TimelineEventTrackData, TimelineFieldSchema, TimelineHostSchema, TimelinePolymorphicNodeSchema,
-  TimelinePropertyHostSchema, TimelinePropertyTrackData, TimelineSlotData, TimelineTargetSchema,
+  TimelinePropertyHostSchema, TimelineSlotData, TimelineTargetSchema,
   TimelineTrackData, TimelineWindowNodeData, TimelineWindowTrackData, TransitionMode, WrapMode,
 } from '../../types/assets';
 import { buildCompressedCategoryTree, type CompressedCategoryFolder } from '../../components/PropertyPickerTree';
@@ -17,7 +17,7 @@ export type TimelineSelection =
   | { kind: 'timeline' }
   | { kind: 'slot'; slotIdx: number }
   | { kind: 'track'; slotIdx: number; trackIdx: number }
-  | { kind: 'propertyClip' | 'animationClip' | 'event' | 'window'; slotIdx: number; trackIdx: number; itemIdx: number }
+  | { kind: 'animationClip' | 'event' | 'window'; slotIdx: number; trackIdx: number; itemIdx: number }
   | { kind: 'inlineAnimTrack'; slotIdx: number; trackIdx: number; itemIdx: number; animPath: string; animTrackIdx: number }
   | { kind: 'inlineAnimKeys'; slotIdx: number; trackIdx: number; itemIdx: number; animPath: string; selectedKeys: KeyRef[] };
 
@@ -25,11 +25,8 @@ export const SAFE_WRAP_MODES: readonly SafeWrapMode[] = ['Clamp', 'Loop'];
 export const PLAYBACK_SPEEDS: readonly number[] = [0.25, 0.5, 1, 2];
 export const BLEND_MODES: readonly ClipBlendMode[] = ['Override', 'Additive'];
 export const TRANSITION_MODES: readonly TransitionMode[] = ['CrossFade', 'Inertialize'];
-export const INTERP_MODES: readonly CurveInterpolation[] = ['Ease', 'Step', 'Hermite'];
 export const EASE_TYPES: readonly EaseType[] = ['Linear', 'InQuad', 'OutQuad', 'InOutQuad', 'InCubic', 'OutCubic', 'InOutCubic', 'SmoothStep', 'Bell'];
-export const VALUE_TYPES: readonly KnownValueType[] = ['float', 'angle', 'vec2', 'vec3', 'vec4', 'quat', 'color', 'bool', 'int', 'string', 'CompositeArmStretchAmount', 'transform3d'];
 export const TRACK_META: Record<TrackKind, { label: string; badge: string; color: string }> = {
-  property: { label: '属性轨', badge: 'P', color: '#3F51B5' },
   animation: { label: '动画轨', badge: 'A', color: '#009688' },
   event: { label: '事件轨', badge: 'E', color: '#F57C00' },
   window: { label: '窗口轨', badge: 'W', color: '#7E57C2' },
@@ -260,14 +257,6 @@ export function createSlot(
   };
 }
 
-export function createPropertyClip(start: number, duration: number, valueType: KnownValueType): PropertyClipData {
-  const dur = clampTime(Math.max(0.05, duration), 0.05);
-  const v0 = defaultValueForType(valueType);
-  const v1 = valueType === 'float' || valueType === 'double' ? 1 : cloneJsonValue(v0);
-  const keys: KeyframeData[] = [{ t: 0, v: v0, mode: 'Ease', ease: 'Linear' }, { t: dur, v: v1, mode: 'Ease', ease: 'Linear' }];
-  return { start: clampTime(start), duration: dur, clipIn: 0, speed: 1, weight: 1, blend: 'Override', envelope: ensureEnvelope(null), curve: { keys, preWrap: 'Clamp', postWrap: 'Clamp' } };
-}
-
 export const createAnimationClip = (start: number, duration = 0.5, clipPath = ''): TimelineAnimationClipData => ({
   clip: toCanonicalAssetPath(clipPath), start: clampTime(start), duration: clampTime(duration, 0),
   clipIn: 0, speed: 1, weight: 1, blend: 'Override', wrap: 'Clamp', envelope: ensureEnvelope(null),
@@ -405,11 +394,7 @@ export function partitionCompatibleNodes(
   return { compatible, others };
 }
 
-export function createTrack(kind: TrackKind, opts?: { name?: string; property?: string; valueType?: KnownValueType }): TimelineTrackData {
-  if (kind === 'property') {
-    const property = opts?.property ?? 'property';
-    return { kind: 'property', name: opts?.name || property, muted: false, property, clips: { type: opts?.valueType ?? 'float', items: [] } } satisfies TimelinePropertyTrackData;
-  }
+export function createTrack(kind: TrackKind, opts?: { name?: string }): TimelineTrackData {
   if (kind === 'animation') {
     return { kind: 'animation', name: opts?.name || 'Animation', muted: false, layer: 1, blend: 'Override', mask: null, fadeIn: 0.1, fadeOut: 0.1, ease: 'Linear', transition: 'CrossFade', clips: [] } satisfies TimelineAnimationTrackData;
   }
@@ -421,8 +406,7 @@ export function computeTimelineDuration(doc: TimelineData): number {
   let maxEnd = typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration > 0 ? doc.duration : 1;
   for (const slot of doc.slots ?? []) {
     for (const tr of slot.tracks ?? []) {
-      if (tr.kind === 'property') for (const c of tr.clips?.items ?? []) maxEnd = Math.max(maxEnd, (c.start || 0) + Math.max(0.05, c.duration || 0));
-      else if (tr.kind === 'animation') for (const c of tr.clips ?? []) maxEnd = Math.max(maxEnd, (c.start || 0) + Math.max(0.25, c.duration || 0.5));
+      if (tr.kind === 'animation') for (const c of tr.clips ?? []) maxEnd = Math.max(maxEnd, (c.start || 0) + Math.max(0.25, c.duration || 0.5));
       else if (tr.kind === 'event') for (const e of tr.events ?? []) maxEnd = Math.max(maxEnd, e.t || 0);
       else for (const w of tr.windows ?? []) maxEnd = Math.max(maxEnd, w.end || 0);
     }

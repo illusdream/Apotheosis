@@ -297,15 +297,6 @@
   user-select: none;
 }
 
-.tl-action-prop {
-  background: #3F51B5;
-  border-color: #303F9F;
-}
-.tl-action-prop.additive {
-  background: #0288D1;
-  border-color: #0277BD;
-}
-
 .tl-action-anim {
   background: #009688;
   border-color: #00796B;

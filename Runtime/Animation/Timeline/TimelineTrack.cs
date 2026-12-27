@@ -1,10 +1,6 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using Apotheosis.Runtime.Animation.Blending;
-using Apotheosis.Runtime.Foundation.Binding;
-using Apotheosis.Runtime.Foundation.Mathematics;
-using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Animation.Timeline
 {
@@ -23,11 +19,10 @@ namespace Apotheosis.Runtime.Animation.Timeline
 
     internal interface ITimelineTrackRuntime { }
 
-    internal interface ITimelinePropertyRuntime : ITimelineTrackRuntime
+    internal interface ITimelineSampledRuntime : ITimelineTrackRuntime
     {
-        void CaptureInitial();
         void Evaluate(float time);
-        void RestoreInitial();
+        void Reset();
     }
 
     internal interface ITimelineEventRuntime : ITimelineTrackRuntime
@@ -103,31 +98,5 @@ namespace Apotheosis.Runtime.Animation.Timeline
         public EventTrack<TTarget> AddEventTrack(string name = "Events") => AddTrack(new EventTrack<TTarget>(name));
         /// <summary>添加持续窗口轨道。</summary>
         public WindowTrack<TTarget> AddWindowTrack(string name = "Windows") => AddTrack(new WindowTrack<TTarget>(name));
-
-        /// <summary>添加使用指定累加器混合片段的属性轨道。</summary>
-        public PropertyTrack<TTarget, TValue, TAccumulator> AddPropertyTrack<TValue, TAccumulator>(IValueWriter<TTarget, TValue> writer, string? name = null)
-            where TAccumulator : struct, IValueAccumulator<TValue> => AddTrack(new PropertyTrack<TTarget, TValue, TAccumulator>(writer, name));
-
-        /// <summary>添加浮点数属性轨道。</summary>
-        public PropertyTrack<TTarget, float, FloatAccumulator> AddFloatTrack(IValueWriter<TTarget, float> writer, string? name = null) => AddPropertyTrack<float, FloatAccumulator>(writer, name);
-        /// <summary>添加角度属性轨道。</summary>
-        public PropertyTrack<TTarget, Angle, AngleAccumulator> AddAngleTrack(IValueWriter<TTarget, Angle> writer, string? name = null) => AddPropertyTrack<Angle, AngleAccumulator>(writer, name);
-        /// <summary>添加二维向量属性轨道。</summary>
-        public PropertyTrack<TTarget, Vector2, Vector2Accumulator> AddVector2Track(IValueWriter<TTarget, Vector2> writer, string? name = null)
-            => AddPropertyTrack<Vector2, Vector2Accumulator>(writer, name);
-        /// <summary>添加三维向量属性轨道。</summary>
-        public PropertyTrack<TTarget, Vector3, Vector3Accumulator> AddVector3Track(IValueWriter<TTarget, Vector3> writer, string? name = null)
-            => AddPropertyTrack<Vector3, Vector3Accumulator>(writer, name);
-        /// <summary>添加四维向量属性轨道。</summary>
-        public PropertyTrack<TTarget, Vector4, Vector4Accumulator> AddVector4Track(IValueWriter<TTarget, Vector4> writer, string? name = null)
-            => AddPropertyTrack<Vector4, Vector4Accumulator>(writer, name);
-        /// <summary>添加四元数旋转属性轨道。</summary>
-        public PropertyTrack<TTarget, Quaternion, QuaternionAccumulator> AddQuaternionTrack(IValueWriter<TTarget, Quaternion> writer, string? name = null)
-            => AddPropertyTrack<Quaternion, QuaternionAccumulator>(writer, name);
-        /// <summary>添加颜色属性轨道。</summary>
-        public PropertyTrack<TTarget, Color, ColorAccumulator> AddColorTrack(IValueWriter<TTarget, Color> writer, string? name = null) => AddPropertyTrack<Color, ColorAccumulator>(writer, name);
-        /// <summary>添加离散值属性轨道。</summary>
-        public PropertyTrack<TTarget, TValue, DiscreteAccumulator<TValue>> AddDiscreteTrack<TValue>(IValueWriter<TTarget, TValue> writer, string? name = null)
-            => AddPropertyTrack<TValue, DiscreteAccumulator<TValue>>(writer, name);
     }
 }

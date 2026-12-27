@@ -215,7 +215,7 @@ namespace Apotheosis.Runtime.Animation.Timeline
 
         internal override ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback) => new Runtime(this, (AnimationRuntime)target);
 
-        private sealed class Runtime(TimelineAnimationTrack track, AnimationRuntime target) : ITimelinePropertyRuntime
+        private sealed class Runtime(TimelineAnimationTrack track, AnimationRuntime target) : ITimelineSampledRuntime
         {
             private readonly TimelineAnimationInput _input = new(track._clips);
             private AnimationState? _state;
@@ -223,8 +223,6 @@ namespace Apotheosis.Runtime.Animation.Timeline
             private AnimationLayer? _savedLayer;
             private ClipBlendMode _savedBlendMode;
             private AnimationMask? _savedMask;
-
-            public void CaptureInitial() { }
 
             public void Evaluate(float time)
             {
@@ -271,7 +269,7 @@ namespace Apotheosis.Runtime.Animation.Timeline
                 _active = true;
             }
 
-            public void RestoreInitial()
+            public void Reset()
             {
                 _active = false;
                 ReleaseState(stop: true);

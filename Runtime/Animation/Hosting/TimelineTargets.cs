@@ -4,8 +4,6 @@ using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Actors.Items;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
-using Apotheosis.Runtime.Rendering.Instances;
-using Apotheosis.Runtime.Rendering.PostProcess;
 using Terraria;
 
 namespace Apotheosis.Runtime.Animation.Hosting
@@ -21,13 +19,12 @@ namespace Apotheosis.Runtime.Animation.Hosting
             ["player_rig"] = (typeof(VanillaPlayerRig), "Player"),
             ["item"] = (typeof(TimelineDrivenActor), "Item"),
             ["item_anim"] = (typeof(AnimationRuntime), "Item"),
-            ["item_sprite"] = (typeof(SpriteRenderInstance), "Item"),
             ["npc"] = (typeof(NPC), "Entity"),
             ["projectile"] = (typeof(Projectile), "Entity"),
-            ["bloom"] = (typeof(BloomSettings), "PostProcess"),
-            ["distortion"] = (typeof(DistortionSettings), "PostProcess"),
-            ["color_adjustments"] = (typeof(ColorAdjustmentsSettings), "PostProcess"),
-            ["split_toning"] = (typeof(SplitToningSettings), "PostProcess"),
+            ["bloom"] = (typeof(AnimationRuntime), "PostProcess"),
+            ["distortion"] = (typeof(AnimationRuntime), "PostProcess"),
+            ["color_adjustments"] = (typeof(AnimationRuntime), "PostProcess"),
+            ["split_toning"] = (typeof(AnimationRuntime), "PostProcess"),
         };
 
         /// <summary>按目标类型键与实例索引格式化标准槽位标识。</summary>

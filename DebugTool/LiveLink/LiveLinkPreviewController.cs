@@ -84,9 +84,15 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>最近一次预览异常摘要。</summary>
         public string? LastError { get; private set; }
 
-        /// <summary>判断当前活跃的时间轴预览是否正在驱动指定目标标识。</summary>
+        /// <summary>判断当前活跃的动画或时间轴预览是否正在驱动指定目标标识。</summary>
         public bool IsDrivingTarget(string targetId)
-            => !string.IsNullOrWhiteSpace(targetId) && ActiveMode == ModeTimeline && _timelineRuntime is not null && _timelineTargetIds.Contains(targetId);
+        {
+            if (string.IsNullOrWhiteSpace(targetId))
+                return false;
+            if (ActiveMode == ModeAnim)
+                return string.Equals(ActiveTargetId, targetId, StringComparison.Ordinal);
+            return ActiveMode == ModeTimeline && _timelineRuntime is not null && _timelineTargetIds.Contains(targetId);
+        }
 
         /// <summary>在指定动画运行时的高优先级预览层上启动实时 <c>.anim</c> 预览。</summary>
         public void StartAnimPreview(string targetId, AnimationRuntime runtime, string animJson, float time, bool playing,

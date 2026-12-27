@@ -91,6 +91,18 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>内置后处理分离色调配置目标标识。</summary>
         public const string PostProcessSplitToningId = "postprocess:split_toning";
 
+        /// <summary>内置后处理 Bloom 动画运行时目标标识。</summary>
+        public const string PostProcessBloomAnimId = "postprocess:bloom_anim";
+
+        /// <summary>内置后处理扭曲动画运行时目标标识。</summary>
+        public const string PostProcessDistortionAnimId = "postprocess:distortion_anim";
+
+        /// <summary>内置后处理颜色调整动画运行时目标标识。</summary>
+        public const string PostProcessColorAdjustmentsAnimId = "postprocess:color_adjustments_anim";
+
+        /// <summary>内置后处理分离色调动画运行时目标标识。</summary>
+        public const string PostProcessSplitToningAnimId = "postprocess:split_toning_anim";
+
         /// <summary>内置本地玩家骨架适配器目标标识。</summary>
         public const string PlayerRigId = "player:rig";
 
@@ -110,6 +122,12 @@ namespace Apotheosis.DebugTool.LiveLink
         private static readonly LiveLinkTargetEntry PostProcessDistortionEntry = CreateBuiltInEntry<DistortionSettings>(PostProcessDistortionId, "后处理 / Distortion", KindBuiltIn);
         private static readonly LiveLinkTargetEntry PostProcessColorAdjustmentsEntry = CreateBuiltInEntry<ColorAdjustmentsSettings>(PostProcessColorAdjustmentsId, "后处理 / ColorAdjustments", KindBuiltIn);
         private static readonly LiveLinkTargetEntry PostProcessSplitToningEntry = CreateBuiltInEntry<SplitToningSettings>(PostProcessSplitToningId, "后处理 / SplitToning", KindBuiltIn);
+        private static readonly LiveLinkTargetEntry PostProcessBloomAnimEntry = CreateBuiltInEntry<AnimationRuntime>(PostProcessBloomAnimId, "后处理 / Bloom (Anim)", KindAnimationRuntime);
+        private static readonly LiveLinkTargetEntry PostProcessDistortionAnimEntry = CreateBuiltInEntry<AnimationRuntime>(PostProcessDistortionAnimId, "后处理 / Distortion (Anim)", KindAnimationRuntime);
+        private static readonly LiveLinkTargetEntry PostProcessColorAdjustmentsAnimEntry =
+            CreateBuiltInEntry<AnimationRuntime>(PostProcessColorAdjustmentsAnimId, "后处理 / ColorAdjustments (Anim)", KindAnimationRuntime);
+        private static readonly LiveLinkTargetEntry PostProcessSplitToningAnimEntry =
+            CreateBuiltInEntry<AnimationRuntime>(PostProcessSplitToningAnimId, "后处理 / SplitToning (Anim)", KindAnimationRuntime);
         private static readonly LiveLinkTargetEntry PlayerRigEntry = CreateBuiltInEntry<VanillaPlayerRig>(PlayerRigId, "本地玩家 / VanillaPlayerRig", KindBuiltIn);
         private static readonly LiveLinkTargetEntry PlayerAnimEntry = CreateBuiltInEntry<AnimationRuntime>(PlayerAnimId, "本地玩家 / AnimationRuntime", KindAnimationRuntime);
 
@@ -168,6 +186,10 @@ namespace Apotheosis.DebugTool.LiveLink
             destination.Add(PostProcessDistortionEntry);
             destination.Add(PostProcessColorAdjustmentsEntry);
             destination.Add(PostProcessSplitToningEntry);
+            destination.Add(PostProcessBloomAnimEntry);
+            destination.Add(PostProcessDistortionAnimEntry);
+            destination.Add(PostProcessColorAdjustmentsAnimEntry);
+            destination.Add(PostProcessSplitToningAnimEntry);
 
             // 枚举阶段仅检测玩家是否处于世界内，不触发 PlayerAnimationModPlayer 的懒初始化。
             if (TryGetActiveLocalPlayer() is not null)
@@ -224,6 +246,18 @@ namespace Apotheosis.DebugTool.LiveLink
                 case PostProcessSplitToningId:
                     resolution = new LiveLinkTargetResolution(PostProcessSplitToningEntry, RenderManager.PostProcess.SplitToning);
                     return true;
+                case PostProcessBloomAnimId:
+                    resolution = new LiveLinkTargetResolution(PostProcessBloomAnimEntry, RenderManager.PostProcess.BloomAnimation);
+                    return true;
+                case PostProcessDistortionAnimId:
+                    resolution = new LiveLinkTargetResolution(PostProcessDistortionAnimEntry, RenderManager.PostProcess.DistortionAnimation);
+                    return true;
+                case PostProcessColorAdjustmentsAnimId:
+                    resolution = new LiveLinkTargetResolution(PostProcessColorAdjustmentsAnimEntry, RenderManager.PostProcess.ColorAdjustmentsAnimation);
+                    return true;
+                case PostProcessSplitToningAnimId:
+                    resolution = new LiveLinkTargetResolution(PostProcessSplitToningAnimEntry, RenderManager.PostProcess.SplitToningAnimation);
+                    return true;
                 case PlayerRigId:
                     if (TryGetPlayerAnimationHost(out PlayerAnimationModPlayer? rigHost))
                     {
@@ -258,6 +292,20 @@ namespace Apotheosis.DebugTool.LiveLink
 
         /// <summary>按目标标识解析活体对象实例，不存在或已回收时返回 <see langword="null"/>。</summary>
         public static LiveLinkTargetResolution? Resolve(string id) => TryResolve(id, out LiveLinkTargetResolution? resolution) ? resolution : null;
+
+        /// <summary>尝试将后处理属性目标标识映射到其对应的动画运行时目标标识。</summary>
+        public static bool TryGetPostProcessAnimTargetId(string targetId, [NotNullWhen(true)] out string? animTargetId)
+        {
+            animTargetId = targetId switch
+            {
+                PostProcessBloomId => PostProcessBloomAnimId,
+                PostProcessDistortionId => PostProcessDistortionAnimId,
+                PostProcessColorAdjustmentsId => PostProcessColorAdjustmentsAnimId,
+                PostProcessSplitToningId => PostProcessSplitToningAnimId,
+                _ => null,
+            };
+            return animTargetId is not null;
+        }
 
         /// <summary>在兼容无头测试的前提下判断当前是否处于已加载游戏世界中。</summary>
         public static bool IsInWorld() => TryGetActiveLocalPlayer() is not null;

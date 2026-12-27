@@ -162,6 +162,20 @@ namespace Apotheosis.Runtime.Rendering
             return Main.gameMenu ? PostProcess.ShouldCaptureInMenu() : PostProcess.ShouldCaptureScreenTarget();
         }
 
+        public override void PostUpdateEverything()
+        {
+            if (Main.dedServ || IsUnloading)
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (IsUnloading)
+                    return;
+
+                PostProcess.StepAnimations(1f / 60f);
+            }
+        }
+
         public override void PostDrawTiles()
         {
             FlushTimingSafe(RenderTiming.AfterTiles);
@@ -183,6 +197,9 @@ namespace Apotheosis.Runtime.Rendering
                 {
                     if (!_unloading)
                     {
+                        PostProcess.ResetAnimations();
+                        PostProcess.ResetAllSettings();
+                        PostProcess.CaptureAnimationBaseValues();
                         Instances.Clear();
                         PlayerLayers.Clear();
                         LightMap.ResetWorldState();
@@ -235,6 +252,8 @@ namespace Apotheosis.Runtime.Rendering
 #endif
 
                 // 按依赖严格逆序卸载各渲染子模块（所有 GPU Buffer/RT 均安全派发到主线程释放）
+                PostProcess.ResetAnimations();
+                PostProcess.ResetAllSettings();
                 PostProcess.Unload();
                 Sigil.Unload();
                 Instances.Unload();

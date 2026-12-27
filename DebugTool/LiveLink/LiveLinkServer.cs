@@ -12,6 +12,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Rendering;
+using Apotheosis.Runtime.Rendering.PostProcess;
 
 namespace Apotheosis.DebugTool.LiveLink
 {
@@ -150,18 +152,10 @@ namespace Apotheosis.DebugTool.LiveLink
             Interlocked.Exchange(ref _worldUnloadPending, 1);
         }
 
-        /// <summary>在游戏主线程立即还原全部属性基线并停止活跃预览。</summary>
-        public void CleanupSessionOnMainThread()
+        /// <summary>在游戏主线程停止活跃预览并还原全部属性基线；切离世界时可丢弃已重置的后处理旧快照。</summary>
+        public void CleanupSessionOnMainThread(bool discardPostProcessSnapshots = false)
         {
-            try
-            {
-                Snapshot.RestoreAll();
-            }
-            catch (Exception ex)
-            {
-                Volatile.Write(ref _lastError, $"Snapshot restore failed: {ex.Message}");
-            }
-
+            // 必须先停止预览释放动画驱动，再还原属性基线，防止停预览求值把旧基值覆写回刚还原的属性。
             try
             {
                 Preview.StopPreview();
@@ -170,6 +164,27 @@ namespace Apotheosis.DebugTool.LiveLink
             {
                 Volatile.Write(ref _lastError, $"StopPreview cleanup failed: {ex.Message}");
             }
+
+            if (discardPostProcessSnapshots)
+                DiscardPostProcessSnapshots();
+
+            try
+            {
+                RestoreAllAndSyncPostProcess();
+            }
+            catch (Exception ex)
+            {
+                Volatile.Write(ref _lastError, $"Snapshot restore failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>在游戏主线程先停止活跃预览再还原全部已覆写属性并同步后处理动画基值。</summary>
+        public int RestoreAllPropertiesOnMainThread()
+        {
+            if (Preview.IsPreviewing)
+                Preview.StopPreview();
+
+            return RestoreAllAndSyncPostProcess();
         }
 
         /// <summary>在游戏主线程每帧排空队列请求、执行断连/退世界清理并推进活跃预览。</summary>
@@ -179,7 +194,7 @@ namespace Apotheosis.DebugTool.LiveLink
                 return;
 
             if (Interlocked.Exchange(ref _worldUnloadPending, 0) != 0)
-                CleanupSessionOnMainThread();
+                CleanupSessionOnMainThread(discardPostProcessSnapshots: true);
 
             int processed = 0;
             while (processed < MaxRequestsPerFrame && _pendingQueue.TryDequeue(out QueueItem? item))
@@ -469,11 +484,14 @@ namespace Apotheosis.DebugTool.LiveLink
             if (!root.TryGetProperty("values", out JsonElement valuesElem) || valuesElem.ValueKind != JsonValueKind.Object)
                 return BuildErrorResponse(idRawJson, "Missing object 'values' property.");
 
-            // 若当前时间轴预览正在驱动同一目标，先停止预览归位至真初始态，再捕获基线并写入。
-            if (Preview.IsDrivingTarget(targetId))
+            // 若当前预览正在驱动同一目标或其对应后处理动画运行时，先停止预览归位至真初始态，再捕获基线并写入。
+            if (IsPreviewDrivingOrAliased(targetId))
                 Preview.StopPreview();
 
             LiveLinkPropertyBridge.ApplyProperties(targetId, resolved.Target, valuesElem, Snapshot, out int applied, out List<string>? errors);
+            if (applied > 0)
+                SyncPostProcessAnimationBaseValues(targetId);
+
             return BuildOkResponse(idRawJson, writer =>
             {
                 writer.WriteString("target", targetId);
@@ -495,7 +513,7 @@ namespace Apotheosis.DebugTool.LiveLink
             int restored;
             if (!root.TryGetProperty("target", out JsonElement targetElem) || targetElem.ValueKind == JsonValueKind.Null)
             {
-                restored = Snapshot.RestoreAll();
+                restored = RestoreAllPropertiesOnMainThread();
             }
             else if (targetElem.ValueKind == JsonValueKind.String)
             {
@@ -503,10 +521,12 @@ namespace Apotheosis.DebugTool.LiveLink
                 if (string.IsNullOrWhiteSpace(targetId))
                     return BuildErrorResponse(idRawJson, "Property 'target' must be a non-empty string or null.");
 
-                if (Preview.IsDrivingTarget(targetId))
+                if (IsPreviewDrivingOrAliased(targetId))
                     Preview.StopPreview();
 
                 restored = Snapshot.RestoreTarget(targetId);
+                if (restored > 0)
+                    SyncPostProcessAnimationBaseValues(targetId);
             }
             else
             {
@@ -614,6 +634,66 @@ namespace Apotheosis.DebugTool.LiveLink
 
             Preview.SetPreviewTime(time, playing, speed, loopRangeEnabled, loopStart, loopEnd);
             return BuildPreviewStateResponse(idRawJson);
+        }
+
+        private void DiscardPostProcessSnapshots()
+        {
+            // RenderManager.OnWorldUnload 已将后处理重置为默认态，退世界时丢弃旧快照避免写回陈旧调试值。
+            Snapshot.DiscardTarget(LiveLinkTargets.PostProcessBloomId);
+            Snapshot.DiscardTarget(LiveLinkTargets.PostProcessDistortionId);
+            Snapshot.DiscardTarget(LiveLinkTargets.PostProcessColorAdjustmentsId);
+            Snapshot.DiscardTarget(LiveLinkTargets.PostProcessSplitToningId);
+        }
+
+        private int RestoreAllAndSyncPostProcess()
+        {
+            bool hadBloom = Snapshot.HasTarget(LiveLinkTargets.PostProcessBloomId);
+            bool hadDistortion = Snapshot.HasTarget(LiveLinkTargets.PostProcessDistortionId);
+            bool hadColorAdjustments = Snapshot.HasTarget(LiveLinkTargets.PostProcessColorAdjustmentsId);
+            bool hadSplitToning = Snapshot.HasTarget(LiveLinkTargets.PostProcessSplitToningId);
+
+            int restored = Snapshot.RestoreAll();
+            if (hadBloom)
+                SyncPostProcessAnimationBaseValues(LiveLinkTargets.PostProcessBloomId);
+            if (hadDistortion)
+                SyncPostProcessAnimationBaseValues(LiveLinkTargets.PostProcessDistortionId);
+            if (hadColorAdjustments)
+                SyncPostProcessAnimationBaseValues(LiveLinkTargets.PostProcessColorAdjustmentsId);
+            if (hadSplitToning)
+                SyncPostProcessAnimationBaseValues(LiveLinkTargets.PostProcessSplitToningId);
+            return restored;
+        }
+
+        private static void SyncPostProcessAnimationBaseValues(string targetId)
+        {
+            PostProcessModule pp = RenderManager.PostProcess;
+            switch (targetId)
+            {
+                case LiveLinkTargets.PostProcessBloomId:
+                    if (pp.BloomAnimation.TryGetBinder(pp.Bloom, out AnimationBinder<BloomSettings>? bloomBinder))
+                        bloomBinder.CaptureBaseValues();
+                    break;
+                case LiveLinkTargets.PostProcessDistortionId:
+                    if (pp.DistortionAnimation.TryGetBinder(pp.Distortion, out AnimationBinder<DistortionSettings>? distortionBinder))
+                        distortionBinder.CaptureBaseValues();
+                    break;
+                case LiveLinkTargets.PostProcessColorAdjustmentsId:
+                    if (pp.ColorAdjustmentsAnimation.TryGetBinder(pp.ColorAdjustments, out AnimationBinder<ColorAdjustmentsSettings>? colorBinder))
+                        colorBinder.CaptureBaseValues();
+                    break;
+                case LiveLinkTargets.PostProcessSplitToningId:
+                    if (pp.SplitToningAnimation.TryGetBinder(pp.SplitToning, out AnimationBinder<SplitToningSettings>? splitBinder))
+                        splitBinder.CaptureBaseValues();
+                    break;
+            }
+        }
+
+        private bool IsPreviewDrivingOrAliased(string targetId)
+        {
+            if (Preview.IsDrivingTarget(targetId))
+                return true;
+
+            return LiveLinkTargets.TryGetPostProcessAnimTargetId(targetId, out string? animTargetId) && Preview.IsDrivingTarget(animTargetId);
         }
 
         private byte[] BuildPreviewStateResponse(string? idRawJson)

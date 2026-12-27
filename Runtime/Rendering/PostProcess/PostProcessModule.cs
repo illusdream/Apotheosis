@@ -2,6 +2,8 @@
 
 using System;
 using System.Threading;
+using Apotheosis.Runtime.Animation;
+using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Rendering.Shaders;
 using Apotheosis.Runtime.Rendering.States;
 using Apotheosis.Runtime.Rendering.Targets;
@@ -44,10 +46,15 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
         private readonly FullscreenQuadRenderer _quad = new();
         private readonly PooledRenderTarget[] _downMips = new PooledRenderTarget[MaxBloomMips];
         private readonly PooledRenderTarget[] _upMips = new PooledRenderTarget[MaxBloomMips - 1];
+        private readonly AnimationRuntime _bloomAnimation = new();
+        private readonly AnimationRuntime _distortionAnimation = new();
+        private readonly AnimationRuntime _colorAdjustmentsAnimation = new();
+        private readonly AnimationRuntime _splitToningAnimation = new();
 
         private RenderTargetHandle _bloomMaskHandle;
         private RenderTargetHandle _distortionMaskHandle;
         private bool _channelsRegistered;
+        private bool _animationsBound;
 
         private bool _hdrProbed;
         private SurfaceFormat _effectiveHdrFormat = SurfaceFormat.HalfVector4;
@@ -67,6 +74,18 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
 
         /// <summary>分离色调（Split Toning）全局配置。</summary>
         public SplitToningSettings SplitToning { get; } = new();
+
+        /// <summary>驱动 Bloom 配置的轻量动画运行时。</summary>
+        public AnimationRuntime BloomAnimation { get { EnsureAnimationsBound(); return _bloomAnimation; } }
+
+        /// <summary>驱动全屏扭曲配置的轻量动画运行时。</summary>
+        public AnimationRuntime DistortionAnimation { get { EnsureAnimationsBound(); return _distortionAnimation; } }
+
+        /// <summary>驱动颜色调整配置的轻量动画运行时。</summary>
+        public AnimationRuntime ColorAdjustmentsAnimation { get { EnsureAnimationsBound(); return _colorAdjustmentsAnimation; } }
+
+        /// <summary>驱动分离色调配置的轻量动画运行时。</summary>
+        public AnimationRuntime SplitToningAnimation { get { EnsureAnimationsBound(); return _splitToningAnimation; } }
 
         /// <summary>当前 GPU 是否支持有符号浮点扭曲通道。</summary>
         public bool IsDistortionSupported => Volatile.Read(ref _distortionSupported);
@@ -113,6 +132,73 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
             SplitToning.Reset();
         }
 
+        /// <summary>推进全部后处理动画运行时并将结果写回对应配置。</summary>
+        public void StepAnimations(float dt)
+        {
+            if (!Volatile.Read(ref _animationsBound))
+                return;
+
+            _bloomAnimation.Step(dt);
+            _distortionAnimation.Step(dt);
+            _colorAdjustmentsAnimation.Step(dt);
+            _splitToningAnimation.Step(dt);
+        }
+
+        /// <summary>停止并清空全部后处理动画运行时的活跃状态、全局遮罩与后处理器。</summary>
+        public void ResetAnimations()
+        {
+            ResetAnimation(_bloomAnimation);
+            ResetAnimation(_distortionAnimation);
+            ResetAnimation(_colorAdjustmentsAnimation);
+            ResetAnimation(_splitToningAnimation);
+        }
+
+        /// <summary>刷新全部已绑定后处理动画运行时的基值快照。</summary>
+        public void CaptureAnimationBaseValues()
+        {
+            if (!Volatile.Read(ref _animationsBound))
+                return;
+
+            if (_bloomAnimation.TryGetBinder(Bloom, out AnimationBinder<BloomSettings>? bloomBinder))
+                bloomBinder.CaptureBaseValues();
+            if (_distortionAnimation.TryGetBinder(Distortion, out AnimationBinder<DistortionSettings>? distortionBinder))
+                distortionBinder.CaptureBaseValues();
+            if (_colorAdjustmentsAnimation.TryGetBinder(ColorAdjustments, out AnimationBinder<ColorAdjustmentsSettings>? colorBinder))
+                colorBinder.CaptureBaseValues();
+            if (_splitToningAnimation.TryGetBinder(SplitToning, out AnimationBinder<SplitToningSettings>? splitBinder))
+                splitBinder.CaptureBaseValues();
+        }
+
+        private void ResetAnimation(AnimationRuntime runtime)
+        {
+            runtime.Mixer.GlobalMask = null;
+            runtime.Mixer.Modifiers.Clear();
+            if (Volatile.Read(ref _animationsBound))
+                runtime.Stop(restoreInitial: true);
+            else
+                runtime.Mixer.Stop();
+        }
+
+        private void EnsureAnimationsBound()
+        {
+            if (Volatile.Read(ref _animationsBound))
+                return;
+
+            lock (_lock)
+            {
+                if (_animationsBound)
+                    return;
+
+                // PostProcessModule 静态实例可能早于 Mod.Load 构造，绑定前确保属性注册表已就绪。
+                ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
+                _bloomAnimation.AddTarget(Bloom).BindAllFromRegistry();
+                _distortionAnimation.AddTarget(Distortion).BindAllFromRegistry();
+                _colorAdjustmentsAnimation.AddTarget(ColorAdjustments).BindAllFromRegistry();
+                _splitToningAnimation.AddTarget(SplitToning).BindAllFromRegistry();
+                Volatile.Write(ref _animationsBound, true);
+            }
+        }
+
         // ==================== 内部管线协作 ====================
 
         internal bool ShouldCaptureScreenTarget()
@@ -147,7 +233,10 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
                 _lastStats = new PostProcessStats(false, false, false, false, false, 0, 0, SurfaceFormat.HalfVector4);
             }
 
+            ResetAnimations();
             ResetAllSettings();
+            EnsureAnimationsBound();
+            CaptureAnimationBaseValues();
             _quad.ResetForLoad();
         }
 

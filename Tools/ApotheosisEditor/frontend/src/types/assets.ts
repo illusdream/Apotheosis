@@ -31,14 +31,6 @@ export interface AnimationClipData { version?: number; name: string; wrap: WrapM
 
 // .timeline (Runtime/Animation/Serialization/TimelineData.cs & Tracks/*.cs)
 export interface BlendEnvelopeData { easeIn: number; easeOut: number; easeInType: EaseType; easeOutType: EaseType; }
-export interface PropertyClipData<T = unknown> {
-  start: number; duration: number; clipIn: number; speed: number; weight: number;
-  blend: ClipBlendMode; envelope: BlendEnvelopeData; curve: AnimationCurveData<T>;
-}
-export interface TimelinePropertyClipListData<T = unknown> { type: KnownValueType; items: PropertyClipData<T>[]; }
-export interface TimelinePropertyTrackData {
-  kind: 'property'; name: string; muted: boolean; property: string; clips: TimelinePropertyClipListData | null;
-}
 export interface TimelineEventNodeData { $type?: string; type?: string; t: number; [key: string]: unknown; }
 export interface TimelineEventTrackData { kind: 'event'; name: string; muted: boolean; events: TimelineEventNodeData[]; }
 export interface TimelineWindowNodeData { $type?: string; type?: string; start: number; end: number; [key: string]: unknown; }
@@ -53,7 +45,7 @@ export interface TimelineAnimationTrackData {
   clips: TimelineAnimationClipData[];
 }
 export type TimelineTrackData =
-  | TimelinePropertyTrackData | TimelineEventTrackData | TimelineWindowTrackData | TimelineAnimationTrackData;
+  | TimelineEventTrackData | TimelineWindowTrackData | TimelineAnimationTrackData;
 export interface TimelineSlotData { slotId: string; targetType: string; tracks: TimelineTrackData[]; }
 export interface TimelineData { version?: number; name: string; duration: number; wrap: WrapMode; slots: TimelineSlotData[]; }
 

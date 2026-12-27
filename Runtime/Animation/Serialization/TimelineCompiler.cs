@@ -5,41 +5,23 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using Apotheosis.Runtime.Animation.Timeline;
-using Apotheosis.Runtime.Foundation.Binding;
 
 namespace Apotheosis.Runtime.Animation.Serialization
 {
-    /// <summary>向多态轨道自编译过程提供槽位上下文、属性绑定解析与外部资产解析能力。</summary>
+    /// <summary>向多态轨道自编译过程提供槽位上下文与外部资产解析能力。</summary>
     public readonly struct TimelineCompileContext
     {
         private readonly string _slotId;
-        private readonly Dictionary<string, IPropertyBinding>? _customBindings;
         private readonly Dictionary<Type, Delegate>? _assetResolvers;
 
-        internal TimelineCompileContext(string slotId, Dictionary<string, IPropertyBinding>? customBindings, Dictionary<Type, Delegate>? assetResolvers)
+        internal TimelineCompileContext(string slotId, Dictionary<Type, Delegate>? assetResolvers)
         {
             _slotId = slotId;
-            _customBindings = customBindings;
             _assetResolvers = assetResolvers;
         }
 
         /// <summary>当前正在编译的槽位唯一标识。</summary>
         public string SlotId => _slotId ?? string.Empty;
-
-        /// <summary>解析指定槽位目标的属性绑定，优先查询自定义覆盖绑定，再回退到全局绑定注册表。</summary>
-        public bool TryResolveBinding<TTarget>(string propertyId, [NotNullWhen(true)] out IPropertyBinding? binding) where TTarget : class
-        {
-            if (string.IsNullOrWhiteSpace(propertyId))
-            {
-                binding = null;
-                return false;
-            }
-
-            if (_customBindings is not null && _customBindings.TryGetValue(propertyId, out binding))
-                return true;
-
-            return PropertyBindingRegistry.TryGetBinding(typeof(TTarget), propertyId, out binding);
-        }
 
         /// <summary>按类型与路径解析外部资产，未注册解析器或未找到资产时返回 <see langword="false"/>。</summary>
         public bool TryResolveAsset<TAsset>(string assetPath, [NotNullWhen(true)] out TAsset? asset) where TAsset : class
@@ -89,32 +71,14 @@ namespace Apotheosis.Runtime.Animation.Serialization
         /// <summary>检查指定槽位标识是否已注册绑定。</summary>
         public bool HasSlot(string slotId) => !string.IsNullOrEmpty(slotId) && _binders.ContainsKey(slotId);
 
-        /// <summary>注册指定槽位的目标类型与可选动态属性绑定覆盖。</summary>
-        public TimelineCompiler BindSlot<TTarget>(string slotId, IReadOnlyList<IPropertyBinding>? customBindings = null) where TTarget : class
+        /// <summary>注册指定槽位的目标类型。</summary>
+        public TimelineCompiler BindSlot<TTarget>(string slotId) where TTarget : class
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(slotId);
             if (_binders.ContainsKey(slotId))
                 throw new ArgumentException($"Slot '{slotId}' is already bound.", nameof(slotId));
 
-            Dictionary<string, IPropertyBinding>? customMap = null;
-            if (customBindings is not null)
-            {
-                customMap = new Dictionary<string, IPropertyBinding>(customBindings.Count, StringComparer.Ordinal);
-                for (int i = 0; i < customBindings.Count; i++)
-                {
-                    IPropertyBinding entry = customBindings[i]
-                        ?? throw new ArgumentException($"Custom binding at index {i} for slot '{slotId}' cannot be null.", nameof(customBindings));
-                    if (!entry.TargetType.IsAssignableFrom(typeof(TTarget)))
-                    {
-                        throw new ArgumentException(
-                            $"Custom binding '{entry.PropertyId}' targets '{entry.TargetType.FullName}', incompatible with '{typeof(TTarget).FullName}'.",
-                            nameof(customBindings));
-                    }
-                    customMap[entry.PropertyId] = entry;
-                }
-            }
-
-            _binders.Add(slotId, new SlotBinder<TTarget>(customMap));
+            _binders.Add(slotId, SlotBinder<TTarget>.Instance);
             return this;
         }
 
@@ -165,15 +129,17 @@ namespace Apotheosis.Runtime.Animation.Serialization
             void BuildSlot(TimelineAsset asset, TimelineSlotData slotData, Dictionary<Type, Delegate> assetResolvers);
         }
 
-        private sealed class SlotBinder<TTarget>(Dictionary<string, IPropertyBinding>? customBindings) : ISlotBinder where TTarget : class
+        private sealed class SlotBinder<TTarget> : ISlotBinder where TTarget : class
         {
+            public static readonly SlotBinder<TTarget> Instance = new();
+
             public void BuildSlot(TimelineAsset asset, TimelineSlotData slotData, Dictionary<Type, Delegate> assetResolvers)
             {
                 if (slotData.Tracks is null)
                     throw new InvalidDataException($"Slot '{slotData.SlotId}' has null Tracks collection.");
 
                 ObjectTrack<TTarget> objectTrack = asset.AddObjectTrack<TTarget>(slotData.SlotId);
-                TimelineCompileContext context = new(slotData.SlotId, customBindings, assetResolvers);
+                TimelineCompileContext context = new(slotData.SlotId, assetResolvers);
                 for (int i = 0; i < slotData.Tracks.Count; i++)
                 {
                     TimelineTrackData? trackData = slotData.Tracks[i];

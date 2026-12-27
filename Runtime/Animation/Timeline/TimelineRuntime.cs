@@ -5,19 +5,17 @@ using Apotheosis.Runtime.Animation.Curves;
 
 namespace Apotheosis.Runtime.Animation.Timeline
 {
-    /// <summary>管理已组装蓝图的对象绑定、播放进度和属性初值。</summary>
+    /// <summary>管理已组装蓝图的对象绑定、播放进度和轨道运行态。</summary>
     public sealed class TimelineRuntime(TimelineAsset asset)
     {
         // 蓝图组装完成后再创建实例。目标和运行态轨道组共用槽位索引，换绑时只替换一组。
         private readonly object?[] _targets = new object?[asset.Slots.Count];
         private readonly ITimelineTrackRuntime[]?[] _bySlot = new ITimelineTrackRuntime[asset.Slots.Count][];
         // 绑定变化时按槽位顺序拍平，逐帧采样无需查找槽位或跳过空组。
-        private readonly List<ITimelinePropertyRuntime> _propertyTracks = new();
+        private readonly List<ITimelineSampledRuntime> _sampledTracks = new();
         private readonly List<ITimelineEventRuntime> _eventTracks = new();
         private readonly List<ITimelineWindowRuntime> _windowTracks = new();
         private readonly float _duration = asset.Duration;
-        // 默认完成后保留初值，避免重播把尾帧当作新基准；仅 Stop 或完成时要求还原才释放。
-        private bool _captured;
         // 用双精度连续累时，避免反复累加折叠后的单精度时间产生漂移或丢失往返方向。
         private double _cursor;
         private bool _includeStart;
@@ -94,13 +92,10 @@ namespace Apotheosis.Runtime.Animation.Timeline
                 }
                 if (!ReferenceEquals(_targets[index], previousTarget) || !ReferenceEquals(_bySlot[index], previous))
                     return null;
-                if (_captured)
+                foreach (ITimelineTrackRuntime old in previous)
                 {
-                    foreach (ITimelineTrackRuntime old in previous)
-                    {
-                        if (old is ITimelinePropertyRuntime property)
-                            property.RestoreInitial();
-                    }
+                    if (old is ITimelineSampledRuntime sampled)
+                        sampled.Reset();
                 }
             }
 
@@ -110,15 +105,11 @@ namespace Apotheosis.Runtime.Animation.Timeline
             {
                 ITimelineTrackRuntime[] group = new ITimelineTrackRuntime[slot.Tracks.Count];
                 for (int i = 0; i < group.Length; i++)
-                {
                     group[i] = slot.Tracks[i].CreateRuntime(target, this);
-                    if (_captured && group[i] is ITimelinePropertyRuntime property)
-                        property.CaptureInitial();
-                }
                 _bySlot[index] = group;
             }
 
-            _propertyTracks.Clear();
+            _sampledTracks.Clear();
             _eventTracks.Clear();
             _windowTracks.Clear();
             foreach (ITimelineTrackRuntime[]? group in _bySlot)
@@ -127,8 +118,8 @@ namespace Apotheosis.Runtime.Animation.Timeline
                     continue;
                 foreach (ITimelineTrackRuntime track in group)
                 {
-                    if (track is ITimelinePropertyRuntime property)
-                        _propertyTracks.Add(property);
+                    if (track is ITimelineSampledRuntime sampled)
+                        _sampledTracks.Add(sampled);
                     else if (track is ITimelineEventRuntime events)
                         _eventTracks.Add(events);
                     else if (track is ITimelineWindowRuntime windows)
@@ -189,27 +180,26 @@ namespace Apotheosis.Runtime.Animation.Timeline
                 State = TimelinePlayState.Playing;
         }
 
-        /// <summary>停止播放并重置进度，默认还原属性初值。</summary>
+        /// <summary>停止播放并重置进度，默认释放活跃的采样轨道状态。</summary>
         public void Stop(bool restoreInitial = true)
         {
             PlaybackVersion++;
             if (!ExitWindows(Time, ++_lifecycleVersion))
                 return;
-            ReleaseCapture(restoreInitial);
+            ResetSampledTracks(restoreInitial);
             _includeStart = false;
             State = TimelinePlayState.Stopped;
             _cursor = 0d;
             Time = 0f;
         }
 
-        private void ReleaseCapture(bool restoreInitial)
+        private void ResetSampledTracks(bool restoreInitial)
         {
-            if (restoreInitial && _captured)
-            {
-                foreach (ITimelinePropertyRuntime track in _propertyTracks)
-                    track.RestoreInitial();
-            }
-            _captured = false;
+            if (!restoreInitial)
+                return;
+
+            foreach (ITimelineSampledRuntime track in _sampledTracks)
+                track.Reset();
         }
 
         /// <summary>按时间增量推进播放、采样轨道并处理自然完成。</summary>
@@ -236,7 +226,7 @@ namespace Apotheosis.Runtime.Animation.Timeline
                 if (!ExitWindows(Time, _lifecycleVersion))
                     return;
                 if (RestoreOnComplete)
-                    ReleaseCapture(restoreInitial: true);
+                    ResetSampledTracks(restoreInitial: true);
                 State = TimelinePlayState.Completed;
                 OnCompleted?.Invoke(this);
             }
@@ -373,15 +363,7 @@ namespace Apotheosis.Runtime.Animation.Timeline
 
         private void SampleTracks()
         {
-            if (!_captured)
-            {
-                // 所有轨道先读完初值，避免前一条轨道写入后影响后续捕获。
-                foreach (ITimelinePropertyRuntime track in _propertyTracks)
-                    track.CaptureInitial();
-                _captured = true;
-            }
-
-            foreach (ITimelinePropertyRuntime track in _propertyTracks)
+            foreach (ITimelineSampledRuntime track in _sampledTracks)
                 track.Evaluate(Time);
         }
     }

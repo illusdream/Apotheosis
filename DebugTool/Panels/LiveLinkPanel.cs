@@ -67,7 +67,7 @@ namespace Apotheosis.DebugTool.Panels
 
             ImGui.Spacing();
             if (ImGui.Button("还原全部属性##ll_restore_all"))
-                snapshot.RestoreAll();
+                server.RestoreAllPropertiesOnMainThread();
 
             ImGui.SameLine(0f, 8f);
             if (ImGui.Button("停止实时预览##ll_stop_preview"))

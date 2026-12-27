@@ -1,8 +1,8 @@
 #nullable enable
 
-using Apotheosis.Runtime.Animation.Hosting;
+using Apotheosis.Runtime.Animation;
+using Apotheosis.Runtime.Animation.Rendering;
 using Apotheosis.Runtime.Animation.Skeleton;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Instances;
@@ -19,12 +19,13 @@ using Terraria.ModLoader;
 namespace Apotheosis.Runtime.Actors.Items
 {
     /// <summary>基于单骨骨架与持久化精灵实例的极简手持物品 Actor 基类。</summary>
-    [TimelineProvidesSlot(TimelineTargets.ItemSprite)]
     public abstract class SingleSpriteItemActor : TimelineDrivenActor
     {
         // 零分配单令牌精灵挂点覆写：旧窗口晚退出不会冲掉已生效的新精灵挂点。
         private int _spriteSocketOverrideToken;
         private int _nextSpriteSocketToken;
+        private RenderInstanceBindingTarget<SpriteRenderInstance>? _spriteBindingTarget;
+        private AnimationBinder<RenderInstanceBindingTarget<SpriteRenderInstance>>? _spriteBinder;
 
         protected SingleSpriteItemActor(Player player, Item item) : base(player, item) { }
 
@@ -116,18 +117,12 @@ namespace Apotheosis.Runtime.Actors.Items
                         sprite.Pivot = SpritePivot;
                         // 构造阶段尚未进入持有启用态，先隐藏直至 OnEnable 同步挂点后按需显示。
                         sprite.Visible = false;
+                        _spriteBindingTarget = new RenderInstanceBindingTarget<SpriteRenderInstance>(SpriteHandle);
+                        _spriteBinder = ItemAnimation.AddTarget(_spriteBindingTarget);
+                        _spriteBinder.BindAllRenderInstanceProperties();
                     }
                 }
             }
-        }
-
-        protected override void BindTimelineSlots(TimelineRuntime runtime)
-        {
-            base.BindTimelineSlots(runtime);
-
-            // 服务端未创建精灵实例时 SpriteHandle 无效，自动跳过绑定。
-            if (SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
-                runtime.TryBindItemSprite(sprite);
         }
 
         protected internal override void OnEnable()
@@ -143,8 +138,9 @@ namespace Apotheosis.Runtime.Actors.Items
             if (!Main.dedServ && !RenderManager.IsUnloading && SpriteHandle.IsValid && RenderManager.Instances.TryGet(SpriteHandle, out SpriteRenderInstance? sprite))
             {
                 sprite.Target = RenderManager.PlayerLayers.GetTarget(Player, RenderSlot);
-                // 按业务基态设置显隐，确保首帧立即 PlayTimeline 时 PropertyTrack 捕获正确初值。
+                // 按业务基态设置显隐并重捕绑定基值，防止构造阶段的 Visible = false 污染动画还原基准。
                 sprite.Visible = IsSpriteVisible;
+                _spriteBinder?.CaptureBaseValues();
             }
         }
 
@@ -165,10 +161,16 @@ namespace Apotheosis.Runtime.Actors.Items
 
         protected internal override void OnDestroy()
         {
-            // 先停止时间轴并还原属性初值，再释放精灵与挂点节点，杜绝 RestoreInitial 写回已归池对象。
+            // 先停止时间轴并还原属性初值，再失效代理句柄并释放精灵与挂点节点，杜绝写回已归池对象。
             base.OnDestroy();
 
             _spriteSocketOverrideToken = 0;
+            if (_spriteBindingTarget is not null)
+            {
+                _spriteBindingTarget.Handle = RenderInstanceHandle.Invalid;
+                _spriteBindingTarget = null;
+            }
+            _spriteBinder = null;
 
             if (SpriteHandle.IsValid)
             {

@@ -1,13 +1,13 @@
 import { create } from 'zustand';
 import { canonicalDocKey, useEditorStore } from '../../store/editorStore';
 import type {
-  AnimationClipData, KnownValueType, PropertyClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData,
-  TimelineEventNodeData, TimelineHostSchema, TimelinePolymorphicNodeSchema, TimelinePropertyTrackData, TimelineSlotData,
+  AnimationClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData,
+  TimelineEventNodeData, TimelineHostSchema, TimelinePolymorphicNodeSchema, TimelineSlotData,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import { deleteKeyframes } from '../animation/animationEval';
 import {
-  basenameOf, cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createPropertyClip, createWindowNode,
+  basenameOf, cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createWindowNode,
   getNodeTypeId, makeInlineClipKey, normalizeAssetPath, normalizeWrapMode, partitionCompatibleNodes, roundTime, snapTime,
   toCanonicalAssetPath, type TimelineSelection,
 } from './timelineTypes';
@@ -28,7 +28,6 @@ export interface PendingNodeCreateRequest {
 }
 
 export type TimelineClipboardEntry =
-  | { kind: 'propertyClip'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; valueType: KnownValueType; item: PropertyClipData }
   | { kind: 'animationClip'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineAnimationClipData }
   | { kind: 'event'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineEventNodeData }
   | { kind: 'window'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineWindowNodeData };
@@ -154,7 +153,6 @@ function isSelectionValidForDoc(sel: TimelineSelection, doc: TimelineData | null
   const track = slot.tracks?.[sel.trackIdx];
   if (!track) return false;
   if (sel.kind === 'track') return true;
-  if (sel.kind === 'propertyClip') return track.kind === 'property' && sel.itemIdx >= 0 && sel.itemIdx < (track.clips?.items?.length ?? 0);
   if (sel.kind === 'animationClip') return track.kind === 'animation' && sel.itemIdx >= 0 && sel.itemIdx < (track.clips?.length ?? 0);
   if (sel.kind === 'event') return track.kind === 'event' && sel.itemIdx >= 0 && sel.itemIdx < (track.events?.length ?? 0);
   if (sel.kind === 'window') return track.kind === 'window' && sel.itemIdx >= 0 && sel.itemIdx < (track.windows?.length ?? 0);
@@ -183,8 +181,7 @@ function isSelectionValidForDoc(sel: TimelineSelection, doc: TimelineData | null
 }
 
 function isItemSelection(sel: TimelineSelection): boolean {
-  return sel.kind === 'propertyClip'
-    || sel.kind === 'animationClip'
+  return sel.kind === 'animationClip'
     || sel.kind === 'event'
     || sel.kind === 'window'
     || sel.kind === 'inlineAnimTrack'
@@ -664,17 +661,6 @@ export function addItemToTrack(
   defaultAnimPath = '',
   source: 'sequencer' | 'detail' = 'sequencer',
 ): void {
-  const setSel = useTimelineStore.getState().setSelection;
-  if (track.kind === 'property') {
-    const vt = track.clips?.type ?? 'float';
-    const itemIdx = track.clips?.items?.length ?? 0;
-    mutateTrack<TimelinePropertyTrackData>(slotIdx, trackIdx, (tr) => ({
-      ...tr,
-      clips: { type: tr.clips?.type ?? vt, items: [...(tr.clips?.items ?? []), createPropertyClip(time, 0.5, tr.clips?.type ?? vt)] },
-    }));
-    setSel({ kind: 'propertyClip', slotIdx, trackIdx, itemIdx });
-    return;
-  }
   if (track.kind === 'animation') {
     addAnimationClip(slotIdx, trackIdx, time, defaultAnimPath);
     return;
@@ -714,7 +700,7 @@ export function addItemToTrack(
 }
 
 export function deleteTrackItem(
-  kind: 'propertyClip' | 'animationClip' | 'event' | 'window',
+  kind: 'animationClip' | 'event' | 'window',
   slotIdx: number,
   trackIdx: number,
   itemIdx: number,
@@ -731,8 +717,7 @@ export function deleteTrackItem(
   if (!track) return false;
 
   let list: readonly unknown[] | null = null;
-  if (kind === 'propertyClip' && track.kind === 'property') list = track.clips?.items ?? null;
-  else if (kind === 'animationClip' && track.kind === 'animation') list = track.clips ?? null;
+  if (kind === 'animationClip' && track.kind === 'animation') list = track.clips ?? null;
   else if (kind === 'event' && track.kind === 'event') list = track.events ?? null;
   else if (kind === 'window' && track.kind === 'window') list = track.windows ?? null;
 
@@ -744,7 +729,6 @@ export function deleteTrackItem(
     : '';
 
   mutateTrack(slotIdx, trackIdx, (tr) => {
-    if (kind === 'propertyClip' && tr.kind === 'property' && tr.clips) return { ...tr, clips: { ...tr.clips, items: tr.clips.items.filter((_, i) => i !== itemIdx) } };
     if (kind === 'animationClip' && tr.kind === 'animation') return { ...tr, clips: (tr.clips ?? []).filter((_, i) => i !== itemIdx) };
     if (kind === 'event' && tr.kind === 'event') return { ...tr, events: (tr.events ?? []).filter((_, i) => i !== itemIdx) };
     if (kind === 'window' && tr.kind === 'window') return { ...tr, windows: (tr.windows ?? []).filter((_, i) => i !== itemIdx) };
@@ -786,28 +770,18 @@ export function deleteSelectedItem(): boolean {
     }
     return true;
   }
-  if (sel.kind !== 'propertyClip' && sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
+  if (sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
   return deleteTrackItem(sel.kind, sel.slotIdx, sel.trackIdx, sel.itemIdx);
 }
 
 export function copySelectedItem(): boolean {
   const sel = useTimelineStore.getState().selection;
-  if (sel.kind !== 'propertyClip' && sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
+  if (sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
   const ed = useEditorStore.getState();
   const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
   const track = doc?.slots?.[sel.slotIdx]?.tracks?.[sel.trackIdx];
   if (!track) return false;
 
-  if (sel.kind === 'propertyClip' && track.kind === 'property') {
-    const item = track.clips?.items?.[sel.itemIdx];
-    if (!item) return false;
-    useTimelineStore.getState().setClipboard({
-      kind: 'propertyClip', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
-      valueType: track.clips?.type ?? 'float', item: cloneJsonValue(item),
-    });
-    ed.setStatus('已复制属性片段');
-    return true;
-  }
   if (sel.kind === 'animationClip' && track.kind === 'animation') {
     const item = track.clips?.[sel.itemIdx];
     if (!item) return false;
@@ -843,7 +817,6 @@ export function copySelectedItem(): boolean {
 
 function isTrackCompatibleWithClipboard(track: TimelineTrackData | undefined, entry: TimelineClipboardEntry): boolean {
   if (!track) return false;
-  if (entry.kind === 'propertyClip') return track.kind === 'property' && (track.clips?.type ?? 'float') === entry.valueType;
   if (entry.kind === 'animationClip') return track.kind === 'animation';
   if (entry.kind === 'event') return track.kind === 'event';
   return track.kind === 'window';
@@ -885,18 +858,6 @@ export function pasteClipboardAtPlayhead(): boolean {
 
   const rawT = Math.max(0, tl.currentTime);
   const pasteTime = tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
-
-  if (entry.kind === 'propertyClip' && track.kind === 'property') {
-    const itemIdx = track.clips?.items?.length ?? 0;
-    const cloned: PropertyClipData = { ...cloneJsonValue(entry.item), start: pasteTime };
-    mutateTrack<TimelinePropertyTrackData>(targetSlotIdx, targetTrackIdx, (tr) => ({
-      ...tr,
-      clips: { type: tr.clips?.type ?? entry.valueType, items: [...(tr.clips?.items ?? []), cloned] },
-    }));
-    tl.setSlotCollapsed(slot.slotId, false);
-    tl.setSelection({ kind: 'propertyClip', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
-    return true;
-  }
 
   if (entry.kind === 'animationClip' && track.kind === 'animation') {
     const itemIdx = (track.clips ?? []).length;

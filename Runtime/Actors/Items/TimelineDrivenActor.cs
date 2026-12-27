@@ -12,6 +12,7 @@ using Apotheosis.Runtime.Foundation.Serialization.Hosting;
 using Terraria.ModLoader;
 #endif
 using Apotheosis.Runtime.Foundation.Transform;
+using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -24,6 +25,10 @@ namespace Apotheosis.Runtime.Actors.Items
     [TimelineProvidesSlot(TimelineTargets.PlayerRig)]
     [TimelineProvidesSlot(TimelineTargets.Item)]
     [TimelineProvidesSlot(TimelineTargets.ItemAnim)]
+    [TimelineProvidesSlot(TimelineTargets.Bloom)]
+    [TimelineProvidesSlot(TimelineTargets.Distortion)]
+    [TimelineProvidesSlot(TimelineTargets.ColorAdjustments)]
+    [TimelineProvidesSlot(TimelineTargets.SplitToning)]
     public class TimelineDrivenActor : HeldItemActor
     {
         private struct CachedTimelineEntry
@@ -467,6 +472,14 @@ namespace Apotheosis.Runtime.Actors.Items
             runtime.TryBindPlayerRig(playerRig);
             runtime.TryBindItem(this);
             runtime.TryBindItemAnim(ItemAnimation);
+            if (!Main.dedServ && PlayerIndex == Main.myPlayer)
+            {
+                // 后处理为本地屏幕全局单例，仅对本地玩家绑定，防止联机远端玩家污染本机画面。
+                runtime.TryBindBloom(RenderManager.PostProcess.BloomAnimation);
+                runtime.TryBindDistortion(RenderManager.PostProcess.DistortionAnimation);
+                runtime.TryBindColorAdjustments(RenderManager.PostProcess.ColorAdjustmentsAnimation);
+                runtime.TryBindSplitToning(RenderManager.PostProcess.SplitToningAnimation);
+            }
             BindTimelineSlots(runtime);
 
             _cachedTimelines.Add(new CachedTimelineEntry { Asset = asset, Runtime = runtime, BoundPlayerAnim = playerAnim, BoundPlayerRig = playerRig });

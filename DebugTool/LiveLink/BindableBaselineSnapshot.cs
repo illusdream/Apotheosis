@@ -76,6 +76,19 @@ namespace Apotheosis.DebugTool.LiveLink
                 _capturedCount++;
         }
 
+        /// <summary>检查指定目标是否存在已捕获的属性基线记录。</summary>
+        public bool HasTarget(string targetId) => !string.IsNullOrWhiteSpace(targetId) && _targets.ContainsKey(targetId);
+
+        /// <summary>丢弃指定目标的基线快照而不写回旧值，返回丢弃的属性数。</summary>
+        public int DiscardTarget(string targetId)
+        {
+            if (string.IsNullOrWhiteSpace(targetId) || !_targets.Remove(targetId, out Dictionary<string, IPropertyEntry>? props))
+                return 0;
+
+            _capturedCount -= props.Count;
+            return props.Count;
+        }
+
         /// <summary>还原指定目标全部已捕获属性的初始值并移除记录，返回实际还原的属性数。</summary>
         public int RestoreTarget(string targetId)
         {
