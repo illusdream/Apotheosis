@@ -32,7 +32,10 @@ namespace Apotheosis.Runtime.Rendering.Instances
         private bool _materialDirty = true;
 
         /// <summary>手动构造一个非池化的精灵渲染实例，可配合 <see cref="RenderInstanceModule.Register"/> 使用。</summary>
-        public SpriteRenderInstance() { }
+        public SpriteRenderInstance()
+        {
+            Target = RenderTargetHandle.Invalid;
+        }
 
         /// <summary>精灵绘制贴图。</summary>
         public Texture2D? Texture
@@ -124,7 +127,7 @@ namespace Apotheosis.Runtime.Rendering.Instances
 
         /// <summary>从内部对象池借用并注册一个精灵渲染实例，返回代际句柄。</summary>
         public static RenderInstanceHandle Create(RenderTargetHandle target, Texture2D? texture, TransformHandle transformNodeHandle = default, Vector2? size = null,
-            byte subLayer = 0, short sortOrder = 0, bool useWorldLight = true, BlendState? blendState = null, SamplerState? samplerState = null)
+            byte subLayer = 0, sbyte sortOrder = 0, bool useWorldLight = true, BlendState? blendState = null, SamplerState? samplerState = null)
         {
             if (Main.dedServ || RenderManager.IsUnloading)
                 return RenderInstanceHandle.Invalid;
@@ -175,8 +178,8 @@ namespace Apotheosis.Runtime.Rendering.Instances
         /// <summary>向内置渲染目标从内部对象池借用并注册一个精灵渲染实例。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static RenderInstanceHandle Create(BuiltInRenderTarget target, Texture2D? texture, TransformHandle transformNodeHandle = default, Vector2? size = null,
-            byte subLayer = 0, short sortOrder = 0, bool useWorldLight = true, BlendState? blendState = null, SamplerState? samplerState = null)
-            => Create(new RenderTargetHandle((byte)target), texture, transformNodeHandle, size, subLayer, sortOrder, useWorldLight, blendState, samplerState);
+            byte subLayer = 0, sbyte sortOrder = 0, bool useWorldLight = true, BlendState? blendState = null, SamplerState? samplerState = null)
+            => Create(BuiltInRenderTargets.Get(target), texture, transformNodeHandle, size, subLayer, sortOrder, useWorldLight, blendState, samplerState);
 
         /// <summary>切换贴图，可选同步尺寸为贴图宽高。</summary>
         public SpriteRenderInstance SetTexture(Texture2D? texture, bool syncSize = false)
@@ -321,7 +324,7 @@ namespace Apotheosis.Runtime.Rendering.Instances
         {
             _isPooled = false;
             Handle = RenderInstanceHandle.Invalid;
-            Target = default;
+            Target = RenderTargetHandle.Invalid;
             SubLayer = 0;
             SortOrder = 0;
             Visible = true;

@@ -25,7 +25,7 @@ namespace Apotheosis.DebugTool.Panels
 
         public void OnDraw()
         {
-            RenderTimingStats total = RenderManager.Commands.GetLastFrameTotalStats();
+            RenderCommandStats total = RenderManager.Commands.GetLastFrameTotalStats();
 
             CyberpunkWidgets.SectionHeader("PIPELINE_TELEMETRY", "8B_COMMAND");
 
@@ -42,7 +42,7 @@ namespace Apotheosis.DebugTool.Panels
 
             ImGui.TextUnformatted(
                 $"Shaders: {RenderManager.Shaders.RegisteredCount}  |  " +
-                $"Targets: {RenderManager.Targets.RegisteredCount}  |  " +
+                $"Targets: {RenderManager.Targets.ActiveCount}  |  " +
                 $"Materials: {RenderManager.Materials.ActiveCount}  |  " +
                 $"Meshes: {RenderManager.Meshes.ActiveCount}");
 
@@ -50,7 +50,7 @@ namespace Apotheosis.DebugTool.Panels
 
             if (ImGui.BeginTable("##StageStats", 6, ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.RowBg))
             {
-                ImGui.TableSetupColumn("Timing", ImGuiTableColumnFlags.WidthFixed, 125f);
+                ImGui.TableSetupColumn("Target", ImGuiTableColumnFlags.WidthFixed, 150f);
                 ImGui.TableSetupColumn("Cmd", ImGuiTableColumnFlags.WidthFixed, 45f);
                 ImGui.TableSetupColumn("DC", ImGuiTableColumnFlags.WidthFixed, 40f);
                 ImGui.TableSetupColumn("Merge", ImGuiTableColumnFlags.WidthFixed, 50f);
@@ -58,18 +58,26 @@ namespace Apotheosis.DebugTool.Panels
                 ImGui.TableSetupColumn("Inst", ImGuiTableColumnFlags.WidthStretch);
                 ImGui.TableHeadersRow();
 
-                for (int i = 0; i < RenderTimingConstants.Count; i++)
-                {
-                    var timing = (RenderTiming)i;
-                    RenderTimingStats s = RenderManager.Commands.GetLastFrameStats(timing);
+                ReadOnlySpan<RenderTargetFrameStats> targetStats = RenderManager.Commands.GetLastFrameTargetStats();
 
-                    ImGui.TableNextRow();
-                    ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(timing.ToString());
-                    ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(s.CommandsSubmitted.ToString());
-                    ImGui.TableSetColumnIndex(2); ImGui.TextUnformatted(s.DrawCallsIssued.ToString());
-                    ImGui.TableSetColumnIndex(3); ImGui.TextUnformatted(s.BatchesMerged.ToString());
-                    ImGui.TableSetColumnIndex(4); ImGui.TextUnformatted(s.PrimitivesDrawn.ToString());
-                    ImGui.TableSetColumnIndex(5); ImGui.TextUnformatted(s.InstancesDrawn.ToString());
+                // 固定展示 6 个内置主屏目标，随后追加当帧实际发生绘制的离屏/动态目标
+                for (int i = 1; i <= BuiltInRenderTargets.Count; i++)
+                {
+                    var builtIn = (BuiltInRenderTarget)i;
+                    RenderTargetHandle handle = BuiltInRenderTargets.Get(builtIn);
+                    DrawStatsRow(builtIn.ToString(), FindTargetStats(targetStats, handle));
+                }
+
+                for (int i = 0; i < targetStats.Length; i++)
+                {
+                    RenderTargetFrameStats entry = targetStats[i];
+                    if (BuiltInRenderTargets.TryGetBuiltIn(entry.Target, out _))
+                        continue;
+
+                    string label = RenderManager.Targets.TryGet(entry.Target, out IRenderTarget? targetObj)
+                        ? targetObj.Name
+                        : entry.Target.ToString();
+                    DrawStatsRow(label, entry.Stats);
                 }
 
                 ImGui.EndTable();
@@ -114,6 +122,28 @@ namespace Apotheosis.DebugTool.Panels
                 ImGui.SameLine();
                 ImGui.TextUnformatted($"(上次释放 {_lastManualEvictCount} 张)");
             }
+        }
+
+        private static RenderCommandStats FindTargetStats(ReadOnlySpan<RenderTargetFrameStats> stats, RenderTargetHandle target)
+        {
+            for (int i = 0; i < stats.Length; i++)
+            {
+                if (stats[i].Target == target)
+                    return stats[i].Stats;
+            }
+
+            return default;
+        }
+
+        private static void DrawStatsRow(string label, in RenderCommandStats s)
+        {
+            ImGui.TableNextRow();
+            ImGui.TableSetColumnIndex(0); ImGui.TextUnformatted(label);
+            ImGui.TableSetColumnIndex(1); ImGui.TextUnformatted(s.CommandsSubmitted.ToString());
+            ImGui.TableSetColumnIndex(2); ImGui.TextUnformatted(s.DrawCallsIssued.ToString());
+            ImGui.TableSetColumnIndex(3); ImGui.TextUnformatted(s.BatchesMerged.ToString());
+            ImGui.TableSetColumnIndex(4); ImGui.TextUnformatted(s.PrimitivesDrawn.ToString());
+            ImGui.TableSetColumnIndex(5); ImGui.TextUnformatted(s.InstancesDrawn.ToString());
         }
     }
 }

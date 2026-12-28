@@ -201,7 +201,7 @@ namespace Apotheosis.Content.Particles
         {
             float safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
             Vector2 slashScale = new(safeScale, safeScale);
-            RenderTargetHandle targetHandle = (RenderTargetHandle)target;
+            RenderTargetHandle targetHandle = BuiltInRenderTargets.Get(target);
 
             ParticleManager.EmitGlobal(WarpTemplate, count: 1, worldPos, (in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng) =>
             {
@@ -227,7 +227,7 @@ namespace Apotheosis.Content.Particles
                 return;
 
             float safeScale = float.IsFinite(scale) && scale > 0f ? scale : 1f;
-            RenderTargetHandle targetHandle = (RenderTargetHandle)target;
+            RenderTargetHandle targetHandle = BuiltInRenderTargets.Get(target);
             (float sinRot, float cosRot) = MathF.SinCos(slashRotation);
             Vector2 axisLong = new(cosRot, sinRot);
             Vector2 axisNormal = new(-sinRot, cosRot);

@@ -21,7 +21,6 @@ namespace Apotheosis.Runtime.Rendering.Commands
     internal struct DrawBatch
     {
         public DrawBatchKind Kind;
-        public RenderTargetHandle Target;
         public MaterialHandle Material;
         public PrimitiveType PrimitiveType;
         public ulong BatchKey;
@@ -41,8 +40,8 @@ namespace Apotheosis.Runtime.Rendering.Commands
         public int InstanceCount;
     }
 
-    /// <summary>单个渲染时机的单帧统计快照。</summary>
-    public readonly struct RenderTimingStats
+    /// <summary>渲染命令单帧统计快照。</summary>
+    public readonly struct RenderCommandStats
     {
         public readonly int CommandsSubmitted;
         public readonly int DrawCallsIssued;
@@ -51,7 +50,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
         public readonly int PrimitivesDrawn;
         public readonly int InstancesDrawn;
 
-        public RenderTimingStats(int commandsSubmitted, int drawCallsIssued, int batchesMerged, int dynamicVertices, int primitivesDrawn, int instancesDrawn)
+        public RenderCommandStats(int commandsSubmitted, int drawCallsIssued, int batchesMerged, int dynamicVertices, int primitivesDrawn, int instancesDrawn)
         {
             CommandsSubmitted = commandsSubmitted;
             DrawCallsIssued = drawCallsIssued;
@@ -61,4 +60,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
             InstancesDrawn = instancesDrawn;
         }
     }
+
+    /// <summary>单个渲染目标的单帧统计快照条目。</summary>
+    public readonly record struct RenderTargetFrameStats(RenderTargetHandle Target, RenderCommandStats Stats);
 }

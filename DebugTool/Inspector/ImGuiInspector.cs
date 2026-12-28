@@ -166,6 +166,7 @@ namespace Apotheosis.DebugTool.Inspector
             if (type == typeof(short)) return DrawInt(id, type, ref value, attr, in bounds, short.MinValue, short.MaxValue);
             if (type == typeof(ushort)) return DrawInt(id, type, ref value, attr, in bounds, ushort.MinValue, ushort.MaxValue);
             if (type == typeof(byte)) return DrawInt(id, type, ref value, attr, in bounds, byte.MinValue, byte.MaxValue);
+            if (type == typeof(sbyte)) return DrawInt(id, type, ref value, attr, in bounds, sbyte.MinValue, sbyte.MaxValue);
 
             if (type == typeof(XnaVec2))
             {
@@ -220,7 +221,7 @@ namespace Apotheosis.DebugTool.Inspector
 
         private static bool DrawInt(string id, Type targetType, ref object? value, DebugFieldAttribute? attr, in NumericBounds bounds, int typeMin, int typeMax)
         {
-            int cur = value switch { int iv => iv, short sv => sv, ushort usv => usv, byte bv => bv, _ => 0 };
+            int cur = value switch { int iv => iv, short sv => sv, ushort usv => usv, byte bv => bv, sbyte sbv => sbv, _ => 0 };
             (int min, int max, bool useSlider) = ResolveIntBounds(in bounds, typeMin, typeMax);
             string fmt = string.IsNullOrEmpty(attr?.Format) ? "%d" : attr.Format;
             bool ok = useSlider ? ImGui.SliderInt(id, ref cur, min, max, fmt, ImGuiSliderFlags.ClampOnInput) : ImGui.InputInt(id, ref cur, 0, 0);
@@ -228,6 +229,7 @@ namespace Apotheosis.DebugTool.Inspector
 
             int clamped = Math.Clamp(cur, min, max);
             if (targetType == typeof(byte)) value = (byte)clamped;
+            else if (targetType == typeof(sbyte)) value = (sbyte)clamped;
             else if (targetType == typeof(ushort)) value = (ushort)clamped;
             else if (targetType == typeof(short)) value = (short)clamped;
             else value = clamped;
@@ -351,6 +353,7 @@ namespace Apotheosis.DebugTool.Inspector
             short sv => (short)ClampInt(sv, in bounds, short.MinValue, short.MaxValue),
             ushort usv => (ushort)ClampInt(usv, in bounds, ushort.MinValue, ushort.MaxValue),
             byte bv => (byte)ClampInt(bv, in bounds, byte.MinValue, byte.MaxValue),
+            sbyte sbv => (sbyte)ClampInt(sbv, in bounds, sbyte.MinValue, sbyte.MaxValue),
             XnaVec2 v2 => new XnaVec2(ClampFloat(v2.X, in bounds), ClampFloat(v2.Y, in bounds)),
             XnaVec3 v3 => new XnaVec3(ClampFloat(v3.X, in bounds), ClampFloat(v3.Y, in bounds), ClampFloat(v3.Z, in bounds)),
             XnaVec4 v4 when attr is not { IsHdrColor: true } => new XnaVec4(ClampFloat(v4.X, in bounds), ClampFloat(v4.Y, in bounds), ClampFloat(v4.Z, in bounds), ClampFloat(v4.W, in bounds)),

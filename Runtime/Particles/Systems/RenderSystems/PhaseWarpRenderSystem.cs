@@ -65,9 +65,9 @@ namespace Apotheosis.Runtime.Particles.Systems
             return new Vector4(seed, life.NormalizedAge, flowDir, 0f);
         }
 
-        protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder)
+        protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, sbyte sortOrder)
         {
-            if (!_baseMaterial.IsValid)
+            if (!RenderManager.Targets.IsAlive(target) || !_baseMaterial.IsValid)
                 return;
 
             RenderManager.Commands.Submit(target, _baseMaterial, instancedMesh, subLayer, sortOrder);
@@ -77,7 +77,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                 return;
 
             RenderTargetHandle bloomTarget = RenderManager.PostProcess.BloomMask;
-            if (bloomTarget.Id != 0 && target != bloomTarget && _bloomMaterial.IsValid)
+            if (bloomTarget.IsValid && target != bloomTarget && _bloomMaterial.IsValid)
                 RenderManager.Commands.Submit(bloomTarget, _bloomMaterial, instancedMesh, subLayer, sortOrder);
         }
 

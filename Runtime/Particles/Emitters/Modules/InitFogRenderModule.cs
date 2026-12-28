@@ -39,7 +39,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public byte SubLayer { get; }
 
         /// <summary>同子图层内的有符号排序权重。</summary>
-        public short SortOrder { get; }
+        public sbyte SortOrder { get; }
 
         /// <summary>相对面片中心的归一化锚点偏移。</summary>
         public Vector2 Pivot { get; }
@@ -49,7 +49,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public InitFogRenderModule(RenderTargetHandle target, Vector2 baseSize,
             Vector4? startColor = null, Vector4? startColorMax = null, int variantIndex = -1,
-            byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
+            byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
         {
             Target = target;
             BaseSize = baseSize;
@@ -63,8 +63,8 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public InitFogRenderModule(BuiltInRenderTarget target, Vector2 baseSize,
             Vector4? startColor = null, Vector4? startColorMax = null, int variantIndex = -1,
-            byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
-            : this((RenderTargetHandle)target, baseSize, startColor, startColorMax, variantIndex, subLayer, sortOrder, pivot)
+            byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
+            : this(BuiltInRenderTargets.Get(target), baseSize, startColor, startColorMax, variantIndex, subLayer, sortOrder, pivot)
         {
         }
 

@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -16,20 +17,24 @@ using Terraria;
 
 namespace Apotheosis.Runtime.Rendering.Commands
 {
-    /// <summary>渲染命令提交与合批调度模块。</summary>
+    /// <summary>渲染命令提交与按目标 O(1) 分桶合批调度模块。</summary>
     public sealed class RenderCommandModule
     {
-        private const int InitialCommandCapacity = 256;
+        private const int InitialCommandBucketCapacity = 64;
+        private const int InitialSortCapacity = 256;
         private const int InitialBatchCapacity = 64;
         private const int InitialVertexCapacity = 1024;
         private const int InitialIndexCapacity = 4096;
         private const int InitialInstanceCapacity = 256;
         private const int MaxIdleSpriteSlots = 512;
+        private const int MaxIdleTargetBuckets = 256;
 
-        private sealed class CommandBucket
+        private sealed class TargetCommandBucket
         {
-            public readonly object Lock = new();
-            public ValueBuffer<RenderCommand> Commands = new(InitialCommandCapacity, InitialCommandCapacity);
+            public RenderTargetHandle Handle;
+            public ValueBuffer<RenderCommand> Commands = new(InitialCommandBucketCapacity, InitialCommandBucketCapacity);
+            public int CommandCount;
+            public bool InDirtyList;
         }
 
         private struct SpriteBucketSlot
@@ -39,20 +44,26 @@ namespace Apotheosis.Runtime.Rendering.Commands
             public DynamicMesh Mesh;
         }
 
-        private sealed class SpriteTimingBucket
+        private sealed class TargetSpriteBucket
         {
+            public RenderTargetHandle Handle;
             public readonly Dictionary<ulong, int> ActiveMap = new();
             public readonly List<SpriteBucketSlot> ActiveSlots = new();
+            public int SlotCount;
+            public bool InDirtyList;
         }
 
-        private readonly CommandBucket[] _buckets;
+        // 按 Target.Index 直接索引的 O(1) 命令桶（池化懒分配）与本帧脏目标跟踪
+        private readonly object _commandLock = new();
+        private readonly TargetCommandBucket?[] _commandBuckets = new TargetCommandBucket?[RenderTargetHandle.MaxSlots];
+        private readonly BoundedObjectPool<TargetCommandBucket> _commandBucketPool = new(16, MaxIdleTargetBuckets, static () => new TargetCommandBucket());
+        private ValueBuffer<ushort> _dirtyCommandTargets = new(16, 16);
 
-        // 按 TargetId 索引的无锁 O(1) 手动待刷计数（每条 Manual 命令或新建精灵槽 +1，Flush/FlushTarget/EndFrame 锁内按提取条数扣减，Unload 清零）
-        private readonly int[] _manualPendingCount = new int[256];
-
-        // 按 RenderTiming 独立分桶的 2D 精灵复用池：Flush 时原子摘取当前批，彻底消除工作线程读写竞态与同帧漏绘
+        // 按 Target.Index 直接索引的 O(1) 2D 精灵合批桶（池化懒分配）与精灵网格复用池
         private readonly object _spriteLock = new();
-        private readonly SpriteTimingBucket[] _spriteBuckets;
+        private readonly TargetSpriteBucket?[] _spriteBuckets = new TargetSpriteBucket?[RenderTargetHandle.MaxSlots];
+        private readonly BoundedObjectPool<TargetSpriteBucket> _spriteBucketPool = new(16, MaxIdleTargetBuckets, static () => new TargetSpriteBucket());
+        private ValueBuffer<ushort> _dirtySpriteTargets = new(16, 16);
         private readonly BoundedObjectPool<SpriteBucketSlot> _idleSpriteSlots = new(32, MaxIdleSpriteSlots);
         private readonly List<SpriteBucketSlot> _flushingSpriteSlots = new();
 
@@ -62,7 +73,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
         private IRenderBatcher[] _batcherSnapshot = Array.Empty<IRenderBatcher>();
 
         // 主线程 Flush 专用 CPU 聚拢缓冲（按峰值常驻复用，稳态 0 GC）
-        private ValueBuffer<RenderCommand> _sortScratch = new(InitialCommandCapacity, InitialCommandCapacity);
+        private ValueBuffer<RenderCommand> _sortScratch = new(InitialSortCapacity, InitialSortCapacity);
         private ValueBuffer<DrawBatch> _batches = new(InitialBatchCapacity, InitialBatchCapacity);
         private ValueBuffer<UnifiedVertex> _uploadVerts = new(InitialVertexCapacity, InitialVertexCapacity);
         private ValueBuffer<int> _uploadIndices = new(InitialIndexCapacity, InitialIndexCapacity);
@@ -74,56 +85,42 @@ namespace Apotheosis.Runtime.Rendering.Commands
         private readonly DynamicGpuVertexBuffer<InstanceData> _gpuInstanceBuffer = new(InstanceData.Declaration, InitialInstanceCapacity);
         private readonly VertexBufferBinding[] _instancedBindings = new VertexBufferBinding[2];
 
-        // 双缓冲统计：_currentStats 记录本帧累计，EndFrame 时翻转到 _lastFrameStats 供 ImGui 稳定显示
-        private readonly RenderTimingStats[] _currentStats = new RenderTimingStats[RenderTimingConstants.Count];
-        private readonly RenderTimingStats[] _lastFrameStats = new RenderTimingStats[RenderTimingConstants.Count];
+        // 双缓冲单目标统计：_currentTargetStats 记录本帧累计，EndFrame 翻转到 _lastFrameTargetStats 供面板稳定展示
+        private ValueBuffer<RenderTargetFrameStats> _currentTargetStats = new(16, 16);
+        private ValueBuffer<RenderTargetFrameStats> _lastFrameTargetStats = new(16, 16);
+        private RenderCommandStats _lastFrameTotalStats;
 
-        public RenderCommandModule()
-        {
-            _buckets = new CommandBucket[RenderTimingConstants.Count];
-            _spriteBuckets = new SpriteTimingBucket[RenderTimingConstants.Count];
-            for (int i = 0; i < RenderTimingConstants.Count; i++)
-            {
-                _buckets[i] = new CommandBucket();
-                _spriteBuckets[i] = new SpriteTimingBucket();
-            }
-        }
-
-        /// <summary>获取上一完整帧指定 <see cref="RenderTiming"/> 的渲染统计快照。</summary>
-        public RenderTimingStats GetLastFrameStats(RenderTiming timing) => _lastFrameStats[(int)timing];
-
-        /// <summary>查询指定手动目标在当前帧是否仍有待刷出的命令或精灵批次。</summary>
+        /// <summary>O(1) 无重锁查询指定渲染目标在当前帧是否仍有待刷出的命令、精灵或合批器数据。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool HasPendingManualCommands(RenderTargetHandle target)
+        public bool HasPendingCommands(RenderTargetHandle target)
         {
-            if (Volatile.Read(ref _manualPendingCount[target.Id]) > 0)
-                return true;
-
-            // 主线程未见待刷计数时按需补交 Manual 批处理器，防止 OnPreDraw 之后写入的批次被漏检
-            if (Main.dedServ || RenderManager.IsUnloading || !RenderManager.Shaders.IsOnMainThread)
+            if (!target.IsValid)
                 return false;
 
-            SubmitBatchers(RenderTiming.Manual);
-            return Volatile.Read(ref _manualPendingCount[target.Id]) > 0;
-        }
+            int idx = target.Index;
+            TargetCommandBucket? cmdBucket = Volatile.Read(ref _commandBuckets[idx]);
+            if (cmdBucket is not null && cmdBucket.Handle == target && Volatile.Read(ref cmdBucket.CommandCount) > 0)
+                return true;
 
-        /// <summary>获取上一完整帧所有阶段汇总后的总计统计。</summary>
-        public RenderTimingStats GetLastFrameTotalStats()
-        {
-            int cmd = 0, dc = 0, merged = 0, verts = 0, prims = 0, inst = 0;
-            for (int i = 0; i < _lastFrameStats.Length; i++)
+            TargetSpriteBucket? spriteBucket = Volatile.Read(ref _spriteBuckets[idx]);
+            if (spriteBucket is not null && spriteBucket.Handle == target && Volatile.Read(ref spriteBucket.SlotCount) > 0)
+                return true;
+
+            IRenderBatcher[] batchers = Volatile.Read(ref _batcherSnapshot);
+            for (int i = 0; i < batchers.Length; i++)
             {
-                ref readonly RenderTimingStats s = ref _lastFrameStats[i];
-                cmd += s.CommandsSubmitted;
-                dc += s.DrawCallsIssued;
-                merged += s.BatchesMerged;
-                verts += s.DynamicVertices;
-                prims += s.PrimitivesDrawn;
-                inst += s.InstancesDrawn;
+                if (batchers[i].HasPending(target))
+                    return true;
             }
 
-            return new RenderTimingStats(cmd, dc, merged, verts, prims, inst);
+            return false;
         }
+
+        /// <summary>获取上一完整帧所有目标汇总后的总计统计。</summary>
+        public RenderCommandStats GetLastFrameTotalStats() => _lastFrameTotalStats;
+
+        /// <summary>获取上一完整帧按渲染目标记录的统计快照。</summary>
+        public ReadOnlySpan<RenderTargetFrameStats> GetLastFrameTargetStats() => _lastFrameTargetStats.AsReadOnlySpan();
 
         /// <summary>按类型注册或覆盖渲染合批器。</summary>
         public void RegisterBatcher<T>(T batcher) where T : class, IRenderBatcher
@@ -165,40 +162,31 @@ namespace Apotheosis.Runtime.Rendering.Commands
             return false;
         }
 
-        internal void SubmitBatchers(RenderTiming timing)
-        {
-            IRenderBatcher[] batchers = Volatile.Read(ref _batcherSnapshot);
-            for (int i = 0; i < batchers.Length; i++)
-                batchers[i].Submit(timing, this);
-        }
-
         /// <summary>提交一条渲染命令。</summary>
-        public void Submit(RenderTargetHandle target, MaterialHandle material, MeshHandle mesh, byte subLayer = 0, short sortOrder = 0)
+        public void Submit(RenderTargetHandle target, MaterialHandle material, MeshHandle mesh, byte subLayer = 0, sbyte sortOrder = 0)
         {
             if (Main.dedServ || RenderManager.IsUnloading || !material.IsValid || !mesh.IsValid)
                 return;
 
-            if (!RenderManager.Targets.TryGetTiming(target, out RenderTiming timing))
+            if (!RenderManager.Targets.IsAlive(target))
                 return;
 
             RenderCommand cmd = RenderCommand.Pack(target, subLayer, sortOrder, material, mesh);
-            EnqueueCommand(timing, cmd);
+            EnqueueCommand(target, in cmd);
         }
 
         /// <summary>向内置渲染目标提交一条渲染命令。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Submit(BuiltInRenderTarget target, MaterialHandle material, MeshHandle mesh, byte subLayer = 0, short sortOrder = 0)
-        {
-            Submit(new RenderTargetHandle((byte)target), material, mesh, subLayer, sortOrder);
-        }
+        public void Submit(BuiltInRenderTarget target, MaterialHandle material, MeshHandle mesh, byte subLayer = 0, sbyte sortOrder = 0)
+            => Submit(BuiltInRenderTargets.Get(target), material, mesh, subLayer, sortOrder);
 
         /// <summary>提交一个 2D 精灵四边形（自动按贴图与状态复用材质并合批）。</summary>
         public void DrawSprite(RenderTargetHandle target, Texture2D texture, Vector2 worldPosition, Color color,
             Rectangle? sourceRect = null, float rotation = 0f, Vector2 origin = default, Vector2? scale = null,
             BlendState? blendState = null, SamplerState? samplerState = null,
-            byte subLayer = 0, short sortOrder = 0, Vector4 custom = default, float depthZ = 0f)
+            byte subLayer = 0, sbyte sortOrder = 0, Vector4 custom = default, float depthZ = 0f)
         {
-            if (Main.dedServ || RenderManager.IsUnloading || texture is null || texture.IsDisposed)
+            if (Main.dedServ || RenderManager.IsUnloading || texture is null || texture.IsDisposed || !RenderManager.Targets.IsAlive(target))
                 return;
 
             MaterialHandle material = RenderManager.Materials.GetOrCreateSpriteMaterial(texture, blendState, samplerState);
@@ -208,12 +196,12 @@ namespace Apotheosis.Runtime.Rendering.Commands
         /// <summary>使用指定材质提交一个 2D 精灵四边形。</summary>
         public void DrawSpriteWithMaterial(RenderTargetHandle target, MaterialHandle material, Texture2D? referenceTextureForSize,
             Vector2 worldPosition, Color color, Rectangle? sourceRect = null, float rotation = 0f, Vector2 origin = default,
-            Vector2? scale = null, byte subLayer = 0, short sortOrder = 0, Vector4 custom = default, float depthZ = 0f)
+            Vector2? scale = null, byte subLayer = 0, sbyte sortOrder = 0, Vector4 custom = default, float depthZ = 0f)
         {
             if (Main.dedServ || RenderManager.IsUnloading || !material.IsValid)
                 return;
 
-            if (!RenderManager.Targets.TryGetTiming(target, out RenderTiming timing))
+            if (!RenderManager.Targets.IsAlive(target))
                 return;
 
             Vector2 sc = scale ?? Vector2.One;
@@ -253,24 +241,44 @@ namespace Apotheosis.Runtime.Rendering.Commands
             Vector2 size = new(baseW * sc.X, baseH * sc.Y);
             Vector2 scaledOrigin = new(origin.X * sc.X, origin.Y * sc.Y);
             ulong bucketKey = RenderCommand.PackSpriteBucketKey(target, subLayer, sortOrder, material);
+            int idx = target.Index;
 
             lock (_spriteLock)
             {
                 if (RenderManager.IsUnloading)
                     return;
 
-                SpriteTimingBucket timingBucket = _spriteBuckets[(int)timing];
-                if (!timingBucket.ActiveMap.TryGetValue(bucketKey, out int listIndex))
+                TargetSpriteBucket? sb = _spriteBuckets[idx];
+                if (sb is null)
                 {
-                    SpriteBucketSlot slot = AcquireIdleSpriteSlotLocked(bucketKey);
-                    listIndex = timingBucket.ActiveSlots.Count;
-                    timingBucket.ActiveSlots.Add(slot);
-                    timingBucket.ActiveMap[bucketKey] = listIndex;
-                    if (timing == RenderTiming.Manual)
-                        Interlocked.Increment(ref _manualPendingCount[target.Id]);
+                    sb = _spriteBucketPool.Rent();
+                    sb.Handle = target;
+                    sb.SlotCount = 0;
+                    Volatile.Write(ref _spriteBuckets[idx], sb);
+                }
+                else
+                {
+                    // 帧末 Commands.EndFrame() 严格先于 Targets.EndFrame()，同帧内桶索引不会跨代复用
+                    Debug.Assert(sb.Handle == target);
                 }
 
-                timingBucket.ActiveSlots[listIndex].Mesh.AddSpriteQuad(
+                if (!sb.InDirtyList)
+                {
+                    sb.InDirtyList = true;
+                    ushort uIdx = (ushort)idx;
+                    _dirtySpriteTargets.Add(in uIdx);
+                }
+
+                if (!sb.ActiveMap.TryGetValue(bucketKey, out int listIndex))
+                {
+                    SpriteBucketSlot slot = AcquireIdleSpriteSlotLocked(bucketKey);
+                    listIndex = sb.ActiveSlots.Count;
+                    sb.ActiveSlots.Add(slot);
+                    sb.ActiveMap[bucketKey] = listIndex;
+                    Volatile.Write(ref sb.SlotCount, sb.ActiveSlots.Count);
+                }
+
+                sb.ActiveSlots[listIndex].Mesh.AddSpriteQuad(
                     worldPosition,
                     size,
                     color,
@@ -282,203 +290,130 @@ namespace Apotheosis.Runtime.Rendering.Commands
             }
         }
 
-        /// <summary>翻转帧统计并清理未消费命令桶与残留精灵槽。</summary>
-        internal void EndFrame()
+        /// <summary>在主线程刷出指定渲染目标的全部待渲染命令、精灵与合批器数据。</summary>
+        public void Flush(RenderTargetHandle target)
         {
-            for (int i = 0; i < _currentStats.Length; i++)
-            {
-                _lastFrameStats[i] = _currentStats[i];
-                _currentStats[i] = default;
-            }
+            if (Main.dedServ || RenderManager.IsUnloading || !target.IsValid)
+                return;
 
-            for (int i = 0; i < _buckets.Length; i++)
-            {
-                CommandBucket bucket = _buckets[i];
-                bool isManual = i == (int)RenderTiming.Manual;
-                lock (bucket.Lock)
-                {
-                    if (isManual && bucket.Commands.Count > 0)
-                    {
-                        ReadOnlySpan<RenderCommand> cmds = bucket.Commands.AsReadOnlySpan();
-                        for (int j = 0; j < cmds.Length; j++)
-                            Interlocked.Decrement(ref _manualPendingCount[cmds[j].Target.Id]);
-                    }
-
-                    bucket.Commands.Clear(clearReferences: false);
-                }
-            }
-
-            lock (_spriteLock)
-            {
-                for (int i = 0; i < _spriteBuckets.Length; i++)
-                {
-                    SpriteTimingBucket sb = _spriteBuckets[i];
-                    if (sb.ActiveSlots.Count == 0)
-                        continue;
-
-                    bool isManual = i == (int)RenderTiming.Manual;
-                    for (int j = 0; j < sb.ActiveSlots.Count; j++)
-                    {
-                        SpriteBucketSlot slot = sb.ActiveSlots[j];
-                        if (isManual)
-                            Interlocked.Decrement(ref _manualPendingCount[new RenderCommand(slot.BucketKey).Target.Id]);
-
-                        slot.Mesh.Clear();
-                        slot.BucketKey = 0;
-                        if (!_idleSpriteSlots.Return(in slot))
-                            RenderManager.Meshes.UnregisterProtected(slot.MeshHandle);
-                    }
-
-                    sb.ActiveSlots.Clear();
-                    sb.ActiveMap.Clear();
-                }
-            }
-
-            ClearBatchers();
-        }
-
-        /// <summary>在主线程执行指定时机的命令排序、合批上传与绘制。</summary>
-        internal void Flush(RenderTiming timing)
-        {
-            if (Main.dedServ || RenderManager.IsUnloading)
+            if (!RenderManager.Targets.TryGet(target, out IRenderTarget? targetObj))
                 return;
 
             RenderManager.Shaders.AssertMainThread("RenderCommandModule.Flush");
-            SubmitBatchers(timing);
+            SubmitBatchers(target);
 
-            bool isManual = timing == RenderTiming.Manual;
+            int idx = target.Index;
 
-            // 1. 原子摘取普通命令桶
-            CommandBucket bucket = _buckets[(int)timing];
+            // 1. O(1) 摘取该目标的命令桶并归还桶池
             _sortScratch.Clear(clearReferences: false);
-            lock (bucket.Lock)
+            TargetCommandBucket? peekCmd = Volatile.Read(ref _commandBuckets[idx]);
+            if (peekCmd is not null && peekCmd.Handle == target && Volatile.Read(ref peekCmd.CommandCount) > 0)
             {
-                if (bucket.Commands.Count > 0)
+                lock (_commandLock)
                 {
-                    ReadOnlySpan<RenderCommand> cmds = bucket.Commands.AsReadOnlySpan();
-                    if (isManual)
+                    TargetCommandBucket? bucket = _commandBuckets[idx];
+                    if (bucket is not null && bucket.Handle == target)
                     {
-                        for (int i = 0; i < cmds.Length; i++)
-                            Interlocked.Decrement(ref _manualPendingCount[cmds[i].Target.Id]);
-                    }
+                        if (bucket.Commands.Count > 0)
+                            _sortScratch.AddRange(bucket.Commands.AsReadOnlySpan());
 
-                    _sortScratch.AddRange(cmds);
-                    bucket.Commands.Clear(clearReferences: false);
+                        ResetCommandBucketLocked(bucket);
+                        Volatile.Write(ref _commandBuckets[idx], null);
+                        _commandBucketPool.Return(bucket);
+                    }
                 }
             }
 
-            // 2. 原子摘取本 timing 的 2D 精灵复用槽（后续工作线程写新槽位与本 Flush 彻底隔离，零竞态）
+            // 2. O(1) 摘取该目标的 2D 精灵桶并归还桶池
             _flushingSpriteSlots.Clear();
-            lock (_spriteLock)
+            TargetSpriteBucket? peekSprite = Volatile.Read(ref _spriteBuckets[idx]);
+            if (peekSprite is not null && peekSprite.Handle == target && Volatile.Read(ref peekSprite.SlotCount) > 0)
             {
-                SpriteTimingBucket sb = _spriteBuckets[(int)timing];
-                if (sb.ActiveSlots.Count > 0)
+                lock (_spriteLock)
                 {
-                    if (isManual)
+                    TargetSpriteBucket? sb = _spriteBuckets[idx];
+                    if (sb is not null && sb.Handle == target)
                     {
-                        for (int i = 0; i < sb.ActiveSlots.Count; i++)
-                            Interlocked.Decrement(ref _manualPendingCount[new RenderCommand(sb.ActiveSlots[i].BucketKey).Target.Id]);
-                    }
+                        if (sb.ActiveSlots.Count > 0)
+                            _flushingSpriteSlots.AddRange(sb.ActiveSlots);
 
-                    _flushingSpriteSlots.AddRange(sb.ActiveSlots);
-                    sb.ActiveSlots.Clear();
-                    sb.ActiveMap.Clear();
+                        ResetSpriteBucketLocked(sb);
+                        Volatile.Write(ref _spriteBuckets[idx], null);
+                        _spriteBucketPool.Return(sb);
+                    }
                 }
             }
 
             if (_sortScratch.Count == 0 && _flushingSpriteSlots.Count == 0)
                 return;
 
-            ExecuteExtracted(timing);
+            ExecuteExtracted(target, targetObj);
         }
 
-        /// <summary>在主线程按目标粒度刷出 <see cref="RenderTiming.Manual"/> 桶中指定目标的待渲染命令与精灵批次。</summary>
-        internal void FlushTarget(RenderTargetHandle target)
+        /// <summary>翻转帧统计并 O(活跃目标数) 清理未消费命令桶、精灵桶与合批器。</summary>
+        internal void EndFrame()
         {
-            if (Main.dedServ || RenderManager.IsUnloading
-                || !RenderManager.Targets.TryGetTiming(target, out RenderTiming timing)
-                || timing != RenderTiming.Manual)
-                return;
-
-            RenderManager.Shaders.AssertMainThread("RenderCommandModule.FlushTarget");
-            SubmitBatchers(RenderTiming.Manual);
-
-            if (Volatile.Read(ref _manualPendingCount[target.Id]) <= 0)
-                return;
-
-            // 1. 从 Manual 命令桶按目标原地压缩提取（0 GC，保留其余目标的待刷命令）
-            _sortScratch.Clear(clearReferences: false);
-            int extractedCmds = 0;
-            CommandBucket bucket = _buckets[(int)RenderTiming.Manual];
-            lock (bucket.Lock)
+            int cmd = 0, dc = 0, merged = 0, verts = 0, prims = 0, inst = 0;
+            ReadOnlySpan<RenderTargetFrameStats> curStats = _currentTargetStats.AsReadOnlySpan();
+            for (int i = 0; i < curStats.Length; i++)
             {
-                Span<RenderCommand> cmds = bucket.Commands.AsSpan();
-                int keep = 0;
-                for (int i = 0; i < cmds.Length; i++)
-                {
-                    RenderCommand cmd = cmds[i];
-                    if (cmd.Target == target)
-                    {
-                        _sortScratch.Add(in cmd);
-                        extractedCmds++;
-                    }
-                    else
-                    {
-                        if (keep != i)
-                            cmds[keep] = cmd;
-                        keep++;
-                    }
-                }
-
-                if (extractedCmds > 0)
-                    bucket.Commands.SetCount(keep, clearReferences: false);
+                RenderCommandStats s = curStats[i].Stats;
+                cmd += s.CommandsSubmitted;
+                dc += s.DrawCallsIssued;
+                merged += s.BatchesMerged;
+                verts += s.DynamicVertices;
+                prims += s.PrimitivesDrawn;
+                inst += s.InstancesDrawn;
             }
 
-            // 2. 从 Manual 精灵桶按目标 swap-remove 提取，并同步维护 ActiveMap 下标（0 GC）
-            _flushingSpriteSlots.Clear();
-            int extractedSpriteSlots = 0;
+            _lastFrameTotalStats = new RenderCommandStats(cmd, dc, merged, verts, prims, inst);
+            _lastFrameTargetStats.CopyFrom(curStats);
+            _currentTargetStats.Clear(clearReferences: false);
+
+            bool unloading = RenderManager.IsUnloading;
+            lock (_commandLock)
+            {
+                ReadOnlySpan<ushort> dirtyCmds = _dirtyCommandTargets.AsReadOnlySpan();
+                for (int i = 0; i < dirtyCmds.Length; i++)
+                {
+                    int idx = dirtyCmds[i];
+                    TargetCommandBucket? bucket = _commandBuckets[idx];
+                    if (bucket is null)
+                        continue;
+
+                    ResetCommandBucketLocked(bucket);
+                    Volatile.Write(ref _commandBuckets[idx], null);
+                    if (!unloading)
+                        _commandBucketPool.Return(bucket);
+                }
+
+                _dirtyCommandTargets.Clear(clearReferences: false);
+            }
+
             lock (_spriteLock)
             {
-                SpriteTimingBucket sb = _spriteBuckets[(int)RenderTiming.Manual];
-                List<SpriteBucketSlot> slots = sb.ActiveSlots;
-                int i = 0;
-                while (i < slots.Count)
+                ReadOnlySpan<ushort> dirtySprites = _dirtySpriteTargets.AsReadOnlySpan();
+                for (int i = 0; i < dirtySprites.Length; i++)
                 {
-                    SpriteBucketSlot slot = slots[i];
-                    if (new RenderCommand(slot.BucketKey).Target == target)
-                    {
-                        _flushingSpriteSlots.Add(slot);
-                        sb.ActiveMap.Remove(slot.BucketKey);
+                    int idx = dirtySprites[i];
+                    TargetSpriteBucket? sb = _spriteBuckets[idx];
+                    if (sb is null)
+                        continue;
 
-                        int lastIndex = slots.Count - 1;
-                        if (i != lastIndex)
-                        {
-                            SpriteBucketSlot moved = slots[lastIndex];
-                            slots[i] = moved;
-                            sb.ActiveMap[moved.BucketKey] = i;
-                        }
-
-                        slots.RemoveAt(lastIndex);
-                        extractedSpriteSlots++;
-                    }
-                    else
-                    {
-                        i++;
-                    }
+                    RecycleSpriteSlotsLocked(sb, unloading);
+                    ResetSpriteBucketLocked(sb);
+                    Volatile.Write(ref _spriteBuckets[idx], null);
+                    if (!unloading)
+                        _spriteBucketPool.Return(sb);
                 }
+
+                _dirtySpriteTargets.Clear(clearReferences: false);
             }
 
-            int totalExtracted = extractedCmds + extractedSpriteSlots;
-            if (totalExtracted > 0)
-                Interlocked.Add(ref _manualPendingCount[target.Id], -totalExtracted);
-
-            if (totalExtracted == 0)
-                return;
-
-            ExecuteExtracted(RenderTiming.Manual);
+            ClearBatchers();
         }
 
-        private void ExecuteExtracted(RenderTiming timing)
+        private void ExecuteExtracted(RenderTargetHandle target, IRenderTarget targetObj)
         {
             try
             {
@@ -517,7 +452,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
                 if (_batches.Count == 0)
                     return;
 
-                // Pass 3: 单次上传动态 GPU Buffer + 保护原版管线状态顺序执行全部 DrawBatch
+                // Pass 3: 单次上传动态 GPU Buffer + 保护原版管线状态顺序执行该目标全部 DrawBatch
                 UploadDynamicBuffers(gd);
 
                 int drawCalls = 0;
@@ -526,18 +461,10 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
                 using (RenderStateScope.Capture(gd))
                 {
-                    ExecuteBatches(gd, ref drawCalls, ref primitivesDrawn, ref instancesDrawn);
+                    ExecuteBatches(gd, targetObj, ref drawCalls, ref primitivesDrawn, ref instancesDrawn);
                 }
 
-                // 累加统计（支持 RenderTiming.Manual 单帧多次 FlushTarget 汇总）
-                ref RenderTimingStats cur = ref _currentStats[(int)timing];
-                cur = new RenderTimingStats(
-                    cur.CommandsSubmitted + count,
-                    cur.DrawCallsIssued + drawCalls,
-                    cur.BatchesMerged + mergedCount,
-                    cur.DynamicVertices + _uploadVerts.Count,
-                    cur.PrimitivesDrawn + primitivesDrawn,
-                    cur.InstancesDrawn + instancesDrawn);
+                AccumulateTargetStats(target, count, drawCalls, mergedCount, _uploadVerts.Count, primitivesDrawn, instancesDrawn);
             }
             finally
             {
@@ -565,23 +492,40 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         internal void Unload()
         {
-            for (int i = 0; i < _buckets.Length; i++)
+            lock (_commandLock)
             {
-                CommandBucket bucket = _buckets[i];
-                lock (bucket.Lock)
+                ReadOnlySpan<ushort> dirtyCmds = _dirtyCommandTargets.AsReadOnlySpan();
+                for (int i = 0; i < dirtyCmds.Length; i++)
                 {
-                    bucket.Commands.Clear(clearReferences: false);
+                    int idx = dirtyCmds[i];
+                    TargetCommandBucket? bucket = _commandBuckets[idx];
+                    if (bucket is not null)
+                    {
+                        ResetCommandBucketLocked(bucket);
+                        Volatile.Write(ref _commandBuckets[idx], null);
+                    }
                 }
+
+                _dirtyCommandTargets.Clear(clearReferences: false);
+                _commandBucketPool.Clear();
             }
 
             lock (_spriteLock)
             {
-                for (int i = 0; i < _spriteBuckets.Length; i++)
+                ReadOnlySpan<ushort> dirtySprites = _dirtySpriteTargets.AsReadOnlySpan();
+                for (int i = 0; i < dirtySprites.Length; i++)
                 {
-                    _spriteBuckets[i].ActiveSlots.Clear();
-                    _spriteBuckets[i].ActiveMap.Clear();
+                    int idx = dirtySprites[i];
+                    TargetSpriteBucket? sb = _spriteBuckets[idx];
+                    if (sb is not null)
+                    {
+                        ResetSpriteBucketLocked(sb);
+                        Volatile.Write(ref _spriteBuckets[idx], null);
+                    }
                 }
 
+                _dirtySpriteTargets.Clear(clearReferences: false);
+                _spriteBucketPool.Clear();
                 _idleSpriteSlots.Clear();
                 _flushingSpriteSlots.Clear();
             }
@@ -598,9 +542,9 @@ namespace Apotheosis.Runtime.Rendering.Commands
             _uploadVerts.Clear(clearReferences: false);
             _uploadIndices.Clear(clearReferences: false);
             _uploadInstances.Clear(clearReferences: false);
-            Array.Clear(_manualPendingCount, 0, _manualPendingCount.Length);
-            Array.Clear(_currentStats, 0, _currentStats.Length);
-            Array.Clear(_lastFrameStats, 0, _lastFrameStats.Length);
+            _currentTargetStats.Clear(clearReferences: false);
+            _lastFrameTargetStats.Clear(clearReferences: false);
+            _lastFrameTotalStats = default;
 
             _gpuVertexBuffer.DisposeOnMainThread();
             _gpuIndexBuffer.DisposeOnMainThread();
@@ -663,7 +607,6 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
                         ref DrawBatch batch = ref _batches.AddRef();
                         batch.Kind = DrawBatchKind.Instanced;
-                        batch.Target = cmd.Target;
                         batch.Material = cmd.Material;
                         batch.PrimitiveType = baseStatic.PrimitiveType;
                         batch.BatchKey = cmd.BatchKey;
@@ -687,7 +630,6 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
                     ref DrawBatch batch = ref _batches.AddRef();
                     batch.Kind = DrawBatchKind.StaticIndexed;
-                    batch.Target = cmd.Target;
                     batch.Material = cmd.Material;
                     batch.PrimitiveType = staticMesh.PrimitiveType;
                     batch.BatchKey = cmd.BatchKey;
@@ -744,7 +686,6 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
                 ref DrawBatch dynBatch = ref _batches.AddRef();
                 dynBatch.Kind = DrawBatchKind.DynamicIndexed;
-                dynBatch.Target = cmd.Target;
                 dynBatch.Material = cmd.Material;
                 dynBatch.PrimitiveType = primType;
                 dynBatch.BatchKey = cmd.BatchKey;
@@ -768,15 +709,11 @@ namespace Apotheosis.Runtime.Rendering.Commands
                 _gpuInstanceBuffer.UploadDiscard(gd, _uploadInstances.RawArray, _uploadInstances.Count);
         }
 
-        private void ExecuteBatches(GraphicsDevice gd, ref int drawCalls, ref int primitivesDrawn, ref int instancesDrawn)
+        private void ExecuteBatches(GraphicsDevice gd, IRenderTarget targetObj, ref int drawCalls, ref int primitivesDrawn, ref int instancesDrawn)
         {
-            RenderTargetModule targets = RenderManager.Targets;
             MaterialModule materials = RenderManager.Materials;
-
             RenderTargetScope offscreenScope = default;
             bool switchedOffscreen = false;
-            int lastTargetId = -1;
-            bool targetActive = false;
 
             MaterialHandle lastStateMaterial = default;
             bool lastHadWorldOverride = false;
@@ -784,70 +721,24 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
             try
             {
+                // 单次 Flush 严格绑定单一目标：主屏目标零切换，离屏目标一次性解析压栈并在 finally 恢复
+                if (!targetObj.IsMainScreen)
+                {
+                    RenderTarget2D? resolvedRt = targetObj.Resolve(gd);
+                    if (resolvedRt is null || resolvedRt.IsDisposed)
+                        return;
+
+                    offscreenScope = RenderManager.Targets.Push(gd, resolvedRt);
+                    switchedOffscreen = true;
+                    targetObj.OnBound(gd);
+                }
+
                 int batchCount = _batches.Count;
                 for (int i = 0; i < batchCount; i++)
                 {
                     ref readonly DrawBatch batch = ref _batches[i];
 
-                    // 1. 渲染目标切换（内置主屏目标 IsMainScreen==true 时零切换；无效或未就绪离屏目标严格跳过）
-                    if (batch.Target.Id != lastTargetId)
-                    {
-                        bool prevSwitched = switchedOffscreen;
-                        if (!targets.TryGet(batch.Target, out IRenderTarget? targetObj))
-                        {
-                            lastTargetId = batch.Target.Id;
-                            targetActive = false;
-                            continue;
-                        }
-
-                        if (!targetObj.IsMainScreen)
-                        {
-                            RenderTarget2D? resolvedRt = targetObj.Resolve(gd);
-                            if (resolvedRt is null || resolvedRt.IsDisposed)
-                            {
-                                lastTargetId = batch.Target.Id;
-                                targetActive = false;
-                                continue;
-                            }
-
-                            if (!switchedOffscreen)
-                            {
-                                // 首次切入离屏时通过作用域栈保存原版绑定并切换目标
-                                offscreenScope = targets.Push(gd, resolvedRt);
-                                switchedOffscreen = true;
-                            }
-                            else
-                            {
-                                gd.SetRenderTarget(resolvedRt);
-                                RenderManager.InvalidateViewContext();
-                            }
-
-                            targetObj.OnBound(gd);
-                            lastStateMaterial = default;
-                            lastHadWorldOverride = false;
-                            lastTargetId = batch.Target.Id;
-                            targetActive = true;
-                        }
-                        else
-                        {
-                            if (prevSwitched)
-                            {
-                                offscreenScope.Dispose();
-                                offscreenScope = default;
-                                switchedOffscreen = false;
-                                lastStateMaterial = default;
-                                lastHadWorldOverride = false;
-                            }
-
-                            lastTargetId = batch.Target.Id;
-                            targetActive = true;
-                        }
-                    }
-
-                    if (!targetActive)
-                        continue;
-
-                    // 2. 绑定材质（连续同材质带 WorldMatrix 覆写时免重复写管线状态与自定义 Uniform）
+                    // 1. 绑定材质（连续同材质带 WorldMatrix 覆写时免重复写管线状态与自定义 Uniform）
                     if (!materials.TryGet(batch.Material, out ManagedMaterial? mat))
                         continue;
 
@@ -855,7 +746,6 @@ namespace Apotheosis.Runtime.Rendering.Commands
                     bool needApply = materialChanged || batch.HasWorldMatrix || lastHadWorldOverride;
                     if (needApply)
                     {
-                        // 始终走惰性缓存快路径，防止离屏切回主屏后读到过期上下文
                         ref readonly RenderFrameContext activeCtx = ref RenderManager.FrameContextRef;
                         if (!mat.ApplyToGpu(gd, in activeCtx, applyPipelineStates: materialChanged, applyUniforms: materialChanged, batch.HasWorldMatrix, in batch.WorldMatrix))
                             continue;
@@ -864,7 +754,7 @@ namespace Apotheosis.Runtime.Rendering.Commands
                         lastHadWorldOverride = batch.HasWorldMatrix;
                     }
 
-                    // 3. 绑定几何缓冲并提交 DrawCall
+                    // 2. 绑定几何缓冲并提交 DrawCall
                     switch (batch.Kind)
                     {
                         case DrawBatchKind.DynamicIndexed:
@@ -962,6 +852,13 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         // ==================== 内部辅助 ====================
 
+        private void SubmitBatchers(RenderTargetHandle target)
+        {
+            IRenderBatcher[] batchers = Volatile.Read(ref _batcherSnapshot);
+            for (int i = 0; i < batchers.Length; i++)
+                batchers[i].Submit(target, this);
+        }
+
         private IRenderBatcher[] BuildBatcherSnapshotLocked()
         {
             if (_batchersByType.Count == 0)
@@ -979,18 +876,95 @@ namespace Apotheosis.Runtime.Rendering.Commands
                 batchers[i].Clear();
         }
 
-        private void EnqueueCommand(RenderTiming timing, RenderCommand cmd)
+        private void EnqueueCommand(RenderTargetHandle target, in RenderCommand cmd)
         {
-            CommandBucket bucket = _buckets[(int)timing];
-            lock (bucket.Lock)
+            int idx = target.Index;
+            lock (_commandLock)
             {
                 if (RenderManager.IsUnloading)
                     return;
 
+                TargetCommandBucket? bucket = _commandBuckets[idx];
+                if (bucket is null)
+                {
+                    bucket = _commandBucketPool.Rent();
+                    bucket.Handle = target;
+                    bucket.CommandCount = 0;
+                    Volatile.Write(ref _commandBuckets[idx], bucket);
+                }
+                else
+                {
+                    // 帧末 Commands.EndFrame() 严格先于 Targets.EndFrame()，同帧内桶索引不会跨代复用
+                    Debug.Assert(bucket.Handle == target);
+                }
+
+                if (!bucket.InDirtyList)
+                {
+                    bucket.InDirtyList = true;
+                    ushort uIdx = (ushort)idx;
+                    _dirtyCommandTargets.Add(in uIdx);
+                }
+
                 bucket.Commands.Add(in cmd);
-                if (timing == RenderTiming.Manual)
-                    Interlocked.Increment(ref _manualPendingCount[cmd.Target.Id]);
+                Volatile.Write(ref bucket.CommandCount, bucket.Commands.Count);
             }
+        }
+
+        private void AccumulateTargetStats(RenderTargetHandle target, int cmds, int drawCalls, int merged, int verts, int prims, int instances)
+        {
+            Span<RenderTargetFrameStats> span = _currentTargetStats.AsSpan();
+            for (int i = 0; i < span.Length; i++)
+            {
+                if (span[i].Target != target)
+                    continue;
+
+                RenderCommandStats prev = span[i].Stats;
+                span[i] = new RenderTargetFrameStats(target, new RenderCommandStats(
+                    prev.CommandsSubmitted + cmds,
+                    prev.DrawCallsIssued + drawCalls,
+                    prev.BatchesMerged + merged,
+                    prev.DynamicVertices + verts,
+                    prev.PrimitivesDrawn + prims,
+                    prev.InstancesDrawn + instances));
+                return;
+            }
+
+            var entry = new RenderTargetFrameStats(target, new RenderCommandStats(cmds, drawCalls, merged, verts, prims, instances));
+            _currentTargetStats.Add(in entry);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ResetCommandBucketLocked(TargetCommandBucket bucket)
+        {
+            bucket.Commands.Clear(clearReferences: false);
+            Volatile.Write(ref bucket.CommandCount, 0);
+            bucket.Handle = RenderTargetHandle.Invalid;
+            bucket.InDirtyList = false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ResetSpriteBucketLocked(TargetSpriteBucket sb)
+        {
+            sb.ActiveSlots.Clear();
+            sb.ActiveMap.Clear();
+            Volatile.Write(ref sb.SlotCount, 0);
+            sb.Handle = RenderTargetHandle.Invalid;
+            sb.InDirtyList = false;
+        }
+
+        private void RecycleSpriteSlotsLocked(TargetSpriteBucket sb, bool unloading)
+        {
+            for (int i = 0; i < sb.ActiveSlots.Count; i++)
+            {
+                SpriteBucketSlot slot = sb.ActiveSlots[i];
+                slot.Mesh.Clear();
+                slot.BucketKey = 0;
+                if (!unloading && !_idleSpriteSlots.Return(in slot))
+                    RenderManager.Meshes.UnregisterProtected(slot.MeshHandle);
+            }
+
+            sb.ActiveSlots.Clear();
+            sb.ActiveMap.Clear();
         }
 
         private SpriteBucketSlot AcquireIdleSpriteSlotLocked(ulong bucketKey)

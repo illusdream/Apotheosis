@@ -18,17 +18,15 @@ namespace Apotheosis.Runtime.Rendering.Targets
         private bool _needsRedraw = true;
         private bool _disposed;
 
-        internal PersistentRenderTarget(RenderTargetModule owner, string key, in RenderTargetDescriptor descriptor, RenderTiming timing)
+        internal PersistentRenderTarget(RenderTargetModule owner, string key, in RenderTargetDescriptor descriptor)
         {
             _owner = owner;
             Name = key;
             _descriptor = descriptor;
-            Timing = timing;
         }
 
         public string Name { get; }
         public string Key => Name;
-        public RenderTiming Timing { get; }
         public bool IsMainScreen => false;
 
         /// <summary>渲染目标规格描述符。</summary>

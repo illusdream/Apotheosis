@@ -18,11 +18,22 @@ namespace Apotheosis.Runtime.Rendering.Targets
     /// <summary>渲染目标注册、池化复用、持久目标与 MRT 绑定栈管理模块。</summary>
     public sealed class RenderTargetModule
     {
-        private const int MaxTargets = byte.MaxValue + 1;
-        private const int BuiltInSlotCount = (int)RenderTiming.Manual;
+        private const int FirstDynamicSlot = BuiltInRenderTargets.Count + 1;
         private const int InitialScopeStackCapacity = 16;
         private const int DefaultIdleEvictFrames = 300;
         private const int DefaultMaxIdlePerBucket = 8;
+
+        private sealed class SlotEntry
+        {
+            public readonly IRenderTarget Target;
+            public readonly byte Generation;
+
+            public SlotEntry(IRenderTarget target, byte generation)
+            {
+                Target = target;
+                Generation = generation;
+            }
+        }
 
         private struct ScopeFrame
         {
@@ -30,9 +41,11 @@ namespace Apotheosis.Runtime.Rendering.Targets
             public int Token;
         }
 
-        private readonly IRenderTarget?[] _slots = new IRenderTarget?[MaxTargets];
-        private readonly Stack<byte> _freeSlots = new();
-        private readonly List<byte> _pendingFreeSlots = new();
+        // 2048 定长代际槽表（索引 0=Invalid，1..6=BuiltIn，7..2047=动态槽），不可变条目保证跨线程无锁原子读取
+        private readonly SlotEntry?[] _slots = new SlotEntry?[RenderTargetHandle.MaxSlots];
+        private readonly byte[] _generations = new byte[RenderTargetHandle.MaxSlots];
+        private ValueBuffer<ushort> _freeSlots = new(32, 32);
+        private ValueBuffer<ushort> _pendingFreeSlots = new(16, 16);
         private readonly Dictionary<string, RenderTargetHandle> _nameToHandle = new(StringComparer.Ordinal);
         private readonly Dictionary<string, PooledFrameRenderTarget> _channelsByName = new(StringComparer.Ordinal);
         private readonly Dictionary<string, PersistentRenderTarget> _persistentByKey = new(StringComparer.Ordinal);
@@ -49,7 +62,9 @@ namespace Apotheosis.Runtime.Rendering.Targets
         private readonly RenderTargetBinding[] _mrt3 = new RenderTargetBinding[3];
         private readonly RenderTargetBinding[] _mrt4 = new RenderTargetBinding[4];
 
-        private int _count;
+        private int _nextNewSlot = FirstDynamicSlot;
+        private int _activeCount;
+        private int _epoch = 1;
         private int _poolEpoch = 1;
         private int _resolutionEpoch = 1;
         private int _refWidth;
@@ -73,15 +88,18 @@ namespace Apotheosis.Runtime.Rendering.Targets
             RegisterBuiltInsLocked();
         }
 
-        public RenderTargetHandle PreDrawOffscreen => new((byte)BuiltInRenderTarget.PreDrawOffscreen);
-        public RenderTargetHandle AfterTiles => new((byte)BuiltInRenderTarget.AfterTiles);
-        public RenderTargetHandle BeforeProjectiles => new((byte)BuiltInRenderTarget.BeforeProjectiles);
-        public RenderTargetHandle AfterProjectiles => new((byte)BuiltInRenderTarget.AfterProjectiles);
-        public RenderTargetHandle AfterDust => new((byte)BuiltInRenderTarget.AfterDust);
-        public RenderTargetHandle AfterInterface => new((byte)BuiltInRenderTarget.AfterInterface);
+        public RenderTargetHandle PreDrawOffscreen => BuiltInRenderTargets.PreDrawOffscreen;
+        public RenderTargetHandle AfterTiles => BuiltInRenderTargets.AfterTiles;
+        public RenderTargetHandle BeforeProjectiles => BuiltInRenderTargets.BeforeProjectiles;
+        public RenderTargetHandle AfterProjectiles => BuiltInRenderTargets.AfterProjectiles;
+        public RenderTargetHandle AfterDust => BuiltInRenderTargets.AfterDust;
+        public RenderTargetHandle AfterInterface => BuiltInRenderTargets.AfterInterface;
 
-        /// <summary>返回已分配渲染目标槽位的高水位数量（含已注销待复用的空槽）。</summary>
-        public int RegisteredCount => Volatile.Read(ref _count);
+        /// <summary>当前模块加载周期代际号（卸载时递增，用于使跨重载注册凭证失效）。</summary>
+        public int Epoch => Volatile.Read(ref _epoch);
+
+        /// <summary>当前存活渲染目标槽位总数（含 6 个内置主屏槽与活跃动态槽）。</summary>
+        public int ActiveCount => Volatile.Read(ref _activeCount);
 
         /// <summary>空闲 RT 超过该帧数未被租借时自动释放（默认 300 帧）。</summary>
         public int IdleEvictFrames
@@ -99,7 +117,7 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
         /// <summary>通过强类型枚举获取内置渲染目标句柄。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public RenderTargetHandle Get(BuiltInRenderTarget builtIn) => new((byte)builtIn);
+        public RenderTargetHandle Get(BuiltInRenderTarget builtIn) => BuiltInRenderTargets.Get(builtIn);
 
         /// <summary>通过全局唯一名称获取已注册渲染目标句柄；未注册或已释放时抛出异常。</summary>
         public RenderTargetHandle Get(string name)
@@ -115,77 +133,139 @@ namespace Apotheosis.Runtime.Rendering.Targets
         {
             lock (_lock)
             {
-                if (_nameToHandle.TryGetValue(name, out handle) && _slots[handle.Id] is not null)
+                if (_nameToHandle.TryGetValue(name, out handle)
+                    && _slots[handle.Index] is SlotEntry entry
+                    && entry.Generation == handle.Generation)
+                {
                     return true;
+                }
             }
 
-            handle = default;
+            handle = RenderTargetHandle.Invalid;
             return false;
         }
 
-        /// <summary>注册自定义 <see cref="IRenderTarget"/> 并分配 1 字节句柄（同名已注册时返回已有句柄）。</summary>
+        /// <summary>注册自定义 <see cref="IRenderTarget"/> 并返回代际句柄（同名活跃时返回已有句柄）。</summary>
         public RenderTargetHandle Register(IRenderTarget target)
         {
             ArgumentNullException.ThrowIfNull(target);
             ArgumentException.ThrowIfNullOrWhiteSpace(target.Name);
+            if (RenderManager.IsUnloading)
+                return RenderTargetHandle.Invalid;
 
             lock (_lock)
             {
+                if (RenderManager.IsUnloading)
+                    return RenderTargetHandle.Invalid;
+
                 return RegisterLocked(target);
             }
         }
 
-        /// <summary>注册虚拟主屏渲染目标（默认归属 <see cref="RenderTiming.Manual"/>，同名同参数调用幂等返回已有句柄）。</summary>
-        public RenderTargetHandle RegisterVirtualMainScreen(string name, RenderTiming timing = RenderTiming.Manual)
+        /// <summary>注册自定义 <see cref="IRenderTarget"/>，返回代际句柄并输出一对一注册凭证。</summary>
+        public RenderTargetHandle Register(IRenderTarget target, out RenderTargetRegistration registration)
         {
-            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            ArgumentNullException.ThrowIfNull(target);
+            ArgumentException.ThrowIfNullOrWhiteSpace(target.Name);
+            if (RenderManager.IsUnloading)
+            {
+                registration = RenderTargetRegistration.Empty;
+                return RenderTargetHandle.Invalid;
+            }
 
             lock (_lock)
             {
-                if (_nameToHandle.TryGetValue(name, out RenderTargetHandle existing) && _slots[existing.Id] is IRenderTarget occupied)
+                if (RenderManager.IsUnloading)
                 {
-                    if (occupied is MainScreenRenderTarget existingMain && existingMain.Timing == timing)
-                        return existing;
-
-                    throw new InvalidOperationException($"渲染目标名称 \"{name}\" 已被不同类型或不同时机的目标占用。");
+                    registration = RenderTargetRegistration.Empty;
+                    return RenderTargetHandle.Invalid;
                 }
 
-                return RegisterLocked(new MainScreenRenderTarget(name, timing));
+                RenderTargetHandle handle = RegisterLocked(target);
+                registration = new RenderTargetRegistration(this, _epoch, handle);
+                return handle;
             }
         }
 
-        /// <summary>注销动态注册的虚拟主屏渲染目标，并在本帧末回收其槽位供后续复用。</summary>
-        public bool UnregisterVirtualMainScreen(RenderTargetHandle handle)
+        /// <summary>注册虚拟主屏渲染目标，返回代际句柄并输出一对一注册凭证（同名虚拟主屏目标调用幂等返回已有句柄）。</summary>
+        public RenderTargetHandle RegisterVirtualMainScreen(string name, out RenderTargetRegistration registration)
         {
-            // 严格保护固定内置槽位（0..(int)RenderTiming.Manual - 1）
-            if (handle.Id < BuiltInSlotCount)
-                return false;
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+            if (RenderManager.IsUnloading)
+            {
+                registration = RenderTargetRegistration.Empty;
+                return RenderTargetHandle.Invalid;
+            }
 
             lock (_lock)
             {
-                // 仅允许注销虚拟主屏目标，避免误删 PooledFrameRenderTarget / PersistentRenderTarget
-                if (handle.Id >= _count || _slots[handle.Id] is not MainScreenRenderTarget target)
-                    return false;
+                if (RenderManager.IsUnloading)
+                {
+                    registration = RenderTargetRegistration.Empty;
+                    return RenderTargetHandle.Invalid;
+                }
 
-                Volatile.Write(ref _slots[handle.Id], null);
-                if (_nameToHandle.TryGetValue(target.Name, out RenderTargetHandle cur) && cur == handle)
-                    _nameToHandle.Remove(target.Name);
+                if (_nameToHandle.TryGetValue(name, out RenderTargetHandle existing)
+                    && _slots[existing.Index] is SlotEntry occupied
+                    && occupied.Generation == existing.Generation)
+                {
+                    if (occupied.Target is MainScreenRenderTarget)
+                    {
+                        registration = new RenderTargetRegistration(this, _epoch, existing);
+                        return existing;
+                    }
 
-                // 延迟到本帧末 EndFrame 再归还 _freeSlots，防止同帧新目标复用该 ID 导致串绘或被旧句柄误删
-                _pendingFreeSlots.Add(handle.Id);
-                return true;
+                    throw new InvalidOperationException($"渲染目标名称 \"{name}\" 已被非虚拟主屏目标占用。");
+                }
+
+                RenderTargetHandle handle = RegisterLocked(new MainScreenRenderTarget(name));
+                registration = new RenderTargetRegistration(this, _epoch, handle);
+                return handle;
             }
         }
 
-        /// <summary>通过 1 字节句柄解析已注册的 <see cref="IRenderTarget"/>。</summary>
+        /// <summary>注销动态注册的渲染目标槽位，并延迟至帧末回收槽位供下一帧复用。</summary>
+        public bool Unregister(RenderTargetHandle handle) => UnregisterCore(handle, checkEpoch: false, expectedEpoch: 0);
+
+        internal bool Unregister(RenderTargetHandle handle, int expectedEpoch) => UnregisterCore(handle, checkEpoch: true, expectedEpoch: expectedEpoch);
+
+        /// <summary>无锁原子检查渲染目标句柄在当前周期内是否仍存活。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsAlive(RenderTargetHandle handle)
+        {
+            int idx = handle.Index;
+            byte gen = handle.Generation;
+            if (idx == 0 || gen == 0)
+                return false;
+
+            SlotEntry? entry = Volatile.Read(ref _slots[idx]);
+            return entry is not null && entry.Generation == gen;
+        }
+
+        /// <summary>无锁原子检查渲染目标句柄在指定模块周期内是否仍存活。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsAlive(RenderTargetHandle handle, int expectedEpoch)
+        {
+            if (Volatile.Read(ref _epoch) != expectedEpoch)
+                return false;
+
+            return IsAlive(handle);
+        }
+
+        /// <summary>无锁原子解析已注册的 <see cref="IRenderTarget"/>。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGet(RenderTargetHandle handle, [NotNullWhen(true)] out IRenderTarget? target)
         {
-            int id = handle.Id;
-            if (id < Volatile.Read(ref _count))
+            int idx = handle.Index;
+            byte gen = handle.Generation;
+            if (idx != 0 && gen != 0)
             {
-                target = Volatile.Read(ref _slots[id]);
-                return target is not null;
+                SlotEntry? entry = Volatile.Read(ref _slots[idx]);
+                if (entry is not null && entry.Generation == gen)
+                {
+                    target = entry.Target;
+                    return true;
+                }
             }
 
             target = null;
@@ -219,40 +299,61 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
         // ==================== 模式 2：命名帧通道 ====================
 
-        /// <summary>注册命名帧通道（默认当帧首绑清屏为透明），返回 1 字节句柄供 <c>RenderCommand</c> 直接使用。</summary>
-        public RenderTargetHandle RegisterPooledChannel(string name, RenderTiming timing, in RenderTargetDescriptor descriptor)
-            => RegisterPooledChannel(name, timing, in descriptor, Color.Transparent);
+        /// <summary>注册命名帧通道（默认当帧首绑清屏为透明），返回代际句柄供 <c>RenderCommand</c> 直接使用。</summary>
+        public RenderTargetHandle RegisterPooledChannel(string name, in RenderTargetDescriptor descriptor)
+            => RegisterPooledChannelCore(name, in descriptor, Color.Transparent, createRegistration: false, out _);
 
-        /// <summary>注册命名帧通道（支持自定义首绑清屏色；若需跨多阶段重复写入同一通道请使用 <c>PreserveContents</c>）。</summary>
-        public RenderTargetHandle RegisterPooledChannel(string name, RenderTiming timing, in RenderTargetDescriptor descriptor, Color? autoClearColor)
+        /// <summary>注册命名帧通道（支持自定义首绑清屏色）。</summary>
+        public RenderTargetHandle RegisterPooledChannel(string name, in RenderTargetDescriptor descriptor, Color? autoClearColor)
+            => RegisterPooledChannelCore(name, in descriptor, autoClearColor, createRegistration: false, out _);
+
+        /// <summary>注册命名帧通道并输出一对一注册凭证（默认当帧首绑清屏为透明）。</summary>
+        public RenderTargetHandle RegisterPooledChannel(string name, in RenderTargetDescriptor descriptor, out RenderTargetRegistration registration)
+            => RegisterPooledChannelCore(name, in descriptor, Color.Transparent, createRegistration: true, out registration);
+
+        /// <summary>注册命名帧通道并输出一对一注册凭证（支持自定义首绑清屏色）。</summary>
+        public RenderTargetHandle RegisterPooledChannel(string name, in RenderTargetDescriptor descriptor, Color? autoClearColor, out RenderTargetRegistration registration)
+            => RegisterPooledChannelCore(name, in descriptor, autoClearColor, createRegistration: true, out registration);
+
+        private RenderTargetHandle RegisterPooledChannelCore(string name, in RenderTargetDescriptor descriptor, Color? autoClearColor, bool createRegistration, out RenderTargetRegistration registration)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
             descriptor.Validate(nameof(descriptor));
+            if (RenderManager.IsUnloading)
+            {
+                registration = RenderTargetRegistration.Empty;
+                return RenderTargetHandle.Invalid;
+            }
 
             lock (_lock)
             {
+                if (RenderManager.IsUnloading)
+                {
+                    registration = RenderTargetRegistration.Empty;
+                    return RenderTargetHandle.Invalid;
+                }
+
                 if (_channelsByName.TryGetValue(name, out PooledFrameRenderTarget? existing))
                 {
-                    if (existing.Descriptor != descriptor || existing.Timing != timing || existing.AutoClearColor != autoClearColor)
+                    if (existing.Descriptor != descriptor || existing.AutoClearColor != autoClearColor)
                         throw new InvalidOperationException($"命名帧通道 \"{name}\" 已按不同规格注册，禁止以冲突参数重复注册。");
 
+                    registration = createRegistration ? new RenderTargetRegistration(this, _epoch, existing.Handle) : RenderTargetRegistration.Empty;
                     return existing.Handle;
                 }
 
-                if (_nameToHandle.TryGetValue(name, out RenderTargetHandle occupied) && _slots[occupied.Id] is not null)
+                if (_nameToHandle.TryGetValue(name, out RenderTargetHandle occupied)
+                    && _slots[occupied.Index] is SlotEntry occupiedEntry
+                    && occupiedEntry.Generation == occupied.Generation)
+                {
                     throw new InvalidOperationException($"渲染目标名称 \"{name}\" 已被非帧通道目标占用。");
+                }
 
-                var channel = new PooledFrameRenderTarget(this, name, timing, in descriptor, autoClearColor);
+                var channel = new PooledFrameRenderTarget(this, name, in descriptor, autoClearColor);
                 RenderTargetHandle handle = RegisterLocked(channel);
                 channel.Handle = handle;
                 _channelsByName[name] = channel;
-#if DEBUG
-                if (timing is RenderTiming.AfterTiles or RenderTiming.BeforeProjectiles or RenderTiming.AfterProjectiles or RenderTiming.AfterDust)
-                {
-                    _logger?.Warn($"[RenderTargetModule] 离屏通道 \"{name}\" 注册在 {timing}（位于 Main.screenTarget 世界捕获中途），" +
-                                  "FNA 重绑 DiscardContents 目标可能清空屏幕，请优先改用 RenderTiming.PreDrawOffscreen。");
-                }
-#endif
+                registration = createRegistration ? new RenderTargetRegistration(this, _epoch, handle) : RenderTargetRegistration.Empty;
                 return handle;
             }
         }
@@ -266,7 +367,7 @@ namespace Apotheosis.Runtime.Rendering.Targets
             }
         }
 
-        /// <summary>按 1 字节句柄获取已注册的命名帧通道。</summary>
+        /// <summary>按句柄获取已注册的命名帧通道。</summary>
         public bool TryGetChannel(RenderTargetHandle handle, [NotNullWhen(true)] out PooledFrameRenderTarget? channel)
         {
             if (TryGet(handle, out IRenderTarget? target) && target is PooledFrameRenderTarget pooled)
@@ -282,7 +383,7 @@ namespace Apotheosis.Runtime.Rendering.Targets
         // ==================== 模式 3：跨帧持久 RT ====================
 
         /// <summary>获取或创建按键索引的跨帧持久渲染目标。</summary>
-        public PersistentRenderTarget AcquirePersistent(string key, in RenderTargetDescriptor descriptor, RenderTiming timing = RenderTiming.PreDrawOffscreen)
+        public PersistentRenderTarget AcquirePersistent(string key, in RenderTargetDescriptor descriptor)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(key);
             descriptor.Validate(nameof(descriptor));
@@ -292,13 +393,13 @@ namespace Apotheosis.Runtime.Rendering.Targets
             {
                 if (_persistentByKey.TryGetValue(key, out PersistentRenderTarget? existing))
                 {
-                    if (existing.Descriptor != descriptor || existing.Timing != timing)
+                    if (existing.Descriptor != descriptor)
                         throw new InvalidOperationException($"跨帧持久 RT \"{key}\" 已按不同规格创建，请先调用 ReleasePersistent 或保持一致参数。");
 
                     return existing;
                 }
 
-                var persistent = new PersistentRenderTarget(this, key, in descriptor, timing);
+                var persistent = new PersistentRenderTarget(this, key, in descriptor);
                 _persistentByKey[key] = persistent;
                 return persistent;
             }
@@ -322,9 +423,14 @@ namespace Apotheosis.Runtime.Rendering.Targets
                 if (!_persistentByKey.Remove(key, out removed))
                     return false;
 
-                // 若曾通过 Targets.Register 绑定过 1B 槽位，同步清空避免残留已销毁僵尸槽位
-                if (_nameToHandle.TryGetValue(key, out RenderTargetHandle handle) && ReferenceEquals(_slots[handle.Id], removed))
-                    Volatile.Write(ref _slots[handle.Id], null);
+                // 若曾通过 Register 占槽，同步走 Unregister 完整回收槽位与名称索引，杜绝异名泄漏
+                if (_nameToHandle.TryGetValue(key, out RenderTargetHandle handle)
+                    && _slots[handle.Index] is SlotEntry slotEntry
+                    && slotEntry.Generation == handle.Generation
+                    && ReferenceEquals(slotEntry.Target, removed))
+                {
+                    UnregisterLocked(handle);
+                }
             }
 
             removed.Dispose();
@@ -421,19 +527,6 @@ namespace Apotheosis.Runtime.Rendering.Targets
         }
 
         // ==================== 内部协作接口 ====================
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal bool TryGetTiming(RenderTargetHandle handle, out RenderTiming timing)
-        {
-            if (TryGet(handle, out IRenderTarget? target))
-            {
-                timing = target.Timing;
-                return true;
-            }
-
-            timing = default;
-            return false;
-        }
 
         internal bool IsLeaseValid(PooledEntry entry, int poolEpoch, int leaseToken)
         {
@@ -645,12 +738,11 @@ namespace Apotheosis.Runtime.Rendering.Targets
                 }
 #endif
 
-                // 4. 将本帧注销的动态目标槽位统一归还空闲栈复用（RenderManager 保证 Commands.EndFrame 先于此执行）
+                // 4. 将本帧注销的动态目标槽位统一归还空闲表复用（RenderManager 保证 Commands.EndFrame 先于此执行）
                 if (_pendingFreeSlots.Count > 0)
                 {
-                    for (int i = 0; i < _pendingFreeSlots.Count; i++)
-                        _freeSlots.Push(_pendingFreeSlots[i]);
-                    _pendingFreeSlots.Clear();
+                    _freeSlots.AddRange(_pendingFreeSlots.AsReadOnlySpan());
+                    _pendingFreeSlots.Clear(clearReferences: false);
                 }
             }
         }
@@ -663,9 +755,15 @@ namespace Apotheosis.Runtime.Rendering.Targets
         {
             lock (_lock)
             {
-                _pendingFreeSlots.Clear();
-                if (_count == 0)
-                    RegisterBuiltInsLocked();
+                _pendingFreeSlots.Clear(clearReferences: false);
+                for (int i = 1; i < FirstDynamicSlot; i++)
+                {
+                    if (_slots[i] is null)
+                    {
+                        RegisterBuiltInsLocked();
+                        break;
+                    }
+                }
             }
         }
 
@@ -676,20 +774,28 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
             lock (_lock)
             {
+                Interlocked.Increment(ref _epoch);
                 Interlocked.Increment(ref _poolEpoch);
                 _resolutionEpoch++;
 
-                int count = _count;
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < RenderTargetHandle.MaxSlots; i++)
                 {
-                    IRenderTarget? target = _slots[i];
-                    // PersistentRenderTarget 统一由 _persistentByKey 收集释放，避免重复入队
-                    if (target is not null && !target.IsMainScreen && target is not PersistentRenderTarget)
+                    SlotEntry? entry = _slots[i];
+                    if (entry is not null)
                     {
-                        targetsToDispose ??= new List<IRenderTarget>();
-                        targetsToDispose.Add(target);
+                        IRenderTarget target = entry.Target;
+                        // PersistentRenderTarget 统一由 _persistentByKey 收集释放，避免重复入队
+                        if (!target.IsMainScreen && target is not PersistentRenderTarget)
+                        {
+                            targetsToDispose ??= new List<IRenderTarget>();
+                            targetsToDispose.Add(target);
+                        }
+
+                        if (i >= FirstDynamicSlot)
+                            _generations[i] = NextGeneration(entry.Generation);
+
+                        Volatile.Write(ref _slots[i], null);
                     }
-                    _slots[i] = null;
                 }
 
                 foreach (PersistentRenderTarget persistent in _persistentByKey.Values)
@@ -724,9 +830,10 @@ namespace Apotheosis.Runtime.Rendering.Targets
                 _activeEntries.Clear();
                 _idleBuckets.Clear();
                 _activeChannelsThisFrame.Clear();
-                _freeSlots.Clear();
-                _pendingFreeSlots.Clear();
-                Volatile.Write(ref _count, 0);
+                _freeSlots.Clear(clearReferences: false);
+                _pendingFreeSlots.Clear(clearReferences: false);
+                _nextNewSlot = FirstDynamicSlot;
+                Volatile.Write(ref _activeCount, 0);
 
                 _refWidth = 0;
                 _refHeight = 0;
@@ -766,40 +873,96 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
         // ==================== 内部实现 ====================
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static byte NextGeneration(byte generation)
+            => generation >= RenderTargetHandle.MaxGeneration ? (byte)1 : (byte)(generation + 1);
+
+        private bool UnregisterCore(RenderTargetHandle handle, bool checkEpoch, int expectedEpoch)
+        {
+            // 拒绝无效句柄与固定内置槽位（1..6）
+            if (handle.Index < FirstDynamicSlot || handle.Generation == 0)
+                return false;
+
+            if (checkEpoch && Volatile.Read(ref _epoch) != expectedEpoch)
+                return false;
+
+            lock (_lock)
+            {
+                if (checkEpoch && _epoch != expectedEpoch)
+                    return false;
+
+                return UnregisterLocked(handle);
+            }
+        }
+
+        private bool UnregisterLocked(RenderTargetHandle handle)
+        {
+            int idx = handle.Index;
+            byte gen = handle.Generation;
+            if (idx < FirstDynamicSlot || gen == 0)
+                return false;
+
+            SlotEntry? entry = _slots[idx];
+            if (entry is null || entry.Generation != gen)
+                return false;
+
+            Volatile.Write(ref _slots[idx], null);
+            if (_nameToHandle.TryGetValue(entry.Target.Name, out RenderTargetHandle mapped) && mapped == handle)
+                _nameToHandle.Remove(entry.Target.Name);
+            if (entry.Target is PooledFrameRenderTarget channel
+                && _channelsByName.TryGetValue(channel.Name, out PooledFrameRenderTarget? mappedChannel)
+                && ReferenceEquals(mappedChannel, channel))
+            {
+                _channelsByName.Remove(channel.Name);
+            }
+
+            _generations[idx] = NextGeneration(gen);
+            Interlocked.Decrement(ref _activeCount);
+
+            // 延迟到本帧末 EndFrame 再归还 _freeSlots，防止同帧新目标复用该索引导致串绘
+            ushort slotIndex = (ushort)idx;
+            _pendingFreeSlots.Add(in slotIndex);
+            return true;
+        }
+
         private RenderTargetHandle RegisterLocked(IRenderTarget target)
         {
             if (_nameToHandle.TryGetValue(target.Name, out RenderTargetHandle existing))
             {
-                // 同名槽位若已被 ReleasePersistent 释放，直接覆写复用原 1B 槽位，避免泄漏 Handle ID
-                if (_slots[existing.Id] is null)
-                    Volatile.Write(ref _slots[existing.Id], target);
+                SlotEntry? existingEntry = _slots[existing.Index];
+                if (existingEntry is not null && existingEntry.Generation == existing.Generation)
+                    return existing;
 
-                return existing;
+                _nameToHandle.Remove(target.Name);
             }
 
-            // 优先复用已注销动态目标归还的空闲槽位，仅在空闲栈为空时推进 _count 分配新槽
-            byte slotId;
-            bool allocatedNew = false;
+            // 优先复用已注销动态目标归还的空闲槽位，仅在空闲表为空时推进 _nextNewSlot 分配新槽
+            ushort slotIndex;
             if (_freeSlots.Count > 0)
             {
-                slotId = _freeSlots.Pop();
+                int lastIdx = _freeSlots.Count - 1;
+                slotIndex = _freeSlots[lastIdx];
+                _freeSlots.SetCount(lastIdx, clearReferences: false);
             }
             else
             {
-                int nextSlot = _count;
-                if (nextSlot >= MaxTargets)
-                    throw new InvalidOperationException($"渲染目标数量已达 1 字节 RenderTargetHandle 上限 ({MaxTargets})。");
+                if (_nextNewSlot >= RenderTargetHandle.MaxSlots)
+                    throw new InvalidOperationException($"渲染目标数量已达 RenderTargetHandle 上限 ({RenderTargetHandle.MaxSlots})。");
 
-                slotId = (byte)nextSlot;
-                allocatedNew = true;
+                slotIndex = (ushort)_nextNewSlot++;
             }
 
-            var handle = new RenderTargetHandle(slotId);
-            Volatile.Write(ref _slots[slotId], target);
-            if (allocatedNew)
-                Volatile.Write(ref _count, slotId + 1);
+            byte gen = _generations[slotIndex];
+            if (gen == 0)
+            {
+                gen = 1;
+                _generations[slotIndex] = 1;
+            }
 
+            RenderTargetHandle handle = RenderTargetHandle.Create(slotIndex, gen);
+            Volatile.Write(ref _slots[slotIndex], new SlotEntry(target, gen));
             _nameToHandle[target.Name] = handle;
+            Interlocked.Increment(ref _activeCount);
             return handle;
         }
 
@@ -1040,22 +1203,24 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
         private void RegisterBuiltInsLocked()
         {
-            RegisterFixedBuiltInLocked(BuiltInRenderTarget.PreDrawOffscreen, BuiltInRenderTargetNames.PreDrawOffscreen, RenderTiming.PreDrawOffscreen);
-            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterTiles, BuiltInRenderTargetNames.AfterTiles, RenderTiming.AfterTiles);
-            RegisterFixedBuiltInLocked(BuiltInRenderTarget.BeforeProjectiles, BuiltInRenderTargetNames.BeforeProjectiles, RenderTiming.BeforeProjectiles);
-            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterProjectiles, BuiltInRenderTargetNames.AfterProjectiles, RenderTiming.AfterProjectiles);
-            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterDust, BuiltInRenderTargetNames.AfterDust, RenderTiming.AfterDust);
-            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterInterface, BuiltInRenderTargetNames.AfterInterface, RenderTiming.AfterInterface);
+            RegisterFixedBuiltInLocked(BuiltInRenderTarget.PreDrawOffscreen, BuiltInRenderTargetNames.PreDrawOffscreen);
+            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterTiles, BuiltInRenderTargetNames.AfterTiles);
+            RegisterFixedBuiltInLocked(BuiltInRenderTarget.BeforeProjectiles, BuiltInRenderTargetNames.BeforeProjectiles);
+            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterProjectiles, BuiltInRenderTargetNames.AfterProjectiles);
+            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterDust, BuiltInRenderTargetNames.AfterDust);
+            RegisterFixedBuiltInLocked(BuiltInRenderTarget.AfterInterface, BuiltInRenderTargetNames.AfterInterface);
         }
 
-        private void RegisterFixedBuiltInLocked(BuiltInRenderTarget id, string name, RenderTiming timing)
+        private void RegisterFixedBuiltInLocked(BuiltInRenderTarget id, string name)
         {
-            int slot = (byte)id;
-            var target = new MainScreenRenderTarget(name, timing);
-            Volatile.Write(ref _slots[slot], target);
-            _nameToHandle[name] = new RenderTargetHandle((byte)slot);
-            if (slot + 1 > _count)
-                Volatile.Write(ref _count, slot + 1);
+            RenderTargetHandle handle = BuiltInRenderTargets.Get(id);
+            int slot = handle.Index;
+            var target = new MainScreenRenderTarget(name);
+            _generations[slot] = 1;
+            if (_slots[slot] is null)
+                Interlocked.Increment(ref _activeCount);
+            Volatile.Write(ref _slots[slot], new SlotEntry(target, 1));
+            _nameToHandle[name] = handle;
         }
     }
 }

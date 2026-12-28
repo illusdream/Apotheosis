@@ -19,13 +19,11 @@ namespace Apotheosis.Runtime.Rendering.Players
     public sealed class PlayerLayerRenderModule
     {
         private const int MaxPlayerSlots = 256;
-        private const int MaxTargets = byte.MaxValue + 1;
         private const int SentinelRectX = int.MinValue;
 
         private readonly object _lock = new();
-
-        // 固定内置槽占用 0..(int)RenderTiming.Manual - 1，动态虚拟主屏目标 Id >= 6，故 Id != 0 直接标识已注册
-        private readonly RenderTargetHandle[] _slotTargets = new RenderTargetHandle[MaxPlayerSlots * PlayerRenderSlotConstants.Count];
+        private readonly RenderTargetRegistration?[] _registrations = new RenderTargetRegistration?[MaxPlayerSlots * PlayerRenderSlotConstants.Count];
+        private readonly ulong[] _activePlayerMask = new ulong[MaxPlayerSlots / 64];
         private int _registeredTotal;
         private readonly List<DrawData> _sliceScratch = new(64);
         private bool _hooked;
@@ -46,21 +44,33 @@ namespace Apotheosis.Runtime.Rendering.Players
                 throw new ArgumentOutOfRangeException(nameof(playerIndex), playerIndex, $"玩家索引超出有效范围 [0, {MaxPlayerSlots - 1}]。");
             if ((uint)slot >= (uint)PlayerRenderSlotConstants.Count)
                 throw new ArgumentOutOfRangeException(nameof(slot), slot, $"玩家渲染槽位超出有效范围 [0, {PlayerRenderSlotConstants.Count - 1}]。");
+            if (RenderManager.IsUnloading)
+                return RenderTargetHandle.Invalid;
 
             int index = GetFlatIndex(playerIndex, slot);
-            RenderTargetHandle existing = _slotTargets[index];
-            if (existing.Id != 0)
-                return existing;
+            RenderTargetRegistration? existing = Volatile.Read(ref _registrations[index]);
+            if (existing is not null && existing.TryGetHandle(out RenderTargetHandle handle))
+                return handle;
 
             lock (_lock)
             {
-                existing = _slotTargets[index];
-                if (existing.Id != 0)
-                    return existing;
+                if (RenderManager.IsUnloading)
+                    return RenderTargetHandle.Invalid;
 
-                RenderTargetHandle created = RenderManager.Targets.RegisterVirtualMainScreen($"PlayerLayer:{playerIndex}:{(int)slot}", RenderTiming.Manual);
-                _slotTargets[index] = created;
-                Interlocked.Increment(ref _registeredTotal);
+                existing = _registrations[index];
+                if (existing is not null && existing.TryGetHandle(out handle))
+                    return handle;
+
+                bool hadStale = existing is not null;
+                RenderTargetHandle created = RenderManager.Targets.RegisterVirtualMainScreen($"PlayerLayer:{playerIndex}:{(int)slot}", out RenderTargetRegistration registration);
+                if (!created.IsValid)
+                    return RenderTargetHandle.Invalid;
+
+                Volatile.Write(ref _registrations[index], registration);
+                if (!hadStale)
+                    Interlocked.Increment(ref _registeredTotal);
+
+                _activePlayerMask[playerIndex >> 6] |= 1UL << (playerIndex & 63);
                 return created;
             }
         }
@@ -70,47 +80,74 @@ namespace Apotheosis.Runtime.Rendering.Players
         {
             if ((uint)playerIndex < (uint)MaxPlayerSlots && (uint)slot < (uint)PlayerRenderSlotConstants.Count)
             {
-                RenderTargetHandle existing = _slotTargets[GetFlatIndex(playerIndex, slot)];
-                if (existing.Id != 0)
-                {
-                    handle = existing;
+                RenderTargetRegistration? reg = Volatile.Read(ref _registrations[GetFlatIndex(playerIndex, slot)]);
+                if (reg is not null && reg.TryGetHandle(out handle))
                     return true;
-                }
             }
 
-            handle = default;
+            handle = RenderTargetHandle.Invalid;
             return false;
         }
 
         /// <summary>释放指定玩家已分配的全部槽位虚拟目标句柄（幂等）。</summary>
         public void ReleasePlayer(int playerIndex)
         {
-            if ((uint)playerIndex >= (uint)MaxPlayerSlots)
+            if (Volatile.Read(ref _registeredTotal) == 0 || (uint)playerIndex >= (uint)MaxPlayerSlots)
                 return;
 
-            Span<byte> toUnregister = stackalloc byte[PlayerRenderSlotConstants.Count];
-            int count = 0;
-
+            // 与 GetTarget() 保持同一严格无环锁序：PlayerLayer._lock -> RenderTargetModule._lock
             lock (_lock)
             {
                 int baseIndex = playerIndex * PlayerRenderSlotConstants.Count;
+                int count = 0;
                 for (int i = 0; i < PlayerRenderSlotConstants.Count; i++)
                 {
-                    RenderTargetHandle handle = _slotTargets[baseIndex + i];
-                    if (handle.Id == 0)
+                    RenderTargetRegistration? reg = _registrations[baseIndex + i];
+                    if (reg is null)
                         continue;
 
-                    _slotTargets[baseIndex + i] = default;
-                    toUnregister[count++] = handle.Id;
+                    Volatile.Write(ref _registrations[baseIndex + i], null);
+                    reg.Unregister();
+                    count++;
                 }
 
+                _activePlayerMask[playerIndex >> 6] &= ~(1UL << (playerIndex & 63));
                 if (count > 0)
                     Interlocked.Add(ref _registeredTotal, -count);
             }
+        }
 
-            // 锁外注销虚拟目标，避免跨模块锁嵌套
-            for (int i = 0; i < count; i++)
-                RenderManager.Targets.UnregisterVirtualMainScreen(new RenderTargetHandle(toUnregister[i]));
+        /// <summary>扫描已登记玩家位图并回收失活玩家的全部虚拟主屏目标（联机兜底清理）。</summary>
+        internal void CleanupInactivePlayers()
+        {
+            if (Volatile.Read(ref _registeredTotal) == 0)
+                return;
+
+            Player[]? players = Main.player;
+            if (players is null)
+                return;
+
+            Span<int> inactivePlayers = stackalloc int[MaxPlayerSlots];
+            int inactiveCount = 0;
+
+            lock (_lock)
+            {
+                for (int wordIdx = 0; wordIdx < _activePlayerMask.Length; wordIdx++)
+                {
+                    ulong bits = _activePlayerMask[wordIdx];
+                    while (bits != 0)
+                    {
+                        int bit = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                        bits &= bits - 1;
+                        int playerIndex = (wordIdx << 6) | bit;
+                        if ((uint)playerIndex >= (uint)players.Length || players[playerIndex] is not { active: true })
+                            inactivePlayers[inactiveCount++] = playerIndex;
+                    }
+                }
+            }
+
+            for (int i = 0; i < inactiveCount; i++)
+                ReleasePlayer(inactivePlayers[i]);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -119,8 +156,8 @@ namespace Apotheosis.Runtime.Rendering.Players
             if (Volatile.Read(ref _registeredTotal) == 0 || (uint)playerIndex >= (uint)MaxPlayerSlots || (uint)slot >= (uint)PlayerRenderSlotConstants.Count)
                 return false;
 
-            RenderTargetHandle handle = _slotTargets[GetFlatIndex(playerIndex, slot)];
-            return handle.Id != 0 && RenderManager.Commands.HasPendingManualCommands(handle);
+            RenderTargetRegistration? reg = Volatile.Read(ref _registrations[GetFlatIndex(playerIndex, slot)]);
+            return reg is not null && reg.TryGetHandle(out RenderTargetHandle handle) && RenderManager.Commands.HasPendingCommands(handle);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -133,8 +170,8 @@ namespace Apotheosis.Runtime.Rendering.Players
             RenderCommandModule commands = RenderManager.Commands;
             for (int i = 0; i < PlayerRenderSlotConstants.Count; i++)
             {
-                RenderTargetHandle handle = _slotTargets[baseIndex + i];
-                if (handle.Id != 0 && commands.HasPendingManualCommands(handle))
+                RenderTargetRegistration? reg = Volatile.Read(ref _registrations[baseIndex + i]);
+                if (reg is not null && reg.TryGetHandle(out RenderTargetHandle handle) && commands.HasPendingCommands(handle))
                     return true;
             }
 
@@ -200,28 +237,22 @@ namespace Apotheosis.Runtime.Rendering.Players
 
         internal void Clear()
         {
-            // 1 字节 RenderTargetHandle 上限 256 个槽位，栈上收集后锁外批量注销（0 GC、无跨模块锁嵌套）
-            Span<byte> toUnregister = stackalloc byte[MaxTargets];
-            int count = 0;
-
+            // 与 GetTarget() 保持同一严格无环锁序：PlayerLayer._lock -> RenderTargetModule._lock
             lock (_lock)
             {
-                for (int i = 0; i < _slotTargets.Length; i++)
+                for (int i = 0; i < _registrations.Length; i++)
                 {
-                    RenderTargetHandle handle = _slotTargets[i];
-                    if (handle.Id == 0)
+                    RenderTargetRegistration? reg = _registrations[i];
+                    if (reg is null)
                         continue;
 
-                    _slotTargets[i] = default;
-                    if (count < toUnregister.Length)
-                        toUnregister[count++] = handle.Id;
+                    Volatile.Write(ref _registrations[i], null);
+                    reg.Unregister();
                 }
 
+                Array.Clear(_activePlayerMask);
                 Volatile.Write(ref _registeredTotal, 0);
             }
-
-            for (int i = 0; i < count; i++)
-                RenderManager.Targets.UnregisterVirtualMainScreen(new RenderTargetHandle(toUnregister[i]));
         }
 
         internal void Unload()
@@ -354,8 +385,8 @@ namespace Apotheosis.Runtime.Rendering.Players
 
         private void FlushPlayerSlot(int playerIndex, PlayerRenderSlot slot)
         {
-            RenderTargetHandle slotTarget = _slotTargets[GetFlatIndex(playerIndex, slot)];
-            if (slotTarget.Id != 0 && RenderManager.Commands.HasPendingManualCommands(slotTarget))
+            RenderTargetRegistration? reg = Volatile.Read(ref _registrations[GetFlatIndex(playerIndex, slot)]);
+            if (reg is not null && reg.TryGetHandle(out RenderTargetHandle slotTarget) && RenderManager.Commands.HasPendingCommands(slotTarget))
                 FlushSlotAndRestoreSpriteBatch(slotTarget);
         }
 
@@ -363,7 +394,7 @@ namespace Apotheosis.Runtime.Rendering.Players
         {
             try
             {
-                RenderManager.FlushTargetSafe(slotTarget);
+                RenderManager.FlushSafe(slotTarget);
             }
             finally
             {
@@ -373,7 +404,7 @@ namespace Apotheosis.Runtime.Rendering.Players
 
         private static void RestoreSpriteBatchState()
         {
-            // FlushTargetSafe 会改写 GraphicsDevice 状态与着色器，刷出后须恢复 FNA SpriteBatch 状态供后续切片继续绘制
+            // FlushSafe 会改写 GraphicsDevice 状态与着色器，刷出后须恢复 FNA SpriteBatch 状态供后续切片继续绘制
             if (Main.spriteBatch is { } sb)
                 PrepSpriteBatchRenderState(sb);
 

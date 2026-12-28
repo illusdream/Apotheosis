@@ -44,7 +44,7 @@ namespace Apotheosis.Runtime.Rendering.Instances
 
         /// <summary>从内部对象池借用并注册一个圆形擦除遮罩渲染实例，失败或卸载期间返回 <c>null</c>。</summary>
         public static CircleRingMaskRenderInstance? Create(float radius = 0f, float feather = 0f, float opacity = 1f,
-            TransformHandle transformNodeHandle = default, RenderTargetHandle? target = null, byte subLayer = 0, short sortOrder = 0)
+            TransformHandle transformNodeHandle = default, RenderTargetHandle? target = null, byte subLayer = 0, sbyte sortOrder = 0)
         {
             if (Main.dedServ || RenderManager.IsUnloading)
                 return null;

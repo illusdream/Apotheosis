@@ -173,12 +173,16 @@ namespace Apotheosis.Runtime.Rendering
                     return;
 
                 PostProcess.StepAnimations(1f / 60f);
+
+                // 联机失活玩家兜底清理，防止异常断线残留玩家夹层虚拟目标槽位
+                if (PlayerLayers.RegisteredCount > 0)
+                    PlayerLayers.CleanupInactivePlayers();
             }
         }
 
         public override void PostDrawTiles()
         {
-            FlushTimingSafe(RenderTiming.AfterTiles);
+            FlushSafe(Targets.AfterTiles);
         }
 
         public override void OnWorldUnload()
@@ -364,9 +368,11 @@ namespace Apotheosis.Runtime.Rendering
                 PostProcess.NotifyPreDrawViewEffects(Main.GameViewMatrix.Effects);
                 InvokePreDrawOffscreenSafe();
                 ExecuteSigilOffscreenSafe();
+                // PreDrawOffscreen 早于本帧 LightTiles，受光着色器此时使用上一帧光照图或纯白回退图
+                FlushSafe(Targets.PreDrawOffscreen);
+                PostProcess.FlushOffscreenMasks();
+                _contextCaptured = false;
             }
-            // PreDrawOffscreen 早于本帧 LightTiles，受光着色器此时使用上一帧光照图或纯白回退图
-            FlushTimingSafe(RenderTiming.PreDrawOffscreen, invalidateAfter: true);
         }
 
         private static void ExecuteSigilOffscreenSafe()
@@ -444,15 +450,15 @@ namespace Apotheosis.Runtime.Rendering
 
         private static void Hook_DrawProjectiles(On_Main.orig_DrawProjectiles orig, Main self)
         {
-            FlushTimingSafe(RenderTiming.BeforeProjectiles);
+            FlushSafe(Targets.BeforeProjectiles);
             orig(self);
-            FlushTimingSafe(RenderTiming.AfterProjectiles);
+            FlushSafe(Targets.AfterProjectiles);
         }
 
         private static void Hook_DrawDust(On_Main.orig_DrawDust orig, Main self)
         {
             orig(self);
-            FlushTimingSafe(RenderTiming.AfterDust);
+            FlushSafe(Targets.AfterDust);
         }
 
         private static void Hook_FilterManager_EndCapture(On_FilterManager.orig_EndCapture_RenderTarget2D_RenderTarget2D_RenderTarget2D orig,
@@ -479,13 +485,17 @@ namespace Apotheosis.Runtime.Rendering
         {
             orig(self, gameTime);
             // DrawInterface 位于 EndCapture 之后（后备缓冲），刷新视口上下文避免沿用离屏 screenTarget 尺寸
-            FlushTimingSafe(RenderTiming.AfterInterface, invalidateBefore: true);
+            FlushSafe(Targets.AfterInterface, invalidateBefore: true);
         }
 
-        /// <summary>在生命周期锁保护下按目标粒度刷出 <see cref="RenderTiming.Manual"/> 目标的待渲染批次。</summary>
-        internal static void FlushTargetSafe(RenderTargetHandle target)
+        /// <summary>在生命周期锁保护下按目标句柄刷出待渲染命令与合批数据。</summary>
+        public static void FlushSafe(RenderTargetHandle target, bool invalidateBefore = false, bool invalidateAfter = false)
         {
-            if (_unloading || Main.dedServ || !Commands.HasPendingManualCommands(target))
+            if (_unloading || Main.dedServ || !target.IsValid)
+                return;
+
+            // 无后置上下文失效诉求且目标无待刷数据时直接零锁短路（invalidateBefore 仅服务于本次 Flush）
+            if (!invalidateAfter && !Commands.HasPendingCommands(target))
                 return;
 
             lock (_lifecycleLock)
@@ -493,24 +503,10 @@ namespace Apotheosis.Runtime.Rendering
                 if (_unloading || Main.dedServ)
                     return;
 
-                Commands.FlushTarget(target);
-            }
-        }
-
-        private static void FlushTimingSafe(RenderTiming timing, bool invalidateBefore = false, bool invalidateAfter = false)
-        {
-            if (_unloading || Main.dedServ)
-                return;
-
-            lock (_lifecycleLock)
-            {
-                if (_unloading)
-                    return;
-
                 if (invalidateBefore)
                     _contextCaptured = false;
 
-                Commands.Flush(timing);
+                Commands.Flush(target);
 
                 if (invalidateAfter)
                     _contextCaptured = false;

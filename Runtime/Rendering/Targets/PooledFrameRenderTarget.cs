@@ -20,20 +20,18 @@ namespace Apotheosis.Runtime.Rendering.Targets
         private bool _trackedThisFrame;
         private bool _disposed;
 
-        internal PooledFrameRenderTarget(RenderTargetModule owner, string name, RenderTiming timing, in RenderTargetDescriptor descriptor, Color? autoClearColor)
+        internal PooledFrameRenderTarget(RenderTargetModule owner, string name, in RenderTargetDescriptor descriptor, Color? autoClearColor)
         {
             _owner = owner;
             Name = name;
-            Timing = timing;
             _descriptor = descriptor;
             AutoClearColor = autoClearColor;
         }
 
         public string Name { get; }
-        public RenderTiming Timing { get; }
         public bool IsMainScreen => false;
 
-        /// <summary>所属的 1 字节渲染目标句柄。</summary>
+        /// <summary>所属的渲染目标句柄。</summary>
         public RenderTargetHandle Handle { get; internal set; }
 
         /// <summary>渲染目标规格描述符。</summary>

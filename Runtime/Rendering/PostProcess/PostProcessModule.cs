@@ -96,7 +96,7 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
             get
             {
                 if (RenderManager.IsUnloading)
-                    return default;
+                    return RenderTargetHandle.Invalid;
                 EnsureChannelsRegistered();
                 return _bloomMaskHandle;
             }
@@ -108,7 +108,7 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
             get
             {
                 if (RenderManager.IsUnloading)
-                    return default;
+                    return RenderTargetHandle.Invalid;
                 EnsureChannelsRegistered();
                 return _distortionMaskHandle;
             }
@@ -223,8 +223,8 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
             lock (_lock)
             {
                 _channelsRegistered = false;
-                _bloomMaskHandle = default;
-                _distortionMaskHandle = default;
+                _bloomMaskHandle = RenderTargetHandle.Invalid;
+                _distortionMaskHandle = RenderTargetHandle.Invalid;
                 _hdrProbed = false;
                 _effectiveHdrFormat = SurfaceFormat.HalfVector4;
                 _distortionFormat = SurfaceFormat.HalfVector4;
@@ -259,13 +259,23 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
             return _effectiveHdrFormat;
         }
 
+        internal void FlushOffscreenMasks()
+        {
+            // 仅在通道已注册时刷出，避免未初始化阶段误触发懒注册
+            if (!Volatile.Read(ref _channelsRegistered))
+                return;
+
+            RenderManager.FlushSafe(_bloomMaskHandle);
+            RenderManager.FlushSafe(_distortionMaskHandle);
+        }
+
         internal void Unload()
         {
             lock (_lock)
             {
                 _channelsRegistered = false;
-                _bloomMaskHandle = default;
-                _distortionMaskHandle = default;
+                _bloomMaskHandle = RenderTargetHandle.Invalid;
+                _distortionMaskHandle = RenderTargetHandle.Invalid;
                 _hdrProbed = false;
                 _lastPreDrawViewEffects = SpriteEffects.None;
                 _lastStats = new PostProcessStats(false, false, false, false, false, 0, 0, _effectiveHdrFormat);
@@ -581,11 +591,11 @@ namespace Apotheosis.Runtime.Rendering.PostProcess
                 if (RenderManager.IsUnloading || _channelsRegistered)
                     return;
 
-                // 必须挂在 PreDrawOffscreen（FilterManager.BeginCapture 之前），避免世界绘制中途重绑 DiscardContents 的 Main.screenTarget 触发 FNA 清黑
+                // 由 RenderManager.Hook_DoDraw_UpdateCameraPosition 显式在 BeginCapture 前刷出，避免世界绘制中途重绑 DiscardContents 触发清黑
                 RenderTargetDescriptor bloomDesc = RenderTargetDescriptor.ScreenRelative(scale: 1f, format: _effectiveHdrFormat);
                 RenderTargetDescriptor distortionDesc = RenderTargetDescriptor.ScreenRelative(scale: 1f, format: _distortionFormat);
-                _bloomMaskHandle = RenderManager.Targets.RegisterPooledChannel(PostProcessTargets.BloomMask, RenderTiming.PreDrawOffscreen, in bloomDesc, Color.Transparent);
-                _distortionMaskHandle = RenderManager.Targets.RegisterPooledChannel(PostProcessTargets.DistortionMask, RenderTiming.PreDrawOffscreen, in distortionDesc, Color.Transparent);
+                _bloomMaskHandle = RenderManager.Targets.RegisterPooledChannel(PostProcessTargets.BloomMask, in bloomDesc, Color.Transparent);
+                _distortionMaskHandle = RenderManager.Targets.RegisterPooledChannel(PostProcessTargets.DistortionMask, in distortionDesc, Color.Transparent);
                 Volatile.Write(ref _channelsRegistered, true);
             }
         }

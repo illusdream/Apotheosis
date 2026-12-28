@@ -21,7 +21,7 @@ namespace Apotheosis.Runtime.Rendering.Instances
         public byte SubLayer { get; set; }
 
         /// <summary>同子层内排序键。</summary>
-        public short SortOrder { get; set; }
+        public sbyte SortOrder { get; set; }
 
         /// <summary>是否参与每帧自动提交。</summary>
         [Bindable]

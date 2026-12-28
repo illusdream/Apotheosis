@@ -20,22 +20,6 @@ namespace Apotheosis.Runtime.Rendering.Targets
         private const float DefaultBloomThreshold = 0.8f;
         private const float DefaultBloomIntensity = 1.0f;
 
-        // 轻量逻辑阶段目标：IsMainScreen=true 确保 ExecuteBatches 零 SetRenderTarget 切换与零 OnBound，直接绘制至外层已绑定的共享 HDR RT
-        private sealed class StageTarget : IRenderTarget
-        {
-            public string Name { get; }
-            public RenderTiming Timing => RenderTiming.Manual;
-            public bool IsMainScreen => true;
-
-            public StageTarget(string name) => Name = name;
-
-            public RenderTarget2D? Resolve(GraphicsDevice graphicsDevice) => null;
-
-            public void OnBound(GraphicsDevice graphicsDevice) { }
-
-            public void Dispose() { }
-        }
-
         private bool _initialized;
         private bool _hdrChannelRegistered;
         private RenderTargetHandle _hdrChannelHandle;
@@ -64,9 +48,10 @@ namespace Apotheosis.Runtime.Rendering.Targets
             if (Main.dedServ || _initialized)
                 return;
 
-            Base = RenderManager.Targets.Register(new StageTarget(BaseTargetName));
-            Mask = RenderManager.Targets.Register(new StageTarget(MaskTargetName));
-            Foreground = RenderManager.Targets.Register(new StageTarget(ForegroundTargetName));
+            // MainScreenRenderTarget 的 IsMainScreen=true 确保 ExecuteBatches 零 SetRenderTarget 切换与零 OnBound，直接绘制至外层已绑定的共享 HDR RT
+            Base = RenderManager.Targets.Register(new MainScreenRenderTarget(BaseTargetName));
+            Mask = RenderManager.Targets.Register(new MainScreenRenderTarget(MaskTargetName));
+            Foreground = RenderManager.Targets.Register(new MainScreenRenderTarget(ForegroundTargetName));
             _initialized = true;
         }
 
@@ -75,13 +60,13 @@ namespace Apotheosis.Runtime.Rendering.Targets
             if (Main.dedServ || !_initialized || RenderManager.IsUnloading || gd.IsDisposed)
                 return;
 
-            // O(1) 判空短路；HasPendingManualCommands 会在主线程按需触发 Manual 合批器提交
-            bool hasBase = RenderManager.Commands.HasPendingManualCommands(Base);
-            bool hasForeground = RenderManager.Commands.HasPendingManualCommands(Foreground);
+            // O(1) 无重锁判空短路
+            bool hasBase = RenderManager.Commands.HasPendingCommands(Base);
+            bool hasForeground = RenderManager.Commands.HasPendingCommands(Foreground);
             if (!hasBase && !hasForeground)
                 return;
 
-            bool hasMask = hasBase && RenderManager.Commands.HasPendingManualCommands(Mask);
+            bool hasMask = hasBase && RenderManager.Commands.HasPendingCommands(Mask);
 
             if (!EnsureResourcesReady(gd))
                 return;
@@ -105,11 +90,11 @@ namespace Apotheosis.Runtime.Rendering.Targets
 
                 hdrChannel.OnBound(gd);
                 if (hasBase)
-                    RenderManager.FlushTargetSafe(Base);
+                    RenderManager.FlushSafe(Base);
                 if (hasMask)
-                    RenderManager.FlushTargetSafe(Mask);
+                    RenderManager.FlushSafe(Mask);
                 if (hasForeground)
-                    RenderManager.FlushTargetSafe(Foreground);
+                    RenderManager.FlushSafe(Foreground);
             }
 
             MeshHandle unitQuad = RenderManager.Meshes.UnitQuad2D;
@@ -117,7 +102,7 @@ namespace Apotheosis.Runtime.Rendering.Targets
                 return;
 
             if (_mainBlitMaterial.IsValid)
-                RenderManager.Commands.Submit(BuiltInRenderTarget.AfterProjectiles, _mainBlitMaterial, unitQuad, subLayer: 0, sortOrder: 0);
+                RenderManager.Commands.Submit(BuiltInRenderTargets.AfterProjectiles, _mainBlitMaterial, unitQuad, subLayer: 0, sortOrder: 0);
 
             if (RenderManager.PostProcess.Bloom.IsEffective && BloomIntensity > 0f
                 && _bloomBlitMaterial.IsValid && RenderManager.Materials.TryGet(_bloomBlitMaterial, out ManagedMaterial? bloomMat))
@@ -162,7 +147,7 @@ namespace Apotheosis.Runtime.Rendering.Targets
             {
                 SurfaceFormat hdrFormat = RenderManager.PostProcess.GetEffectiveHdrFormat(gd);
                 RenderTargetDescriptor desc = RenderTargetDescriptor.ScreenRelative(scale: 1f, format: hdrFormat);
-                _hdrChannelHandle = RenderManager.Targets.RegisterPooledChannel(HdrChannelName, RenderTiming.Manual, in desc, autoClearColor: Color.Transparent);
+                _hdrChannelHandle = RenderManager.Targets.RegisterPooledChannel(HdrChannelName, in desc, autoClearColor: Color.Transparent);
                 if (!RenderManager.Targets.TryGetChannel(_hdrChannelHandle, out _hdrChannel))
                 {
                     _hdrChannelRegistered = false;

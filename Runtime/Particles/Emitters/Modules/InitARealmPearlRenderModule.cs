@@ -32,7 +32,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public byte SubLayer { get; }
 
         /// <summary>同子图层内的有符号排序权重。</summary>
-        public short SortOrder { get; }
+        public sbyte SortOrder { get; }
 
         /// <summary>相对面片中心的归一化锚点偏移。</summary>
         public Vector2 Pivot { get; }
@@ -41,7 +41,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public ComponentTypes ProvidedComponents => Provided;
 
         public InitARealmPearlRenderModule(RenderTargetHandle target, Vector2? baseSize = null, Vector4? startColor = null,
-            byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
+            byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
         {
             Target = target;
             BaseSize = baseSize ?? new Vector2(10f, 10f);
@@ -52,8 +52,8 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         }
 
         public InitARealmPearlRenderModule(BuiltInRenderTarget target, Vector2? baseSize = null, Vector4? startColor = null,
-            byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
-            : this((RenderTargetHandle)target, baseSize, startColor, subLayer, sortOrder, pivot)
+            byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
+            : this(BuiltInRenderTargets.Get(target), baseSize, startColor, subLayer, sortOrder, pivot)
         {
         }
 

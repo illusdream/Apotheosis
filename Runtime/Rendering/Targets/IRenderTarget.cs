@@ -11,9 +11,6 @@ namespace Apotheosis.Runtime.Rendering.Targets
         /// <summary>全局唯一目标名称。</summary>
         string Name { get; }
 
-        /// <summary>所属的原版 Flush 时机。</summary>
-        RenderTiming Timing { get; }
-
         /// <summary>是否为当前主屏幕目标。</summary>
         bool IsMainScreen { get; }
 
@@ -28,14 +25,9 @@ namespace Apotheosis.Runtime.Rendering.Targets
     internal sealed class MainScreenRenderTarget : IRenderTarget
     {
         public string Name { get; }
-        public RenderTiming Timing { get; }
         public bool IsMainScreen => true;
 
-        public MainScreenRenderTarget(string name, RenderTiming timing)
-        {
-            Name = name;
-            Timing = timing;
-        }
+        public MainScreenRenderTarget(string name) => Name = name;
 
         public RenderTarget2D? Resolve(GraphicsDevice graphicsDevice) => null;
 

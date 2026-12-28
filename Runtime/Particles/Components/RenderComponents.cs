@@ -11,14 +11,14 @@ namespace Apotheosis.Runtime.Particles.Components
     /// <summary>所有可渲染粒子共用的基础渲染数据组件（渲染路由与通用基础视觉数值）。</summary>
     public struct ParticleRenderBase : IComponent
     {
-        /// <summary>提交的目标渲染目标句柄（决定所属 <c>RenderTiming</c> 或离屏通道如 <c>BloomMask</c>）。</summary>
+        /// <summary>提交的目标渲染目标句柄（内置主屏目标或离屏/动态通道如 <c>BloomMask</c>）。</summary>
         public RenderTargetHandle Target;
 
         /// <summary>同一渲染目标内的子图层编号（升序绘制）。</summary>
         public byte SubLayer;
 
         /// <summary>同一子图层内的排序权重（有符号升序绘制）。</summary>
-        public short SortOrder;
+        public sbyte SortOrder;
 
         /// <summary>粒子使用的受管材质句柄。</summary>
         public MaterialHandle Material;
@@ -32,7 +32,7 @@ namespace Apotheosis.Runtime.Particles.Components
         /// <summary>相对面片中心的归一化锚点偏移（默认 <c>(0, 0)</c> 表示中心对齐）。</summary>
         public Vector2 Pivot;
 
-        public ParticleRenderBase(RenderTargetHandle target, MaterialHandle material, Vector2 baseSize, Vector4? color = null, byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
+        public ParticleRenderBase(RenderTargetHandle target, MaterialHandle material, Vector2 baseSize, Vector4? color = null, byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
         {
             Target = target;
             SubLayer = subLayer;
@@ -43,8 +43,8 @@ namespace Apotheosis.Runtime.Particles.Components
             Pivot = pivot;
         }
 
-        public ParticleRenderBase(BuiltInRenderTarget target, MaterialHandle material, Vector2 baseSize, Color color, byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
-            : this((RenderTargetHandle)target, material, baseSize, color.ToVector4(), subLayer, sortOrder, pivot)
+        public ParticleRenderBase(BuiltInRenderTarget target, MaterialHandle material, Vector2 baseSize, Color color, byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
+            : this(BuiltInRenderTargets.Get(target), material, baseSize, color.ToVector4(), subLayer, sortOrder, pivot)
         {
         }
     }

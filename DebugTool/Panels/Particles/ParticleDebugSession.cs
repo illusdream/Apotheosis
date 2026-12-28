@@ -132,7 +132,7 @@ namespace Apotheosis.DebugTool.Panels.Particles
             draft.Modules.Add(new SpawnShapeModule(EmitterShape.Circle(20f), speed: new FloatRange(40f, 120f)));
             draft.Modules.Add(new InitPose2DModule(scale: new FloatRange(0.6f, 1.1f), randomRotation: true));
             MaterialHandle mat = !Main.dedServ && !RenderManager.IsUnloading ? RenderManager.Materials.DefaultInstancedAdditive : MaterialHandle.Invalid;
-            draft.Modules.Add(new InitQuadRenderModule((RenderTargetHandle)BuiltInRenderTarget.AfterProjectiles, mat, new XnaVec2(14f, 14f), new XnaVec4(0.35f, 0.90f, 1.25f, 1f)));
+            draft.Modules.Add(new InitQuadRenderModule(BuiltInRenderTargets.AfterProjectiles, mat, new XnaVec2(14f, 14f), new XnaVec4(0.35f, 0.90f, 1.25f, 1f)));
             draft.Modules.Add(new InitColorOverLifeModule(new XnaVec4(0.15f, 0.45f, 1.0f, 0f)));
             _emitters.Add(draft);
             SelectedEmitterId = id;

@@ -73,7 +73,7 @@ namespace Apotheosis.Runtime.Particles.Systems
             return new Vector4(packedVariantSeed, life.NormalizedAge, vel.X, vel.Y);
         }
 
-        protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder)
+        protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, sbyte sortOrder)
         {
             if (!_material.IsValid)
                 return;

@@ -44,7 +44,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         public byte SubLayer { get; }
 
         /// <summary>同子图层内的有符号排序权重。</summary>
-        public short SortOrder { get; }
+        public sbyte SortOrder { get; }
 
         /// <summary>相对面片中心的归一化锚点偏移。</summary>
         public Vector2 Pivot { get; }
@@ -54,7 +54,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public InitQuadRenderModule(RenderTargetHandle target, ParamValue<MaterialHandle> material, ParamValue<Vector2> baseSize,
             ParamValue<Vector4>? startColor = null, ParamValue<Vector4>? startColorMax = null, ParamValue<Vector4>? uvRect = null,
-            byte subLayer = 0, short sortOrder = 0, Vector2 pivot = default)
+            byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
         {
             Target = target;
             Material = material;
@@ -65,6 +65,13 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             SubLayer = subLayer;
             SortOrder = sortOrder;
             Pivot = pivot;
+        }
+
+        public InitQuadRenderModule(BuiltInRenderTarget target, ParamValue<MaterialHandle> material, ParamValue<Vector2> baseSize,
+            ParamValue<Vector4>? startColor = null, ParamValue<Vector4>? startColorMax = null, ParamValue<Vector4>? uvRect = null,
+            byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
+            : this(BuiltInRenderTargets.Get(target), material, baseSize, startColor, startColorMax, uvRect, subLayer, sortOrder, pivot)
+        {
         }
 
         public void Initialize(in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng)

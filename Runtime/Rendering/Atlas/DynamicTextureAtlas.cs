@@ -72,7 +72,7 @@ namespace Apotheosis.Runtime.Rendering.Atlas
             if (!Main.dedServ)
             {
                 RenderTargetDescriptor descriptor = RenderTargetDescriptor.Fixed(width, height, format, DepthFormat.None, 0, false, RenderTargetUsage.PreserveContents);
-                _persistentTarget = RenderManager.Targets.AcquirePersistent(persistentKey, in descriptor, RenderTiming.PreDrawOffscreen);
+                _persistentTarget = RenderManager.Targets.AcquirePersistent(persistentKey, in descriptor);
                 RenderManager.OnPreDrawOffscreen += Flush;
             }
         }

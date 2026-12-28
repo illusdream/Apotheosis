@@ -13,22 +13,22 @@ namespace Apotheosis.Runtime.Rendering.Commands
     [StructLayout(LayoutKind.Sequential, Size = 8)]
     public readonly struct RenderCommand : IComparable<RenderCommand>, IEquatable<RenderCommand>
     {
-        // 位布局：[TargetId(8b) | SubLayer(8b) | SortOrder(16b) | MaterialId(16b) | MeshId(16b)]
-        private const int TargetShift = 56;
-        private const int SubLayerShift = 48;
+        // 位布局：[Target(16b) | SubLayer(8b) | SortOrder(8b) | MaterialId(16b) | MeshId(16b)]
+        private const int TargetShift = 48;
+        private const int SubLayerShift = 40;
         private const int SortOrderShift = 32;
         private const int MaterialShift = 16;
 
-        /// <summary>合批判定掩码（仅保留 TargetId 与 MaterialId 位）。</summary>
-        public const ulong BatchKeyMask = 0xFF00_0000_FFFF_0000UL;
+        /// <summary>合批判定掩码（仅保留 Target 与 MaterialId 位）。</summary>
+        public const ulong BatchKeyMask = 0xFFFF_0000_FFFF_0000UL;
 
         public readonly ulong Key;
 
         public RenderCommand(ulong key) => Key = key;
 
-        public RenderTargetHandle Target => new((byte)(Key >> TargetShift));
+        public RenderTargetHandle Target => RenderTargetHandle.FromRaw((ushort)(Key >> TargetShift));
         public byte SubLayer => (byte)(Key >> SubLayerShift);
-        public short SortOrder => (short)(((ushort)(Key >> SortOrderShift)) ^ 0x8000);
+        public sbyte SortOrder => unchecked((sbyte)(((byte)(Key >> SortOrderShift)) ^ 0x80));
         public MaterialHandle Material => new((ushort)(Key >> MaterialShift));
         public MeshHandle Mesh => new((ushort)Key);
 
@@ -36,11 +36,11 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         /// <summary>打包一条 8 字节渲染命令。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static RenderCommand Pack(RenderTargetHandle target, byte subLayer, short sortOrder, MaterialHandle material, MeshHandle mesh)
+        public static RenderCommand Pack(RenderTargetHandle target, byte subLayer, sbyte sortOrder, MaterialHandle material, MeshHandle mesh)
         {
-            // 有符号 short 异或 0x8000 映射为无符号升序，保证负 SortOrder 排在正值之前
-            ulong biasedOrder = (ushort)(sortOrder ^ 0x8000);
-            ulong key = ((ulong)target.Id << TargetShift)
+            // 有符号 sbyte 异或 0x80 映射为无符号升序，保证负 SortOrder 排在正值之前
+            ulong biasedOrder = unchecked((byte)(sortOrder ^ 0x80));
+            ulong key = ((ulong)target.Raw << TargetShift)
                       | ((ulong)subLayer << SubLayerShift)
                       | (biasedOrder << SortOrderShift)
                       | ((ulong)material.Id << MaterialShift)
@@ -50,10 +50,10 @@ namespace Apotheosis.Runtime.Rendering.Commands
 
         /// <summary>打包 2D 精灵内部合批桶键（保留高 48 位，低 16 位归零）。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static ulong PackSpriteBucketKey(RenderTargetHandle target, byte subLayer, short sortOrder, MaterialHandle material)
+        internal static ulong PackSpriteBucketKey(RenderTargetHandle target, byte subLayer, sbyte sortOrder, MaterialHandle material)
         {
-            ulong biasedOrder = (ushort)(sortOrder ^ 0x8000);
-            return ((ulong)target.Id << TargetShift)
+            ulong biasedOrder = unchecked((byte)(sortOrder ^ 0x80));
+            return ((ulong)target.Raw << TargetShift)
                  | ((ulong)subLayer << SubLayerShift)
                  | (biasedOrder << SortOrderShift)
                  | ((ulong)material.Id << MaterialShift);
@@ -68,6 +68,6 @@ namespace Apotheosis.Runtime.Rendering.Commands
         public static bool operator ==(RenderCommand left, RenderCommand right) => left.Key == right.Key;
         public static bool operator !=(RenderCommand left, RenderCommand right) => left.Key != right.Key;
         public override string ToString()
-            => $"RenderCommand(0x{Key:X16} | T={Target.Id} L={SubLayer} O={SortOrder} Mat={Material.Id} Mesh={Mesh.Id})";
+            => $"RenderCommand(0x{Key:X16} | T={Target} L={SubLayer} O={SortOrder} Mat={Material.Id} Mesh={Mesh.Id})";
     }
 }

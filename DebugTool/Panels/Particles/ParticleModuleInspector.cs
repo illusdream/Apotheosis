@@ -563,7 +563,7 @@ namespace Apotheosis.DebugTool.Panels.Particles
             }
             if (type == typeof(FloatRange)) return new FloatRange(0.5f, 1.5f);
             if (type == typeof(EmitterShape)) return EmitterShape.Point();
-            if (type == typeof(RenderTargetHandle)) return (RenderTargetHandle)BuiltInRenderTarget.AfterProjectiles;
+            if (type == typeof(RenderTargetHandle)) return BuiltInRenderTargets.AfterProjectiles;
             if (type == typeof(BuiltInRenderTarget)) return BuiltInRenderTarget.AfterProjectiles;
             if (type == typeof(MaterialHandle)) return ResolveDefaultMaterial(resolveRuntimeMaterial);
             if (type == typeof(XnaVec2))
@@ -577,6 +577,7 @@ namespace Apotheosis.DebugTool.Panels.Particles
             if (type == typeof(short)) return (short)1;
             if (type == typeof(ushort)) return (ushort)1;
             if (type == typeof(byte)) return (byte)1;
+            if (type == typeof(sbyte)) return (sbyte)0;
             if (type == typeof(bool)) return false;
             if (type == typeof(string)) return string.Empty;
             if (type.IsEnum)

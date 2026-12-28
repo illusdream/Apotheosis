@@ -379,9 +379,11 @@ namespace Apotheosis.DebugTool.Inspector
 
         private static string DescribeCustomTarget(RenderTargetHandle handle)
         {
+            if (!handle.IsValid)
+                return "Invalid (None)";
             if (!Main.dedServ && !RenderManager.IsUnloading && RenderManager.Targets.TryGet(handle, out IRenderTarget? target))
-                return $"{target.Name} (Id={handle.Id}, {target.Timing})";
-            return $"Unknown (Id={handle.Id})";
+                return $"{target.Name} ({handle})";
+            return $"Expired/Unknown ({handle})";
         }
 
         private static (RenderTargetHandle Handle, string Label)[] BuildTargetCatalog()
@@ -389,7 +391,10 @@ namespace Apotheosis.DebugTool.Inspector
             BuiltInRenderTarget[] values = Enum.GetValues<BuiltInRenderTarget>();
             (RenderTargetHandle Handle, string Label)[] list = new (RenderTargetHandle Handle, string Label)[values.Length];
             for (int i = 0; i < values.Length; i++)
-                list[i] = (new RenderTargetHandle((byte)values[i]), $"{values[i]} ({(byte)values[i]})");
+            {
+                RenderTargetHandle handle = BuiltInRenderTargets.Get(values[i]);
+                list[i] = (handle, $"{values[i]} ({handle})");
+            }
             return list;
         }
 

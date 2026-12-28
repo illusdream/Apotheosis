@@ -31,7 +31,7 @@ namespace Apotheosis.Runtime.Particles.Systems
         protected override Vector4 PackCustomData(in ParticleRenderBase render, in QuadAtlasRenderData shaderData)
             => shaderData.UvRect == default ? InstanceData.FullUvRect : shaderData.UvRect;
 
-        protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder)
+        protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, sbyte sortOrder)
             => RenderManager.Commands.Submit(target, material, instancedMesh, subLayer, sortOrder);
     }
 }

@@ -23,23 +23,23 @@ namespace Apotheosis.Runtime.Particles.Systems
         private const int IdlePruneThresholdFrames = 600;
         private const int InitialInstanceBucketCapacity = 128;
 
-        // 8 字节紧凑桶键（与 RenderCommand 位布局同宽：[Target(8b) | SubLayer(8b) | SortOrder(16b) | Material(16b) | BaseMesh(16b)]）
+        // 8 字节紧凑桶键（与 RenderCommand 位布局同宽：[Target(16b) | SubLayer(8b) | SortOrder(8b) | Material(16b) | BaseMesh(16b)]）
         [StructLayout(LayoutKind.Sequential, Size = 8)]
         private readonly struct RenderBucketKey : IEquatable<RenderBucketKey>
         {
             public readonly ulong Key;
 
-            public RenderTargetHandle Target => new((byte)(Key >> 56));
-            public byte SubLayer => (byte)(Key >> 48);
-            public short SortOrder => (short)(((ushort)(Key >> 32)) ^ 0x8000);
+            public RenderTargetHandle Target => RenderTargetHandle.FromRaw((ushort)(Key >> 48));
+            public byte SubLayer => (byte)(Key >> 40);
+            public sbyte SortOrder => unchecked((sbyte)(((byte)(Key >> 32)) ^ 0x80));
             public MaterialHandle Material => new((ushort)(Key >> 16));
             public MeshHandle BaseMesh => new((ushort)Key);
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            public RenderBucketKey(RenderTargetHandle target, byte subLayer, short sortOrder, MaterialHandle material, MeshHandle baseMesh)
+            public RenderBucketKey(RenderTargetHandle target, byte subLayer, sbyte sortOrder, MaterialHandle material, MeshHandle baseMesh)
             {
-                ulong biasedOrder = (ushort)(sortOrder ^ 0x8000);
-                Key = ((ulong)target.Id << 56) | ((ulong)subLayer << 48) | (biasedOrder << 32) | ((ulong)material.Id << 16) | baseMesh.Id;
+                ulong biasedOrder = unchecked((byte)(sortOrder ^ 0x80));
+                Key = ((ulong)target.Raw << 48) | ((ulong)subLayer << 40) | (biasedOrder << 32) | ((ulong)material.Id << 16) | baseMesh.Id;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -55,7 +55,7 @@ namespace Apotheosis.Runtime.Particles.Systems
         {
             public readonly RenderTargetHandle Target;
             public readonly byte SubLayer;
-            public readonly short SortOrder;
+            public readonly sbyte SortOrder;
             public readonly MaterialHandle Material;
             public readonly MeshHandle MeshHandle;
             public readonly InstancedMesh Mesh;
@@ -216,7 +216,7 @@ namespace Apotheosis.Runtime.Particles.Systems
         protected abstract MeshHandle ResolveBaseMesh(in ParticleRenderBase render, in TRenderData shaderData);
 
         /// <summary>主线程提交单个非空实例化桶的渲染命令。</summary>
-        protected abstract void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, short sortOrder);
+        protected abstract void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, sbyte sortOrder);
 
         /// <summary>资源释放钩子（供子类清理自有受保护材质句柄）。</summary>
         protected virtual void OnDisposeResources() { }
@@ -335,6 +335,9 @@ namespace Apotheosis.Runtime.Particles.Systems
                         continue;
 
                     RenderTargetHandle target = hasTargetOverride ? overrideTarget : render.Target;
+                    if (!RenderManager.Targets.IsAlive(target))
+                        continue;
+
                     var key = new RenderBucketKey(target, render.SubLayer, render.SortOrder, bucketMaterial, baseMesh);
 
                     InstancedMesh? bucketMesh;
@@ -443,6 +446,10 @@ namespace Apotheosis.Runtime.Particles.Systems
 
                     MeshHandle baseMesh = ResolveBaseMesh(in render, in data);
                     if (!baseMesh.IsValid)
+                        continue;
+
+                    RenderTargetHandle target = hasTargetOverride ? overrideTarget : render.Target;
+                    if (!RenderManager.Targets.IsAlive(target))
                         continue;
 
                     ref readonly ParticleSpatial spatial = ref spatials[i];
@@ -558,7 +565,6 @@ namespace Apotheosis.Runtime.Particles.Systems
                         }
                     }
 
-                    RenderTargetHandle target = hasTargetOverride ? overrideTarget : render.Target;
                     var key = new RenderBucketKey(target, render.SubLayer, render.SortOrder, bucketMaterial, baseMesh);
 
                     InstancedMesh? bucketMesh;
