@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
-import { assetsApi } from '../../api/rpcClient';
+import { assetsApi, type BuiltinSkeletonEntry } from '../../api/rpcClient';
 import { useEditorStore } from '../../store/editorStore';
 import type { AnimationClipData, AssetTreeNode, SkeletonData } from '../../types/assets';
 import type { SetPreviewTimeParams } from '../../types/livelink';
@@ -20,6 +20,7 @@ interface AnimationEditorState {
   mutedTracks: Record<string, boolean>; soloTrack: string | null; searchQuery: string;
   tool: AnimTool; coordSpace: CoordSpace; onionSkinEnabled: boolean; ikNotice: string | null;
   skelPath: string | null; skelData: SkeletonData | null; skelManual: boolean;
+  builtinSkeletons: BuiltinSkeletonEntry[]; builtinSkeletonsLoaded: boolean;
 
   setCurrentTime: (t: number, fromScrub?: boolean) => void;
   stepFrame: (deltaFrames: number) => void;
@@ -34,6 +35,7 @@ interface AnimationEditorState {
   toggleMuteTrack: (prop: string) => void; toggleSoloTrack: (prop: string) => void; setSearchQuery: (q: string) => void;
   setTool: (tool: AnimTool) => void; toggleCoordSpace: () => void; toggleOnionSkin: () => void;
   setIkNotice: (msg: string | null) => void;
+  ensureBuiltinSkeletonsLoaded: () => Promise<BuiltinSkeletonEntry[]>;
   selectSkeleton: (path: string | null, manual?: boolean) => Promise<void>;
 }
 
@@ -66,6 +68,9 @@ let pushSeq = 0;
 let scrubTimer: number | null = null;
 let pendingScrubTime: number | null = null;
 let docPushTimer: number | null = null;
+let builtinSkeletonsInflight: Promise<BuiltinSkeletonEntry[]> | null = null;
+let skeletonLoadSeq = 0;
+let autoLoadGen = 0;
 
 function cancelPendingScrub(): void {
   if (scrubTimer !== null) { window.clearTimeout(scrubTimer); scrubTimer = null; }
@@ -143,6 +148,7 @@ export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   mutedTracks: {}, soloTrack: null, searchQuery: '',
   tool: 'select', coordSpace: 'local', onionSkinEnabled: false, ikNotice: null,
   skelPath: null, skelData: null, skelManual: false,
+  builtinSkeletons: [], builtinSkeletonsLoaded: false,
 
   setCurrentTime: (t, fromScrub = false) => {
     const next = Math.max(0, Number.isFinite(t) ? t : 0);
@@ -225,10 +231,60 @@ export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   toggleOnionSkin: () => { set((s) => ({ onionSkinEnabled: !s.onionSkinEnabled })); requestViewportRedraw(); },
   setIkNotice: (ikNotice) => set({ ikNotice }),
 
+  ensureBuiltinSkeletonsLoaded: async () => {
+    const cur = get();
+    if (cur.builtinSkeletonsLoaded) return cur.builtinSkeletons;
+    if (builtinSkeletonsInflight) return builtinSkeletonsInflight;
+
+    const req = assetsApi.listBuiltinSkeletons().then(
+      (list) => {
+        set({ builtinSkeletons: list, builtinSkeletonsLoaded: true });
+        return list;
+      },
+      () => get().builtinSkeletons,
+    ).finally(() => {
+      if (builtinSkeletonsInflight === req) builtinSkeletonsInflight = null;
+    });
+    builtinSkeletonsInflight = req;
+    return req;
+  },
+
   selectSkeleton: async (path, manual = true) => {
-    if (!path) { set({ skelPath: null, skelData: null, skelManual: manual }); requestViewportRedraw(); return; }
-    try { set({ skelPath: path, skelData: await assetsApi.readFile<SkeletonData>(path), skelManual: manual }); }
-    catch { set({ skelPath: path, skelData: null, skelManual: manual }); }
+    const seq = ++skeletonLoadSeq;
+    if (!path) {
+      set({ skelPath: null, skelData: null, skelManual: manual });
+      requestViewportRedraw();
+      return;
+    }
+
+    const isBuiltin = path.startsWith('builtin:') || get().builtinSkeletons.some((b) => b.id === path);
+    if (isBuiltin) {
+      let list = get().builtinSkeletons;
+      if (!get().builtinSkeletonsLoaded && !list.some((b) => b.id === path)) {
+        // 先同步写入路径与手动标记，避免在途异步自动选择覆盖本次手动选择。
+        set({ skelPath: path, skelData: null, skelManual: manual });
+        requestViewportRedraw();
+        list = await get().ensureBuiltinSkeletonsLoaded();
+        if (seq !== skeletonLoadSeq) return;
+      }
+      const resolved = list.find((b) => b.id === path);
+      set({ skelPath: resolved?.id ?? path, skelData: resolved?.data ?? null, skelManual: manual });
+      requestViewportRedraw();
+      return;
+    }
+
+    // 同步提交选中路径与手动标记，防止慢速磁盘读取期间被并发自动加载覆写。
+    set((s) => ({ skelPath: path, skelData: s.skelPath === path ? s.skelData : null, skelManual: manual }));
+    requestViewportRedraw();
+
+    try {
+      const data = await assetsApi.readFile<SkeletonData>(path);
+      if (seq !== skeletonLoadSeq) return;
+      set({ skelPath: path, skelData: data, skelManual: manual });
+    } catch {
+      if (seq !== skeletonLoadSeq) return;
+      set({ skelPath: path, skelData: null, skelManual: manual });
+    }
     requestViewportRedraw();
   },
 }));
@@ -238,15 +294,67 @@ let rafId: number | null = null;
 let lastFrameMs = 0;
 let unsubLifecycle: (() => void) | null = null;
 
-function autoLoadSkeletonForAnim(animPath: string | null): void {
-  if (!animPath) return;
-  const st = useAnimationStore.getState(), skels = collectSkelPaths(useEditorStore.getState().assetTree);
-  if (!skels.length || (st.skelManual && st.skelPath && skels.includes(st.skelPath))) return;
+function pickDiskSkeleton(skels: readonly string[], animPath: string): string | null {
+  if (skels.length === 0) return null;
   const dir = animPath.includes('/') ? animPath.slice(0, animPath.lastIndexOf('/')) : '';
   const base = (animPath.split('/').pop() ?? '').replace(/\.anim$/i, '').split('_')[0].toLowerCase();
   const sameDir = skels.filter((p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '') === dir);
-  const pick = sameDir.find((p) => p.toLowerCase().includes(base)) ?? sameDir[0] ?? skels.find((p) => p.toLowerCase().includes(base)) ?? skels[0];
-  if (pick && pick !== st.skelPath) void st.selectSkeleton(pick, false);
+  return sameDir.find((p) => p.toLowerCase().includes(base)) ?? sameDir[0] ?? skels.find((p) => p.toLowerCase().includes(base)) ?? skels[0];
+}
+
+async function autoLoadSkeletonForAnim(animPath: string | null): Promise<void> {
+  if (!animPath) return;
+  const gen = ++autoLoadGen;
+  const startSeq = skeletonLoadSeq;
+
+  const commitAutoPick = async (pick: string | null): Promise<void> => {
+    if (!pick) return;
+    const cur = useAnimationStore.getState();
+    if (pick === cur.skelPath && cur.skelData) {
+      // 目标与当前已加载骨架一致时也递增 seq，作废先前仍在途的其他异步读取（防 A→B→A 竞态）。
+      ++skeletonLoadSeq;
+      return;
+    }
+    await cur.selectSkeleton(pick, false);
+  };
+
+  const ed0 = useEditorStore.getState();
+  if (ed0.activeKind !== 'anim' || ed0.activeAssetPath !== animPath) return;
+
+  const st0 = useAnimationStore.getState();
+  const skels0 = collectSkelPaths(ed0.assetTree);
+  const needsBuiltinForManual = Boolean(st0.skelManual && st0.skelPath?.startsWith('builtin:') && !st0.builtinSkeletonsLoaded);
+
+  if (st0.skelManual && !needsBuiltinForManual) {
+    if (!st0.builtinSkeletonsLoaded) void st0.ensureBuiltinSkeletonsLoaded();
+    if (st0.skelPath === null) return;
+    if (skels0.includes(st0.skelPath) || st0.builtinSkeletons.some((b) => b.id === st0.skelPath)) return;
+  }
+
+  if (skels0.length > 0 && !needsBuiltinForManual) {
+    // 已有工作区磁盘 .skel 时不阻塞等待内置骨架拉取，后台预加载供下拉选择即可。
+    if (!st0.builtinSkeletonsLoaded) void st0.ensureBuiltinSkeletonsLoaded();
+    await commitAutoPick(pickDiskSkeleton(skels0, animPath));
+    return;
+  }
+
+  const builtins = await st0.ensureBuiltinSkeletonsLoaded();
+  if (gen !== autoLoadGen || startSeq !== skeletonLoadSeq) return;
+
+  const ed = useEditorStore.getState();
+  if (ed.activeKind !== 'anim' || ed.activeAssetPath !== animPath) return;
+
+  const st = useAnimationStore.getState();
+  const skels = collectSkelPaths(ed.assetTree);
+  const hasBuiltin = (id: string) => builtins.some((b) => b.id === id);
+
+  if (st.skelManual) {
+    if (st.skelPath === null) return;
+    if (skels.includes(st.skelPath) || hasBuiltin(st.skelPath)) return;
+  }
+
+  const pick = pickDiskSkeleton(skels, animPath) ?? (builtins.length > 0 ? builtins[0].id : null);
+  await commitAutoPick(pick);
 }
 
 function tickPlayback(now: number): void {
@@ -277,7 +385,7 @@ export function useAnimationLifecycle(): void {
       const initEd = useEditorStore.getState();
       if (initEd.activeKind === 'anim' && initEd.document) {
         useAnimationStore.setState({ workStart: 0, workEnd: Math.max(0.1, (initEd.document as AnimationClipData).duration || 1) });
-        autoLoadSkeletonForAnim(initEd.activeAssetPath);
+        void autoLoadSkeletonForAnim(initEd.activeAssetPath);
         if (canSyncAnim()) void pushFullAnimPreview();
       }
       const unsubPlay = useAnimationStore.subscribe((st, prev) => {
@@ -296,12 +404,14 @@ export function useAnimationLifecycle(): void {
             pushSeq++;
             cancelPendingScrub();
             previewPushed = false;
-            autoLoadSkeletonForAnim(ed.activeAssetPath);
+            void autoLoadSkeletonForAnim(ed.activeAssetPath);
             if (canSyncAnim(ed)) void pushFullAnimPreview();
           }
           return;
         }
-        if (ed.assetTree !== prev.assetTree && ed.activeKind === 'anim') autoLoadSkeletonForAnim(ed.activeAssetPath);
+        if ((ed.assetTree !== prev.assetTree || (ed.rpcConnected && !prev.rpcConnected)) && ed.activeKind === 'anim') {
+          void autoLoadSkeletonForAnim(ed.activeAssetPath);
+        }
         const wasSync = canSyncAnim(prev);
         const isSync = canSyncAnim(ed);
         if (!wasSync && isSync) void pushFullAnimPreview();

@@ -252,6 +252,7 @@ public sealed class RpcServer : IAsyncDisposable
     {
         "assets.getWorkspaceInfo" => _assets.GetWorkspaceInfo(),
         "assets.listTree" => _assets.ListTree(),
+        "assets.listBuiltinSkeletons" => _assets.ListBuiltinSkeletons(),
         "assets.readFile" => _assets.ReadFile(ReqStr(p, "path")),
         "assets.writeFile" => _assets.WriteFile(ReqStr(p, "path"), ReqProp(p, "json")),
         "assets.createAsset" => _assets.CreateAsset(ReqStr(p, "path"), ReqStr(p, "kind"), OptStr(p, "template")),

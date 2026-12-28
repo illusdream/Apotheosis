@@ -31,6 +31,9 @@ public sealed record AssetTreeNode(string Name, string Path, string Kind,
 /// <summary>已读取或新建的资产文件内容。</summary>
 public sealed record AssetDocument(string Path, string Kind, JsonElement Json, string RawText);
 
+/// <summary>内置只读预览骨架条目。</summary>
+public sealed record BuiltinSkeletonEntry(string Id, string Name, string Label, bool ReadOnly, JsonElement Data);
+
 /// <summary>负责安全读写、校验与管理 <c>Assets/</c> 下动画相关资产的服务。</summary>
 public sealed class AssetService
 {
@@ -38,6 +41,7 @@ public sealed class AssetService
     private static readonly JsonDocumentOptions ParseOpts = new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
     private static readonly StringComparison PathCmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
     private static readonly HashSet<string> IgnoredDirs = new(StringComparer.OrdinalIgnoreCase) { "bin", "obj", ".git", ".vs", ".idea", "node_modules" };
+    private static readonly Lazy<IReadOnlyList<BuiltinSkeletonEntry>> BuiltinSkeletons = new(BuildBuiltinSkeletons);
     private readonly string _assetsRootPrefix;
 
     /// <summary>项目根目录绝对路径。</summary>
@@ -67,6 +71,9 @@ public sealed class AssetService
         if (Directory.Exists(AssetsRoot)) ScanDirectory(AssetsRoot, children);
         return new AssetTreeNode("Assets", string.Empty, "dir", children);
     }
+
+    /// <summary>返回编辑器内置的只读预览骨架列表。</summary>
+    public IReadOnlyList<BuiltinSkeletonEntry> ListBuiltinSkeletons() => BuiltinSkeletons.Value;
 
     /// <summary>读取指定资产文件并校验合法 JSON。</summary>
     public AssetDocument ReadFile(string relativePath)
@@ -355,6 +362,19 @@ public sealed class AssetService
             "skel" => JsonSerialization.ToJson(CreateVanillaPlayerSkeleton(stem), indented: true),
             _ => JsonSerialization.ToJson(CreateVanillaPlayerAnim(stem), indented: true),
         };
+    }
+
+    private static IReadOnlyList<BuiltinSkeletonEntry> BuildBuiltinSkeletons()
+    {
+        ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
+        // 直读运行时单一真源 VanillaPlayerRig.Asset，保留 SkeletonData 原始属性大小写供前端预览复用。
+        SkeletonData vanillaPlayer = SkeletonData.FromAsset(VanillaPlayerRig.Asset);
+        string raw = JsonSerialization.ToJson(vanillaPlayer, indented: false);
+        using JsonDocument doc = JsonDocument.Parse(raw, ParseOpts);
+        return
+        [
+            new BuiltinSkeletonEntry("builtin:VanillaPlayer", vanillaPlayer.Name, $"内置: {vanillaPlayer.Name}", ReadOnly: true, doc.RootElement.Clone()),
+        ];
     }
 
     private static SkeletonData CreateVanillaPlayerSkeleton(string name)

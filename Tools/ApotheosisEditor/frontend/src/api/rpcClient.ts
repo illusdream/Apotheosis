@@ -1,4 +1,4 @@
-import { inferAssetKind, type AssetKind, type AssetTemplate, type AssetTreeNode, type TimelineSchemaSnapshot, type WorkspaceInfo } from '../types/assets';
+import { inferAssetKind, type AssetKind, type AssetTemplate, type AssetTreeNode, type SkeletonData, type TimelineSchemaSnapshot, type WorkspaceInfo } from '../types/assets';
 import {
   normalizeConnectionState, type LiveLinkPreviewState, type LiveLinkReadPropsResult,
   type LiveLinkStateSnapshot, type LiveLinkWriteResult, type PreviewAnimParams,
@@ -117,6 +117,14 @@ function normalizeSnapshot(raw: unknown): LiveLinkStateSnapshot {
   };
 }
 
+export interface BuiltinSkeletonEntry {
+  id: string;
+  name: string;
+  label: string;
+  readOnly: boolean;
+  data: SkeletonData;
+}
+
 export const assetsApi = {
   getWorkspaceInfo: async (): Promise<WorkspaceInfo> => {
     const raw = await rpcClient.call<Record<string, unknown>>('assets.getWorkspaceInfo');
@@ -130,6 +138,18 @@ export const assetsApi = {
     const obj = res as Record<string, unknown> | null;
     const list = obj?.children ?? obj?.tree ?? obj?.nodes ?? obj?.items ?? [];
     return Array.isArray(list) ? list.map(normalizeTreeNode) : [];
+  },
+  listBuiltinSkeletons: async (): Promise<BuiltinSkeletonEntry[]> => {
+    const res = await rpcClient.call<unknown>('assets.listBuiltinSkeletons');
+    if (!Array.isArray(res)) throw new Error('Invalid assets.listBuiltinSkeletons response: expected array');
+    return res.filter((item): item is BuiltinSkeletonEntry => {
+      if (!item || typeof item !== 'object') return false;
+      const o = item as Record<string, unknown>;
+      const data = o.data && typeof o.data === 'object' ? (o.data as Record<string, unknown>) : null;
+      return typeof o.id === 'string' && typeof o.name === 'string' && typeof o.label === 'string'
+        && typeof o.readOnly === 'boolean'
+        && Boolean(data && typeof data.Name === 'string' && Array.isArray(data.Bones));
+    });
   },
   readFile: async <T = unknown>(path: string): Promise<T> => {
     const res = await rpcClient.call<unknown>('assets.readFile', { path });

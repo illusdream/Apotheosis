@@ -27,8 +27,28 @@ export function AnimationDetailPanel() {
   const doc = useEditorStore((s) => (s.activeKind === 'anim' ? (s.document as AnimationClipData | null) : null));
   const assetTree = useEditorStore((s) => s.assetTree);
   const updateDocument = useEditorStore((s) => s.updateDocument);
-  const { selectedKeys, setSelectedKeys, skelPath, skelData, selectSkeleton } = useAnimationStore();
+  const { selectedKeys, setSelectedKeys, skelPath, skelData, builtinSkeletons, selectSkeleton } = useAnimationStore();
   const skelPaths = useMemo(() => collectSkelPaths(assetTree), [assetTree]);
+  const skelSelectData = useMemo(() => {
+    const groups: Array<{ group: string; items: Array<{ value: string; label: string }> }> = [];
+    if (builtinSkeletons.length > 0) {
+      groups.push({
+        group: '内置只读骨架',
+        items: builtinSkeletons.map((b) => ({ value: b.id, label: b.label })),
+      });
+    }
+    if (skelPaths.length > 0) {
+      groups.push({
+        group: '工作区骨架 (.skel)',
+        items: skelPaths.map((p) => ({ value: p, label: p })),
+      });
+    }
+    return groups;
+  }, [builtinSkeletons, skelPaths]);
+  const activeBuiltin = useMemo(
+    () => (skelPath ? builtinSkeletons.find((b) => b.id === skelPath) ?? null : null),
+    [builtinSkeletons, skelPath],
+  );
 
   if (!doc) {
     return (
@@ -59,7 +79,6 @@ export function AnimationDetailPanel() {
   const safeWrap = normalizeWrap(doc.wrap);
   const totalKeys = (doc.tracks ?? []).reduce((a, t) => a + (t.curve?.keys?.length ?? 0), 0);
   const maxKeyTime = (doc.tracks ?? []).reduce((m, t) => Math.max(m, ...(t.curve?.keys ?? []).map((k) => k.t)), 0);
-  const skelSelectData = skelPaths.map((p) => ({ value: p, label: p }));
 
   return (
     <div className="panel">
@@ -143,6 +162,11 @@ export function AnimationDetailPanel() {
               <Group gap={6} wrap="wrap">
                 <Text size="xs" c="dimmed">已加载</Text>
                 <Text size="xs" fw={600}>{skelData.Name}</Text>
+                {activeBuiltin?.readOnly && (
+                  <Badge variant="light" color="gray">
+                    只读
+                  </Badge>
+                )}
                 <Badge variant="light" color="indigo" styles={{ label: { fontFamily: 'var(--font-mono)' } }}>
                   {skelData.Bones.length} 骨骼
                 </Badge>
@@ -151,7 +175,7 @@ export function AnimationDetailPanel() {
                 </Badge>
               </Group>
             ) : (
-              <Text size="xs" c="dimmed">选择工作区 .skel 后可在视口预览姿态并拖拽骨骼自动 K 帧</Text>
+              <Text size="xs" c="dimmed">选择内置或工作区 .skel 后可在视口预览姿态并拖拽骨骼自动 K 帧</Text>
             )}
           </Stack>
 
