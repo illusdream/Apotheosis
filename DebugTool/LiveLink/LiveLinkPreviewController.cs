@@ -7,10 +7,10 @@ using System.IO;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Animation.Curves;
-using Apotheosis.Runtime.Animation.Serialization;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Serialization.Hosting;
+using Apotheosis.Runtime.Timeline;
+using Apotheosis.Runtime.Timeline.Serialization;
 using Apotheosis.Runtime.Utils;
 
 namespace Apotheosis.DebugTool.LiveLink

@@ -2,10 +2,10 @@
 
 using System.Collections.Generic;
 using Apotheosis.Runtime.Animation.Curves;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Timeline;
 
-namespace Apotheosis.Runtime.Animation.Serialization
+namespace Apotheosis.Runtime.Timeline.Serialization
 {
     /// <summary>时间轴资产的 JSON 配置数据。</summary>
     [JsonModel(Version = 1)]

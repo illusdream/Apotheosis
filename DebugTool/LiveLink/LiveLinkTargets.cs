@@ -7,10 +7,10 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Hosting;
-using Apotheosis.Runtime.Animation.Serialization;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.PostProcess;
+using Apotheosis.Runtime.Timeline.Serialization;
 using Terraria;
 
 namespace Apotheosis.DebugTool.LiveLink

@@ -3,11 +3,12 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Animation.Curves;
 using Apotheosis.Runtime.Utils;
 
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>在时间轴区间内按偏移、倍率和包络采样动画片段的配置对象。</summary>
     public sealed class TimelineAnimationClip

@@ -6,6 +6,7 @@ using Apotheosis.Runtime.Animation.Skeleton;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Serialization.Hosting;
+using Apotheosis.Runtime.Timeline.Serialization;
 using Terraria.ModLoader;
 
 namespace Apotheosis

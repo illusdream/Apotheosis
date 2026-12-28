@@ -1,9 +1,9 @@
 #nullable enable
 
 using Apotheosis.Runtime.Actors;
-using Apotheosis.Runtime.Animation.Timeline;
+using Apotheosis.Runtime.Timeline;
 
-namespace Apotheosis.Runtime.Animation.Hosting
+namespace Apotheosis.Runtime.Timeline.Hosting
 {
     /// <summary>在 Actor 更新阶段推进时间轴。</summary>
     public sealed class TimelineComponent : Component, IActorUpdatable

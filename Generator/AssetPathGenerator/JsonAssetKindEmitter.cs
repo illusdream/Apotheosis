@@ -14,7 +14,7 @@ internal sealed class JsonAssetKindEmitter : IAssetKindEmitter
 
     private const string AnimationClipType = "global::Apotheosis.Runtime.Animation.AnimationClip";
     private const string SkeletonAssetType = "global::Apotheosis.Runtime.Animation.Skeleton.SkeletonAsset";
-    private const string TimelineDataType = "global::Apotheosis.Runtime.Animation.Serialization.TimelineData";
+    private const string TimelineDataType = "global::Apotheosis.Runtime.Timeline.Serialization.TimelineData";
 
     public static readonly JsonAssetKindEmitter Instance = new();
 

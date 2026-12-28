@@ -3,7 +3,7 @@ using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Animation.Curves;
 
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>管理已组装蓝图的对象绑定、播放进度和轨道运行态。</summary>
     public sealed class TimelineRuntime(TimelineAsset asset)

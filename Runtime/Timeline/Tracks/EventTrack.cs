@@ -3,7 +3,7 @@ using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Foundation.Serialization;
 
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>事件触发时的时间戳和时间轴总时长。</summary>
     public readonly struct TimelineEventContext(float time, float duration)

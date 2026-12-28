@@ -2,7 +2,7 @@
 
 using System;
 
-namespace Apotheosis.Runtime.Animation.Hosting
+namespace Apotheosis.Runtime.Timeline.Hosting
 {
     /// <summary>声明宿主类在运行时向时间轴自动绑定的目标槽位。</summary>
     [AttributeUsage(AttributeTargets.Class, AllowMultiple = true, Inherited = true)]

@@ -1,4 +1,4 @@
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>时间轴播放状态。</summary>
     public enum TimelinePlayState : byte

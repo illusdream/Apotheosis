@@ -4,7 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using Apotheosis.Runtime.Animation.Curves;
 
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>可供多个播放实例共享的时间轴蓝图。</summary>
     public sealed class TimelineAsset(string name = "")

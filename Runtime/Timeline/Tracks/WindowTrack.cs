@@ -3,7 +3,7 @@ using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Foundation.Serialization;
 
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>窗口回调的时间、局部进度和时间轴总时长。</summary>
     public readonly struct TimelineWindowContext(float time, float startTime, float endTime, float duration)

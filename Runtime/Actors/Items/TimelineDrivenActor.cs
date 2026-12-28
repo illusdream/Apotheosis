@@ -6,13 +6,14 @@ using System.Diagnostics.CodeAnalysis;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
-using Apotheosis.Runtime.Animation.Timeline;
 #if DEBUG
 using Apotheosis.Runtime.Foundation.Serialization.Hosting;
 using Terraria.ModLoader;
 #endif
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Rendering;
+using Apotheosis.Runtime.Timeline;
+using Apotheosis.Runtime.Timeline.Hosting;
 using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 using Terraria;

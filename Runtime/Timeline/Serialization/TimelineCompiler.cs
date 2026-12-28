@@ -4,9 +4,9 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using Apotheosis.Runtime.Animation.Timeline;
+using Apotheosis.Runtime.Timeline;
 
-namespace Apotheosis.Runtime.Animation.Serialization
+namespace Apotheosis.Runtime.Timeline.Serialization
 {
     /// <summary>向多态轨道自编译过程提供槽位上下文与外部资产解析能力。</summary>
     public readonly struct TimelineCompileContext

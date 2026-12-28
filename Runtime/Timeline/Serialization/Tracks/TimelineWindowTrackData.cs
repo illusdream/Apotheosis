@@ -3,10 +3,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Timeline;
 
-namespace Apotheosis.Runtime.Animation.Serialization
+namespace Apotheosis.Runtime.Timeline.Serialization
 {
     /// <summary>持续窗口轨道的 JSON 配置数据。</summary>
     [JsonModel, JsonDerived("window")]

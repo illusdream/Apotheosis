@@ -3,10 +3,11 @@
 using System;
 using System.Collections.Generic;
 using Apotheosis.Runtime.Actors.Items;
+using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
 using Terraria;
 
-namespace Apotheosis.Runtime.Animation.Hosting
+namespace Apotheosis.Runtime.Timeline.Hosting
 {
     /// <summary>全局时间轴槽位目标类型映射表与标准槽位标识格式化工具。</summary>
     public static partial class TimelineTargets

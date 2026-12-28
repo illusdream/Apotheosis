@@ -15,7 +15,7 @@ namespace Apotheosis.Generator.TimelineSlotGenerator;
 [Generator(LanguageNames.CSharp)]
 public sealed class TimelineSlotGenerator : IIncrementalGenerator
 {
-    private const string HostingNamespace = "Apotheosis.Runtime.Animation.Hosting";
+    private const string HostingNamespace = "Apotheosis.Runtime.Timeline.Hosting";
     private const string TargetTypeShortName = "TimelineTargets";
     private const string TargetTypeMetadataName = HostingNamespace + "." + TargetTypeShortName;
     private const string TargetFieldName = "Types";
@@ -385,8 +385,8 @@ public sealed class TimelineSlotGenerator : IIncrementalGenerator
         sb.AppendLine("using System;");
         sb.AppendLine("using System.IO;");
         sb.AppendLine("using System.Runtime.CompilerServices;");
-        sb.AppendLine("using Apotheosis.Runtime.Animation.Serialization;");
-        sb.AppendLine("using Apotheosis.Runtime.Animation.Timeline;");
+        sb.AppendLine("using Apotheosis.Runtime.Timeline;");
+        sb.AppendLine("using Apotheosis.Runtime.Timeline.Serialization;");
         sb.AppendLine();
         sb.AppendLine($"namespace {HostingNamespace}");
         sb.AppendLine("{");

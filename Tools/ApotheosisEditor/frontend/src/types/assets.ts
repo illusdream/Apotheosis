@@ -29,7 +29,7 @@ export interface AnimationCurveData<T = unknown> { keys: KeyframeData<T>[]; preW
 export interface AnimationTrackData<T = unknown> { type: KnownValueType; property: string; curve: AnimationCurveData<T>; }
 export interface AnimationClipData { version?: number; name: string; wrap: WrapMode; duration: number; tracks: AnimationTrackData[]; }
 
-// .timeline (Runtime/Animation/Serialization/TimelineData.cs & Tracks/*.cs)
+// .timeline (Runtime/Timeline/Serialization/TimelineData.cs & Tracks/*.cs)
 export interface BlendEnvelopeData { easeIn: number; easeOut: number; easeInType: EaseType; easeOutType: EaseType; }
 export interface TimelineEventNodeData { $type?: string; type?: string; t: number; [key: string]: unknown; }
 export interface TimelineEventTrackData { kind: 'event'; name: string; muted: boolean; events: TimelineEventNodeData[]; }

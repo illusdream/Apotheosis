@@ -6,11 +6,11 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
-using Apotheosis.Runtime.Animation.Hosting;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Binding;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Timeline;
+using Apotheosis.Runtime.Timeline.Hosting;
 using Microsoft.Xna.Framework;
 
 namespace ApotheosisEditor.Backend;

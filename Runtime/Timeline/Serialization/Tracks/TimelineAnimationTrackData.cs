@@ -3,13 +3,14 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Animation.Curves;
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Timeline;
 using Apotheosis.Runtime.Utils;
 
-namespace Apotheosis.Runtime.Animation.Serialization
+namespace Apotheosis.Runtime.Timeline.Serialization
 {
     /// <summary>动画片段轨道的 JSON 配置数据。</summary>
     [JsonModel, JsonDerived("animation")]

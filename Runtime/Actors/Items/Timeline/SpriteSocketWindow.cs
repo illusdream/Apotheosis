@@ -1,7 +1,7 @@
 #nullable enable
 
-using Apotheosis.Runtime.Animation.Timeline;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Timeline;
 
 namespace Apotheosis.Runtime.Actors.Items.Timeline
 {

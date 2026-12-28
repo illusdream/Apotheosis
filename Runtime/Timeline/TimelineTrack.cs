@@ -2,7 +2,7 @@
 using System;
 using System.Collections.Generic;
 
-namespace Apotheosis.Runtime.Animation.Timeline
+namespace Apotheosis.Runtime.Timeline
 {
     /// <summary>附着在对象槽位上的轨道蓝图。</summary>
     public abstract class TimelineTrack(string name)
