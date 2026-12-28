@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { assetsApi } from '../../api/rpcClient';
 import { canonicalDocKey, useEditorStore, type DocumentLookupState, type SharedDocumentEntry } from '../../store/editorStore';
 import type { AssetTreeNode, TimelineData, TimelineEditorSchema, TimelineInputData, TimelineTrackData } from '../../types/assets';
-import type { LiveLinkTargetInfo } from '../../types/livelink';
+import type { LiveLinkTargetInfo, SetPreviewTimeParams } from '../../types/livelink';
 import { useTimelineStore } from './timelineStore';
 import {
   collectAnimNodes, findInputSchema, isLiveTargetCompatibleWithInput, normalizeAssetPath, normalizeClrTypeName, normalizeWrapMode, toCanonicalAssetPath,
@@ -287,10 +287,9 @@ export function useTimelineLiveLink(): void {
     }
     return parts.join('|');
   });
-  const currentTime = useTimelineStore((s) => s.currentTime);
-  const playing = useTimelineStore((s) => s.playing);
   const speed = useTimelineStore((s) => s.speed);
   const liveSyncNonce = useTimelineStore((s) => s.liveSyncNonce);
+  const scrubNonce = useTimelineStore((s) => s.scrubNonce);
 
   const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
   const docInputs = doc?.inputs ?? [];
@@ -305,18 +304,72 @@ export function useTimelineLiveLink(): void {
   const active = doc !== null && connState === 'connected' && inWorld && syncEnabled && targetsReady;
 
   const [assetTreeRev, setAssetTreeRev] = useState(0);
+  const mountedRef = useRef(true);
+  const activeRef = useRef(active);
+  activeRef.current = active;
   const pushedRef = useRef(false);
-  const pushSeqRef = useRef(0);
+  const requestSeqRef = useRef(0);
   const cacheRef = useRef(new Map<string, Record<string, unknown>>());
   const cacheEpochRef = useRef(0);
   const prevAssetTreeRef = useRef(assetTree);
   const pushTimerRef = useRef<number | null>(null);
   const scrubTimerRef = useRef<number | null>(null);
-  const prevEdgeRef = useRef<{ playing: boolean; speed: number; liveSyncNonce: number }>({ playing, speed, liveSyncNonce });
+  const prevEdgeRef = useRef<{ speed: number; liveSyncNonce: number }>({ speed, liveSyncNonce });
+  const handledScrubNonceRef = useRef<number>(scrubNonce);
   const prevWorldRef = useRef<string>(worldName);
 
   const cancelPendingScrub = () => {
     if (scrubTimerRef.current !== null) { window.clearTimeout(scrubTimerRef.current); scrubTimerRef.current = null; }
+  };
+
+  const sendPreviewTime = (params: SetPreviewTimeParams) => {
+    requestSeqRef.current += 1;
+    void useEditorStore.getState().pushPreviewTime(params);
+  };
+
+  const pushFullPreview = (snapshot: { time: number; playing: boolean; speed: number; fireEvents: boolean; fromTime: number | null }) => {
+    const seq = ++requestSeqRef.current;
+    cancelPendingScrub();
+    void (async () => {
+      const latestState = useEditorStore.getState();
+      const latestDoc = latestState.activeKind === 'timeline' && latestState.document ? (latestState.document as TimelineData) : null;
+      if (!latestDoc || !mountedRef.current || !activeRef.current || seq !== requestSeqRef.current) return;
+      const latestSchema = latestState.timelineSchema.snapshot?.status === 'ready' ? latestState.timelineSchema.snapshot.schema : null;
+      const latestMappings = latestState.liveLink.timelineInputMappings;
+      // DebugTool/LiveLink/LiveLinkServer.cs HandlePreviewTimeline expects `{ [input.id]: targetId }` under protocol key "slots".
+      const slots: Record<string, string> = {};
+      for (const input of latestDoc.inputs ?? []) {
+        const resolved = resolveInputLiveTargetId(input, latestMappings, latestState.liveLink.targets, latestSchema);
+        if (resolved) slots[input.id] = resolved;
+      }
+      const { clips, resolvedPaths } = await collectInlineAnimClips(latestDoc, latestState.assetTree, cacheRef.current, {
+        isCancelled: () => !mountedRef.current || !activeRef.current || seq !== requestSeqRef.current,
+        getCacheEpoch: () => cacheEpochRef.current,
+      });
+      if (!mountedRef.current || !activeRef.current || seq !== requestSeqRef.current) return;
+      const isStepPush = snapshot.fireEvents && snapshot.fromTime !== null;
+      const res = await useEditorStore.getState().pushTimelinePreview({
+        timeline: buildSanitizedTimeline(latestDoc, resolvedPaths),
+        slots,
+        clips: Object.keys(clips).length > 0 ? clips : undefined,
+        time: isStepPush ? snapshot.fromTime! : snapshot.time,
+        playing: isStepPush ? false : snapshot.playing,
+        speed: snapshot.speed,
+      });
+      if (!mountedRef.current || !activeRef.current) return;
+      // Preserve pushedRef when a re-push fails to compile so disabling sync still stops any previously active preview.
+      if (res !== null) pushedRef.current = true;
+      if (seq !== requestSeqRef.current) return;
+      if (res !== null && isStepPush) {
+        void useEditorStore.getState().pushPreviewTime({
+          time: snapshot.time,
+          playing: false,
+          speed: snapshot.speed,
+          fireEvents: true,
+          fromTime: snapshot.fromTime!,
+        });
+      }
+    })();
   };
 
   useEffect(() => {
@@ -342,7 +395,7 @@ export function useTimelineLiveLink(): void {
   useEffect(() => {
     if (pushTimerRef.current !== null) { window.clearTimeout(pushTimerRef.current); pushTimerRef.current = null; }
     if (!active || !doc) {
-      pushSeqRef.current++;
+      requestSeqRef.current += 1;
       cancelPendingScrub();
       if (pushedRef.current) { pushedRef.current = false; stopIfInWorldConnected(); }
       prevWorldRef.current = worldName;
@@ -354,61 +407,72 @@ export function useTimelineLiveLink(): void {
     if (worldSwitched) pushedRef.current = false;
 
     const delay = pushedRef.current ? 200 : 0;
-    const seq = ++pushSeqRef.current;
-    let cancelled = false;
-    pushTimerRef.current = window.setTimeout(async () => {
+    pushTimerRef.current = window.setTimeout(() => {
       pushTimerRef.current = null;
-      cancelPendingScrub();
-      const latestState = useEditorStore.getState();
-      const latestSchema = latestState.timelineSchema.snapshot?.status === 'ready' ? latestState.timelineSchema.snapshot.schema : null;
-      // DebugTool/LiveLink/LiveLinkServer.cs HandlePreviewTimeline expects `{ [input.id]: targetId }` under protocol key "slots".
-      const slots: Record<string, string> = {};
-      for (const input of doc.inputs ?? []) {
-        const resolved = resolveInputLiveTargetId(input, inputMappings, latestState.liveLink.targets, latestSchema);
-        if (resolved) slots[input.id] = resolved;
-      }
-      const { clips, resolvedPaths } = await collectInlineAnimClips(doc, latestState.assetTree, cacheRef.current, {
-        isCancelled: () => cancelled || seq !== pushSeqRef.current,
-        getCacheEpoch: () => cacheEpochRef.current,
-      });
-      if (cancelled || seq !== pushSeqRef.current) return;
       const tl = useTimelineStore.getState();
-      const res = await useEditorStore.getState().pushTimelinePreview({
-        timeline: buildSanitizedTimeline(doc, resolvedPaths),
-        slots,
-        clips: Object.keys(clips).length > 0 ? clips : undefined,
-        time: tl.currentTime, playing: tl.playing, speed: tl.speed,
-      });
-      if (cancelled || seq !== pushSeqRef.current) return;
-      // Preserve pushedRef when a re-push fails to compile so disabling sync still stops any previously active preview.
-      if (res !== null) pushedRef.current = true;
+      pushFullPreview({ time: tl.currentTime, playing: tl.playing, speed: tl.speed, fireEvents: false, fromTime: null });
     }, delay);
-    return () => { cancelled = true; if (pushTimerRef.current !== null) { window.clearTimeout(pushTimerRef.current); pushTimerRef.current = null; } };
+    return () => {
+      requestSeqRef.current += 1;
+      if (pushTimerRef.current !== null) { window.clearTimeout(pushTimerRef.current); pushTimerRef.current = null; }
+    };
   }, [active, doc, inputMappings, worldName, matchedTargetsKey, linkedAnimRevisionsKey, assetTreeRev]);
 
+  // Effect B: explicit playback control commands, speed changes & document switches (never triggered by natural Clamp finishPlaybackAt)
   useEffect(() => {
-    const prev = prevEdgeRef.current; prevEdgeRef.current = { playing, speed, liveSyncNonce };
-    if (prev.playing !== playing || prev.speed !== speed || prev.liveSyncNonce !== liveSyncNonce) {
-      cancelPendingScrub();
-      if (active && pushedRef.current) {
-        void useEditorStore.getState().pushPreviewTime({ time: useTimelineStore.getState().currentTime, playing, speed });
-      }
-    }
-  }, [active, playing, speed, liveSyncNonce]);
+    const prev = prevEdgeRef.current;
+    prevEdgeRef.current = { speed, liveSyncNonce };
+    const speedChanged = prev.speed !== speed;
+    const nonceChanged = prev.liveSyncNonce !== liveSyncNonce;
+    if (!speedChanged && !nonceChanged) return;
 
+    cancelPendingScrub();
+    const tl = useTimelineStore.getState();
+    handledScrubNonceRef.current = tl.scrubNonce;
+    if (!active) return;
+
+    const fireEvents = nonceChanged && tl.liveSyncFireEvents;
+    const fromTime = fireEvents ? tl.liveSyncFromTime : null;
+    if (pushTimerRef.current !== null) {
+      window.clearTimeout(pushTimerRef.current);
+      pushTimerRef.current = null;
+      pushFullPreview({ time: tl.currentTime, playing: tl.playing, speed: tl.speed, fireEvents, fromTime });
+      return;
+    }
+
+    if (pushedRef.current) {
+      sendPreviewTime({
+        time: tl.currentTime,
+        playing: tl.playing,
+        speed: tl.speed,
+        ...(fireEvents ? { fireEvents: true } : {}),
+        ...(fromTime !== null ? { fromTime } : {}),
+      });
+    }
+  }, [active, speed, liveSyncNonce]);
+
+  // Effect C: free scrub / numeric time input 33ms throttled sync
   useEffect(() => {
-    if (!active || !pushedRef.current || playing || scrubTimerRef.current !== null) return;
+    if (scrubNonce === handledScrubNonceRef.current) return;
+    handledScrubNonceRef.current = scrubNonce;
+    if (!active || !pushedRef.current || useTimelineStore.getState().playing || scrubTimerRef.current !== null) return;
     scrubTimerRef.current = window.setTimeout(() => {
       scrubTimerRef.current = null;
       const tl = useTimelineStore.getState();
-      if (!tl.playing && pushedRef.current) void useEditorStore.getState().pushPreviewTime({ time: tl.currentTime, playing: false, speed: tl.speed });
+      if (!tl.playing && pushedRef.current) {
+        sendPreviewTime({ time: tl.currentTime, playing: false, speed: tl.speed });
+      }
     }, 33);
-  }, [active, playing, currentTime]);
+  }, [active, scrubNonce]);
 
-  useEffect(() => () => {
-    pushSeqRef.current++;
-    if (pushTimerRef.current !== null) window.clearTimeout(pushTimerRef.current);
-    if (scrubTimerRef.current !== null) window.clearTimeout(scrubTimerRef.current);
-    if (pushedRef.current) { pushedRef.current = false; stopIfInWorldConnected(); }
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+      if (pushTimerRef.current !== null) window.clearTimeout(pushTimerRef.current);
+      if (scrubTimerRef.current !== null) window.clearTimeout(scrubTimerRef.current);
+      if (pushedRef.current) { pushedRef.current = false; stopIfInWorldConnected(); }
+    };
   }, []);
 }

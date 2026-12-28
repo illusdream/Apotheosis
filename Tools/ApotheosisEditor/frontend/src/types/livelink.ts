@@ -40,7 +40,7 @@ export interface PreviewTimelineParams {
 }
 
 export interface SetPreviewTimeParams {
-  time: number; playing?: boolean; speed?: number; loopStart?: number | null; loopEnd?: number | null; clearLoopRange?: boolean;
+  time: number; playing?: boolean; speed?: number; loopStart?: number | null; loopEnd?: number | null; clearLoopRange?: boolean; fireEvents?: boolean; fromTime?: number;
 }
 
 export function normalizeConnectionState(raw: unknown): LiveLinkConnectionState {

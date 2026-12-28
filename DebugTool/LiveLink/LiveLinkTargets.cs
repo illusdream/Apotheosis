@@ -147,6 +147,7 @@ namespace Apotheosis.DebugTool.LiveLink
         private static readonly OrderedDictionary<string, CustomRegistration> CustomRegistrations = new(StringComparer.Ordinal);
         private static readonly Dictionary<Type, LiveLinkTargetEntry> ItemInputEntryCache = new();
         private static PostProcessTimelineInput? _cachedPostProcessInput;
+        private static PlayerTimelineInput? _cachedPlayerInput;
         private static bool _terrariaMainUnavailable;
 
         /// <summary>以弱引用方式注册自定义活体目标。</summary>
@@ -189,6 +190,7 @@ namespace Apotheosis.DebugTool.LiveLink
                 CustomRegistrations.Clear();
                 ItemInputEntryCache.Clear();
                 _cachedPostProcessInput = null;
+                _cachedPlayerInput = null;
             }
         }
 
@@ -317,7 +319,14 @@ namespace Apotheosis.DebugTool.LiveLink
                         PlayerHandle handle = activePlayer.GetHandle();
                         if (handle.HasValue)
                         {
-                            resolution = new LiveLinkTargetResolution(PlayerInputEntry, new PlayerTimelineInput(handle));
+                            PlayerTimelineInput playerInput;
+                            lock (SyncLock)
+                            {
+                                if (_cachedPlayerInput is null || _cachedPlayerInput.Handle != handle)
+                                    _cachedPlayerInput = new PlayerTimelineInput(handle);
+                                playerInput = _cachedPlayerInput;
+                            }
+                            resolution = new LiveLinkTargetResolution(PlayerInputEntry, playerInput);
                             return true;
                         }
                     }

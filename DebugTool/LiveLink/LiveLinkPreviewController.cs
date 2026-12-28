@@ -5,9 +5,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using Apotheosis.Runtime.Actors.Items;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Blending;
 using Apotheosis.Runtime.Animation.Curves;
+using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Serialization.Hosting;
 using Apotheosis.Runtime.Timeline;
@@ -45,9 +47,14 @@ namespace Apotheosis.DebugTool.LiveLink
         private double _animRawTime;
 
         private TimelineRuntime? _timelineRuntime;
+        private Func<string, LiveLinkTargetResolution?>? _timelineTargetResolver;
+        private readonly List<TimelineInputBinding> _timelineInputBindings = new();
         private readonly HashSet<string> _timelineTargetIds = new(StringComparer.Ordinal);
         private float _timelineDuration;
         private double _timelineLoopTime;
+        private bool _externalInterferencePending;
+        private bool _hasActiveWindows;
+        private bool _originEventPending;
 
         private float _speed = 1f;
         private bool _hasLoopRange;
@@ -192,7 +199,7 @@ namespace Apotheosis.DebugTool.LiveLink
             compiler.SetAssetResolver<AnimationClip>(path => ResolvePreviewClip(path, normalizedInlineLookup, inlineClipCache));
             TimelineAsset asset = compiler.Compile(data);
 
-            List<(string InputId, TimelineInput Input)> resolvedInputs = new(asset.Inputs.Count);
+            List<TimelineInputBinding> inputBindings = new(asset.Inputs.Count);
             HashSet<string> boundTargetIds = new(StringComparer.Ordinal);
             for (int i = 0; i < asset.Inputs.Count; i++)
             {
@@ -216,23 +223,29 @@ namespace Apotheosis.DebugTool.LiveLink
                             $"Target '{resolvedTargetId}' ({timelineInput.GetType().Name}) is incompatible with timeline input '{inputInfo.Id}' ({inputInfo.Descriptor.TypeId}).");
                     }
 
-                    resolvedInputs.Add((inputInfo.Id, timelineInput));
+                    inputBindings.Add(new TimelineInputBinding(inputInfo.Id, resolvedTargetId, inputInfo.Descriptor.DefaultId, inputInfo.Descriptor.RootType, timelineInput, resolvedTargetId));
                     boundTargetIds.Add(resolvedTargetId);
                     continue;
                 }
 
                 // 隐式发现：先按 input.Id 尝试，未命中或类型不兼容时继续回退 DefaultId；仍不兼容则留空跳过，避免手持不兼容武器中断预览。
+                TimelineInput? boundImplicitInput = null;
+                string? boundImplicitTargetId = null;
                 if (TryResolveCompatibleInput(targetResolver, inputInfo.Id, inputInfo.Descriptor.RootType, out TimelineInput? implicitInput))
                 {
-                    resolvedInputs.Add((inputInfo.Id, implicitInput));
+                    boundImplicitInput = implicitInput;
+                    boundImplicitTargetId = inputInfo.Id;
                     boundTargetIds.Add(inputInfo.Id);
                 }
                 else if (!string.Equals(inputInfo.Id, inputInfo.Descriptor.DefaultId, StringComparison.Ordinal)
                     && TryResolveCompatibleInput(targetResolver, inputInfo.Descriptor.DefaultId, inputInfo.Descriptor.RootType, out implicitInput))
                 {
-                    resolvedInputs.Add((inputInfo.Id, implicitInput));
+                    boundImplicitInput = implicitInput;
+                    boundImplicitTargetId = inputInfo.Descriptor.DefaultId;
                     boundTargetIds.Add(inputInfo.Descriptor.DefaultId);
                 }
+
+                inputBindings.Add(new TimelineInputBinding(inputInfo.Id, null, inputInfo.Descriptor.DefaultId, inputInfo.Descriptor.RootType, boundImplicitInput, boundImplicitTargetId));
             }
 
             // 必须在绑定并捕获新时间轴初值之前停掉旧预览，确保初值快照干净。
@@ -243,29 +256,34 @@ namespace Apotheosis.DebugTool.LiveLink
             {
                 TimelineRuntime runtime = new(asset);
                 _timelineRuntime = runtime;
+                _timelineTargetResolver = targetResolver;
+                _timelineInputBindings.Clear();
+                _timelineInputBindings.AddRange(inputBindings);
 
-                for (int i = 0; i < resolvedInputs.Count; i++)
+                for (int i = 0; i < inputBindings.Count; i++)
                 {
-                    (string inputId, TimelineInput input) = resolvedInputs[i];
-                    if (!runtime.TryBindInput(inputId, input))
-                        throw new InvalidDataException($"Failed to bind timeline input '{inputId}'.");
+                    TimelineInputBinding binding = inputBindings[i];
+                    if (binding.BoundInput is not null && !runtime.TryBindInput(binding.InputId, binding.BoundInput))
+                        throw new InvalidDataException($"Failed to bind timeline input '{binding.InputId}'.");
                 }
 
-                _timelineTargetIds.Clear();
-                foreach (string targetId in boundTargetIds)
-                    _timelineTargetIds.Add(targetId);
+                RebuildTimelineTargetIds();
 
                 _timelineDuration = asset.Duration;
                 _speed = speed;
                 _hasLoopRange = hasLoopRange;
                 _loopStart = validLoopStart;
                 _loopEnd = validLoopEnd;
+                _externalInterferencePending = false;
+                _hasActiveWindows = false;
+                _originEventPending = false;
 
                 ActiveMode = ModeTimeline;
                 ActiveTargetId = !string.IsNullOrWhiteSpace(data.Name) ? data.Name : string.Join(", ", boundTargetIds);
                 IsPlaying = (hasLoopRange || _timelineDuration > 0f) && playing;
 
-                ApplyTimelineState(runtime, time);
+                ApplyTimelineState(runtime, time, wasPlaying: false, speedChanged: false, loopRangeChanged: false,
+                    fireEvents: false, fromTime: null, externalInterference: false, inputsRebound: false, isInitialStart: true);
             }
             catch (Exception ex)
             {
@@ -276,12 +294,15 @@ namespace Apotheosis.DebugTool.LiveLink
         }
 
         /// <summary>热更新当前预览播放头时间、可选播放状态、播放倍率与自定义区间循环，无需重发载荷。</summary>
-        public void SetPreviewTime(float time, bool? playing = null, float? speed = null, bool? loopRangeEnabled = null, float loopStart = 0f, float loopEnd = 0f)
+        public void SetPreviewTime(float time, bool? playing = null, float? speed = null, bool? loopRangeEnabled = null,
+            float loopStart = 0f, float loopEnd = 0f, bool fireEvents = false, float? fromTime = null)
         {
             if (!IsPreviewing)
                 throw new InvalidOperationException("No active LiveLink preview session.");
             if (!float.IsFinite(time))
                 throw new InvalidDataException($"Invalid preview time: {time}.");
+            if (fromTime.HasValue && !float.IsFinite(fromTime.Value))
+                throw new InvalidDataException($"Invalid preview fromTime: {fromTime.Value}.");
 
             if (speed.HasValue)
                 ValidateSpeed(speed.Value);
@@ -293,6 +314,10 @@ namespace Apotheosis.DebugTool.LiveLink
 
             try
             {
+                bool wasPlaying = IsPlaying;
+                bool speedChanged = speed.HasValue && speed.Value != _speed;
+                bool loopRangeChanged = false;
+
                 if (speed.HasValue)
                     _speed = speed.Value;
 
@@ -300,12 +325,14 @@ namespace Apotheosis.DebugTool.LiveLink
                 {
                     if (loopRangeEnabled.Value)
                     {
+                        loopRangeChanged = !_hasLoopRange || _loopStart != validLoopStart || _loopEnd != validLoopEnd;
                         _hasLoopRange = true;
                         _loopStart = validLoopStart;
                         _loopEnd = validLoopEnd;
                     }
                     else
                     {
+                        loopRangeChanged = _hasLoopRange;
                         _hasLoopRange = false;
                         _loopStart = 0f;
                         _loopEnd = 0f;
@@ -320,6 +347,7 @@ namespace Apotheosis.DebugTool.LiveLink
 
                 if (ActiveMode == ModeAnim && _animInput is not null && _animRuntime is not null)
                 {
+                    EnsureAnimPreviewStateAlive();
                     ResolveAnimPreviewTimes(time, out float sampleTime, out float displayTime, out double rawTime);
                     _animRawTime = rawTime;
                     _animInput.Cursor = sampleTime;
@@ -329,7 +357,12 @@ namespace Apotheosis.DebugTool.LiveLink
                 }
 
                 if (ActiveMode == ModeTimeline && _timelineRuntime is not null)
-                    ApplyTimelineState(_timelineRuntime, time);
+                {
+                    TimelineRuntime runtime = _timelineRuntime;
+                    bool inputsRebound = RefreshTimelineInputs(runtime);
+                    bool externalInterference = ObserveExternalInterference(out _);
+                    ApplyTimelineState(runtime, time, wasPlaying, speedChanged, loopRangeChanged, fireEvents, fromTime, externalInterference, inputsRebound, isInitialStart: false);
+                }
             }
             catch (Exception ex)
             {
@@ -342,11 +375,18 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>在游戏主线程推进当前活跃预览的播放时钟并同步求值。</summary>
         public void Tick(float deltaSeconds)
         {
-            if (!IsPreviewing || !IsPlaying || !float.IsFinite(deltaSeconds) || deltaSeconds < 0f)
+            if (!IsPreviewing || !float.IsFinite(deltaSeconds) || deltaSeconds < 0f)
                 return;
 
             try
             {
+                if (!IsPlaying)
+                {
+                    if (ActiveMode == ModeTimeline && _timelineRuntime is not null)
+                        ObservePlayerDeathWhilePaused();
+                    return;
+                }
+
                 double scaledDt = (double)deltaSeconds * _speed;
 
                 if (ActiveMode == ModeAnim && _animInput is not null && _animRuntime is not null)
@@ -356,6 +396,8 @@ namespace Apotheosis.DebugTool.LiveLink
                         IsPlaying = false;
                         return;
                     }
+
+                    EnsureAnimPreviewStateAlive();
 
                     if (_hasLoopRange)
                     {
@@ -388,6 +430,32 @@ namespace Apotheosis.DebugTool.LiveLink
                 if (ActiveMode == ModeTimeline && _timelineRuntime is not null)
                 {
                     TimelineRuntime runtime = _timelineRuntime;
+                    RefreshTimelineInputs(runtime);
+                    bool externalInterference = ObserveExternalInterference(out bool actorTimelinePlaying);
+                    if (actorTimelinePlaying)
+                        return;
+
+                    if (externalInterference)
+                    {
+                        // 武器刚结束外部播放或被取消：先重置采样轨道活跃标志，再从当前位置重新挂回混合层。
+                        float resumeTime = _hasLoopRange
+                            ? ToLoopRangeFloat(FoldLoopRange(_timelineLoopTime, _loopStart, _loopEnd), _loopStart, _loopEnd)
+                            : runtime.Time;
+                        runtime.Stop(restoreInitial: true);
+                        runtime.Play(resumeTime);
+                        _externalInterferencePending = false;
+                        _hasActiveWindows = true;
+                        _originEventPending = false;
+                        if (!IsTimelinePlaying(runtime))
+                        {
+                            SyncObservedBindingsUseLock();
+                            return;
+                        }
+
+                        CurrentTime = resumeTime;
+                        _timelineLoopTime = resumeTime;
+                    }
+
                     if (_hasLoopRange)
                     {
                         if (scaledDt <= 0d)
@@ -400,6 +468,7 @@ namespace Apotheosis.DebugTool.LiveLink
                         if (_timelineDuration <= 0f)
                         {
                             IsPlaying = false;
+                            _hasActiveWindows = false;
                             return;
                         }
 
@@ -410,11 +479,18 @@ namespace Apotheosis.DebugTool.LiveLink
                         CurrentTime = runtime.Time;
                         _timelineLoopTime = runtime.Time;
                         if (runtime.State == TimelinePlayState.Completed)
+                        {
                             IsPlaying = false;
+                            _hasActiveWindows = false;
+                            _originEventPending = runtime.Time == 0f;
+                        }
                     }
 
                     if (ReferenceEquals(_timelineRuntime, runtime))
+                    {
                         runtime.EvaluateBoundAnimations();
+                        SyncObservedBindingsUseLock();
+                    }
                 }
             }
             catch (Exception ex)
@@ -482,6 +558,8 @@ namespace Apotheosis.DebugTool.LiveLink
                 {
                     TimelineRuntime timeline = _timelineRuntime;
                     _timelineRuntime = null;
+                    _timelineTargetResolver = null;
+                    _timelineInputBindings.Clear();
                     _timelineTargetIds.Clear();
 
                     timeline.Stop(restoreInitial: true);
@@ -490,9 +568,14 @@ namespace Apotheosis.DebugTool.LiveLink
             }
             finally
             {
+                _timelineTargetResolver = null;
+                _timelineInputBindings.Clear();
                 _timelineTargetIds.Clear();
                 _timelineDuration = 0f;
                 _timelineLoopTime = 0d;
+                _externalInterferencePending = false;
+                _hasActiveWindows = false;
+                _originEventPending = false;
                 _speed = 1f;
                 _hasLoopRange = false;
                 _loopStart = 0f;
@@ -572,46 +655,318 @@ namespace Apotheosis.DebugTool.LiveLink
             rawTime = _hasLoopRange ? displayTime : ResolveRawAnimTime(time, _animDuration, _animWrapMode, sampleTime);
         }
 
-        private void ApplyTimelineState(TimelineRuntime runtime, float time)
+        private void EnsureAnimPreviewStateAlive()
+        {
+            if (_savedAnimLayer is null || _animInput is null)
+                return;
+
+            if (_animState is not null && !_animState.Retired && _animState.State != AnimationPlayState.Stopped && !_animState.IsFadingOut)
+                return;
+
+            // 仅恢复预览层运行参数并重挂输入，绝不覆写停止预览时需还原的初始层配置。
+            _savedAnimLayer.BlendMode = ClipBlendMode.Override;
+            _savedAnimLayer.Mask = null;
+            _savedAnimLayer.Weight = 1f;
+            _animState = _savedAnimLayer.Play(_animInput, fadeIn: 0f, duration: float.PositiveInfinity, wrapMode: WrapMode.Clamp,
+                fadeOut: 0f, ease: EaseType.Linear, transition: TransitionMode.CrossFade);
+        }
+
+        private bool RefreshTimelineInputs(TimelineRuntime runtime)
+        {
+            if (_timelineTargetResolver is null || _timelineInputBindings.Count == 0)
+                return false;
+
+            bool changed = false;
+            for (int i = 0; i < _timelineInputBindings.Count; i++)
+            {
+                TimelineInputBinding binding = _timelineInputBindings[i];
+                TimelineInput? resolved = null;
+                string? resolvedTargetId = null;
+
+                if (binding.ExplicitTargetId is not null)
+                {
+                    if (TryResolveCompatibleInput(_timelineTargetResolver, binding.ExplicitTargetId, binding.ExpectedRootType, out TimelineInput? explicitInput))
+                    {
+                        resolved = explicitInput;
+                        resolvedTargetId = binding.ExplicitTargetId;
+                    }
+                }
+                else if (TryResolveCompatibleInput(_timelineTargetResolver, binding.InputId, binding.ExpectedRootType, out TimelineInput? byIdInput))
+                {
+                    resolved = byIdInput;
+                    resolvedTargetId = binding.InputId;
+                }
+                else if (!string.Equals(binding.InputId, binding.DefaultId, StringComparison.Ordinal)
+                    && TryResolveCompatibleInput(_timelineTargetResolver, binding.DefaultId, binding.ExpectedRootType, out TimelineInput? byDefaultInput))
+                {
+                    resolved = byDefaultInput;
+                    resolvedTargetId = binding.DefaultId;
+                }
+
+                if (resolved is not null)
+                {
+                    if (!ReferenceEquals(binding.BoundInput, resolved) && runtime.TryBindInput(binding.InputId, resolved))
+                    {
+                        binding.BoundInput = resolved;
+                        binding.BoundTargetId = resolvedTargetId;
+                        binding.CaptureObservedState();
+                        _timelineInputBindings[i] = binding;
+                        changed = true;
+                    }
+                    else if (!string.Equals(binding.BoundTargetId, resolvedTargetId, StringComparison.Ordinal))
+                    {
+                        binding.BoundTargetId = resolvedTargetId;
+                        _timelineInputBindings[i] = binding;
+                        changed = true;
+                    }
+                }
+                else if (binding.BoundInput is not null && runtime.TryBindInput(binding.InputId, null))
+                {
+                    binding.BoundInput = null;
+                    binding.BoundTargetId = null;
+                    binding.CaptureObservedState();
+                    _timelineInputBindings[i] = binding;
+                    changed = true;
+                }
+            }
+
+            if (changed)
+                RebuildTimelineTargetIds();
+
+            return changed;
+        }
+
+        private void RebuildTimelineTargetIds()
+        {
+            _timelineTargetIds.Clear();
+            for (int i = 0; i < _timelineInputBindings.Count; i++)
+            {
+                if (_timelineInputBindings[i].BoundTargetId is { } targetId)
+                    _timelineTargetIds.Add(targetId);
+            }
+        }
+
+        private void SyncObservedBindingsUseLock()
+        {
+            for (int i = 0; i < _timelineInputBindings.Count; i++)
+            {
+                TimelineInputBinding binding = _timelineInputBindings[i];
+                if (binding.BoundInput is ItemTimelineInput itemInput && itemInput.Actor.IsAlive)
+                {
+                    bool inUseLock = itemInput.Actor.IsInUseLock;
+                    if (binding.ObservedActorInUseLock != inUseLock)
+                    {
+                        binding.ObservedActorInUseLock = inUseLock;
+                        _timelineInputBindings[i] = binding;
+                    }
+                }
+            }
+        }
+
+        private void ObservePlayerDeathWhilePaused()
+        {
+            for (int i = 0; i < _timelineInputBindings.Count; i++)
+            {
+                TimelineInputBinding binding = _timelineInputBindings[i];
+                if (binding.BoundInput is not PlayerTimelineInput playerInput)
+                    continue;
+
+                bool isDead = playerInput.Player is { } player && (player.dead || player.ghost);
+                if (binding.ObservedPlayerDead != isDead)
+                {
+                    binding.ObservedPlayerDead = isDead;
+                    _timelineInputBindings[i] = binding;
+                    _externalInterferencePending = true;
+                }
+            }
+        }
+
+        private bool ObserveExternalInterference(out bool anyActorTimelinePlaying)
+        {
+            anyActorTimelinePlaying = false;
+            for (int i = 0; i < _timelineInputBindings.Count; i++)
+            {
+                TimelineInputBinding binding = _timelineInputBindings[i];
+                if (binding.BoundInput is ItemTimelineInput itemInput && itemInput.Actor.IsAlive)
+                {
+                    TimelineDrivenActor actor = itemInput.Actor;
+                    TimelineRuntime? currentTimeline = actor.ActiveTimeline;
+                    uint currentVersion = currentTimeline?.PlaybackVersion ?? 0u;
+                    if (currentTimeline is { State: TimelinePlayState.Playing })
+                        anyActorTimelinePlaying = true;
+
+                    bool lockExternallyCleared = binding.ObservedActorInUseLock && !actor.IsInUseLock;
+                    if (!ReferenceEquals(currentTimeline, binding.ObservedActorTimeline) || currentVersion != binding.ObservedActorPlaybackVersion || lockExternallyCleared)
+                    {
+                        binding.ObservedActorTimeline = currentTimeline;
+                        binding.ObservedActorPlaybackVersion = currentVersion;
+                        binding.ObservedActorInUseLock = actor.IsInUseLock;
+                        _timelineInputBindings[i] = binding;
+                        _externalInterferencePending = true;
+                    }
+                }
+                else if (binding.BoundInput is PlayerTimelineInput playerInput)
+                {
+                    bool isDead = playerInput.Player is { } player && (player.dead || player.ghost);
+                    if (binding.ObservedPlayerDead != isDead)
+                    {
+                        // 捕获玩家死亡或复活边沿，在恢复驱动时复位因 PlayerAnimationModPlayer.UpdateDead 被停掉的轨道。
+                        binding.ObservedPlayerDead = isDead;
+                        _timelineInputBindings[i] = binding;
+                        _externalInterferencePending = true;
+                    }
+                }
+            }
+
+            return _externalInterferencePending;
+        }
+
+        private void ApplyTimelineState(TimelineRuntime runtime, float time, bool wasPlaying, bool speedChanged, bool loopRangeChanged,
+            bool fireEvents, float? fromTime, bool externalInterference, bool inputsRebound, bool isInitialStart)
         {
             if (IsPlaying)
             {
-                if (_hasLoopRange)
-                {
-                    // 播放态启用自定义区间时立即正向取模折入 [loopStart, loopEnd)，并经 Play 闭合残留窗口与置位首帧事件包含标记。
-                    double folded = FoldLoopRange(time, _loopStart, _loopEnd);
-                    float rangeTime = ToLoopRangeFloat(folded, _loopStart, _loopEnd);
-                    runtime.Play(rangeTime);
-                    if (!IsTimelinePlaying(runtime))
-                        return;
+                // 已在播放且仅调速时保持连续播放，避免无故中断活跃窗口与动画淡入。
+                bool keepContinuousPlayback = !isInitialStart
+                    && wasPlaying
+                    && runtime.State == TimelinePlayState.Playing
+                    && !externalInterference
+                    && !inputsRebound
+                    && !loopRangeChanged
+                    && speedChanged
+                    && MathF.Abs(time - CurrentTime) <= 0.2f;
 
-                    CurrentTime = rangeTime;
-                    _timelineLoopTime = rangeTime;
+                if (!keepContinuousPlayback)
+                {
+                    // 仅外部干扰、目标重绑或已自然完成重新起播时先 Stop(restoreInitial: true) 复位轨道；普通手动暂停恢复直接 Play 保留淡入连续性。
+                    bool needsTrackReset = !isInitialStart && (externalInterference || inputsRebound || runtime.State == TimelinePlayState.Completed);
+                    if (needsTrackReset)
+                    {
+                        runtime.Stop(restoreInitial: true);
+                        _externalInterferencePending = false;
+                    }
+
+                    if (_hasLoopRange)
+                    {
+                        // 播放态启用自定义区间时立即正向取模折入 [loopStart, loopEnd)，并经 Play 闭合残留窗口与置位首帧事件包含标记。
+                        double folded = FoldLoopRange(time, _loopStart, _loopEnd);
+                        float rangeTime = ToLoopRangeFloat(folded, _loopStart, _loopEnd);
+                        runtime.Play(rangeTime);
+                        _hasActiveWindows = true;
+                        _originEventPending = false;
+                        if (!IsTimelinePlaying(runtime))
+                        {
+                            SyncObservedBindingsUseLock();
+                            return;
+                        }
+
+                        CurrentTime = rangeTime;
+                        _timelineLoopTime = rangeTime;
+                    }
+                    else
+                    {
+                        runtime.Play(time);
+                        _hasActiveWindows = true;
+                        _originEventPending = false;
+                        if (!IsTimelinePlaying(runtime))
+                        {
+                            SyncObservedBindingsUseLock();
+                            return;
+                        }
+
+                        CurrentTime = runtime.Time;
+                        _timelineLoopTime = runtime.Time;
+                    }
+                }
+            }
+            else if (fireEvents)
+            {
+                float fallbackFrom = runtime.Time;
+                if (externalInterference)
+                {
+                    // 外部停过层时先复位采样轨道，再按步进起点静默对齐游标后推进本次单步。
+                    runtime.Stop(restoreInitial: true);
+                    _externalInterferencePending = false;
+                    _hasActiveWindows = false;
+                }
+                else if (runtime.State == TimelinePlayState.Playing)
+                {
+                    runtime.Pause();
+                }
+
+                if (fromTime.HasValue)
+                {
+                    float start = fromTime.Value;
+                    if (start <= 0f && time > 0f)
+                    {
+                        // 起点为 0 时经 Play(0f) + Pause() 置位 _includeStart 并归零连续游标，精准覆盖 [0, time]。
+                        runtime.Play(0f);
+                        runtime.Pause();
+                    }
+                    else if (externalInterference || runtime.WrapMode != WrapMode.Clamp || runtime.Time != start)
+                    {
+                        // 静默对齐游标至步进起点，修正未落地拖动与 Loop 跨圈连续游标脱节。
+                        runtime.EvaluateAt(start, fireEvents: false);
+                    }
                 }
                 else
                 {
-                    runtime.Play(time);
-                    if (!IsTimelinePlaying(runtime))
-                        return;
+                    if (externalInterference && fallbackFrom != 0f)
+                        runtime.EvaluateAt(fallbackFrom, fireEvents: false);
 
-                    CurrentTime = runtime.Time;
-                    _timelineLoopTime = runtime.Time;
+                    if (_originEventPending && runtime.Time == 0f && time > 0f)
+                    {
+                        // 未传 fromTime 时的兼容兜底：利用 Play(0f) + Pause() 补齐停在起点首次正向单步的 t = 0 事件。
+                        runtime.Play(0f);
+                        runtime.Pause();
+                    }
                 }
-            }
-            else
-            {
-                if (runtime.State == TimelinePlayState.Playing)
-                    runtime.Pause();
-                runtime.EvaluateAt(time);
+
+                runtime.EvaluateAt(time, fireEvents: true);
                 if (!ReferenceEquals(_timelineRuntime, runtime))
                     return;
 
+                // 正向单步后立即退窗并静默保帧：事件照常触发、画面停在目标帧，且绝不锁死玩家、不触发同片段重新淡入。
+                runtime.Stop(restoreInitial: false);
+                if (!ReferenceEquals(_timelineRuntime, runtime))
+                    return;
+                runtime.EvaluateAt(time, fireEvents: false);
+                if (!ReferenceEquals(_timelineRuntime, runtime))
+                    return;
+
+                _hasActiveWindows = false;
+                _originEventPending = runtime.Time == 0f;
+                float displayTime = _hasLoopRange && time >= _loopStart && time < _loopEnd ? NormalizeZero(time) : runtime.Time;
+                CurrentTime = displayTime;
+                _timelineLoopTime = displayTime;
+            }
+            else
+            {
+                if (externalInterference)
+                {
+                    runtime.Stop(restoreInitial: true);
+                    _externalInterferencePending = false;
+                    _hasActiveWindows = false;
+                }
+                else if (_hasActiveWindows || runtime.State == TimelinePlayState.Playing)
+                {
+                    // 非播放且无外部干扰时仅关闭活跃窗口（不复位采样轨道），连续拖滑块零闪烁、不重复淡入。
+                    runtime.Stop(restoreInitial: false);
+                    _hasActiveWindows = false;
+                }
+
+                runtime.EvaluateAt(time, fireEvents: false);
+                if (!ReferenceEquals(_timelineRuntime, runtime))
+                    return;
+
+                _originEventPending = runtime.Time == 0f;
                 float displayTime = _hasLoopRange && time >= _loopStart && time < _loopEnd ? NormalizeZero(time) : runtime.Time;
                 CurrentTime = displayTime;
                 _timelineLoopTime = displayTime;
             }
 
             runtime.EvaluateBoundAnimations();
+            SyncObservedBindingsUseLock();
         }
 
         private bool IsTimelinePlaying(TimelineRuntime runtime)
@@ -621,12 +976,61 @@ namespace Apotheosis.DebugTool.LiveLink
             if (runtime.State != TimelinePlayState.Playing)
             {
                 IsPlaying = false;
+                _hasActiveWindows = false;
                 CurrentTime = runtime.Time;
                 _timelineLoopTime = runtime.Time;
+                _originEventPending = runtime.Time == 0f;
                 return false;
             }
 
             return true;
+        }
+
+        private struct TimelineInputBinding
+        {
+            public string InputId { get; }
+            public string? ExplicitTargetId { get; }
+            public string DefaultId { get; }
+            public Type ExpectedRootType { get; }
+            public TimelineInput? BoundInput;
+            public string? BoundTargetId;
+            public TimelineRuntime? ObservedActorTimeline;
+            public uint ObservedActorPlaybackVersion;
+            public bool ObservedActorInUseLock;
+            public bool ObservedPlayerDead;
+
+            public TimelineInputBinding(string inputId, string? explicitTargetId, string defaultId, Type expectedRootType, TimelineInput? boundInput, string? boundTargetId)
+            {
+                InputId = inputId;
+                ExplicitTargetId = explicitTargetId;
+                DefaultId = defaultId;
+                ExpectedRootType = expectedRootType;
+                BoundInput = boundInput;
+                BoundTargetId = boundTargetId;
+                ObservedActorTimeline = null;
+                ObservedActorPlaybackVersion = 0u;
+                ObservedActorInUseLock = false;
+                ObservedPlayerDead = false;
+                CaptureObservedState();
+            }
+
+            public void CaptureObservedState()
+            {
+                if (BoundInput is ItemTimelineInput itemInput && itemInput.Actor.IsAlive)
+                {
+                    TimelineRuntime? active = itemInput.Actor.ActiveTimeline;
+                    ObservedActorTimeline = active;
+                    ObservedActorPlaybackVersion = active?.PlaybackVersion ?? 0u;
+                    ObservedActorInUseLock = itemInput.Actor.IsInUseLock;
+                    ObservedPlayerDead = false;
+                    return;
+                }
+
+                ObservedActorTimeline = null;
+                ObservedActorPlaybackVersion = 0u;
+                ObservedActorInUseLock = false;
+                ObservedPlayerDead = BoundInput is PlayerTimelineInput playerInput && playerInput.Player is { } player && (player.dead || player.ghost);
+            }
         }
 
         private void AdvanceTimelineLoopRange(TimelineRuntime runtime, double scaledDt)

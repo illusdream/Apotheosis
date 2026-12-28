@@ -632,7 +632,16 @@ namespace Apotheosis.DebugTool.LiveLink
             if (!TryReadOptionalLoopRange(root, out bool? loopRangeEnabled, out float loopStart, out float loopEnd, out error))
                 return BuildErrorResponse(idRawJson, error!);
 
-            Preview.SetPreviewTime(time, playing, speed, loopRangeEnabled, loopStart, loopEnd);
+            float? fromTime = null;
+            if (root.TryGetProperty("fromTime", out JsonElement fromTimeElem) && fromTimeElem.ValueKind != JsonValueKind.Null)
+            {
+                if (fromTimeElem.ValueKind != JsonValueKind.Number || !fromTimeElem.TryGetSingle(out float parsedFromTime) || !float.IsFinite(parsedFromTime))
+                    return BuildErrorResponse(idRawJson, "Property 'fromTime' must be a finite number.");
+                fromTime = parsedFromTime;
+            }
+
+            bool fireEvents = ReadOptionalBool(root, "fireEvents", false);
+            Preview.SetPreviewTime(time, playing, speed, loopRangeEnabled, loopStart, loopEnd, fireEvents, fromTime);
             return BuildPreviewStateResponse(idRawJson);
         }
 

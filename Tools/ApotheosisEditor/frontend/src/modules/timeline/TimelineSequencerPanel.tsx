@@ -452,10 +452,14 @@ export function TimelineSequencerPanel() {
       const totalDur = Math.max(TIMELINE_FRAME_SEC, curDur || computeTimelineDuration(curDoc, st.animDurations));
       let next = st.currentTime + dt * st.speed;
       if (next >= totalDur) {
-        if (normalizeWrapMode(curDoc.wrap) === 'Loop') next %= totalDur;
-        else { next = totalDur; st.setPlaying(false); }
+        if (normalizeWrapMode(curDoc.wrap) === 'Loop') {
+          next %= totalDur;
+        } else {
+          st.finishPlaybackAt(roundTime(totalDur));
+          return;
+        }
       }
-      st.setCurrentTime(roundTime(next));
+      useTimelineStore.setState({ currentTime: roundTime(next) });
       if (useTimelineStore.getState().playing) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);

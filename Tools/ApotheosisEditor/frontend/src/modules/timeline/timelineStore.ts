@@ -33,7 +33,8 @@ export type TimelineClipboardEntry =
 
 interface TimelineModuleState {
   selection: TimelineSelection; currentTime: number; playing: boolean; speed: number;
-  snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number; liveSyncNonce: number;
+  snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number;
+  liveSyncNonce: number; liveSyncFireEvents: boolean; liveSyncFromTime: number | null; scrubNonce: number;
   globalCollapsed: boolean;
   collapsedInputs: Record<string, boolean>;
   animDurations: Record<string, number>;
@@ -47,6 +48,7 @@ interface TimelineModuleState {
   reconcileExpandedInline: (doc: TimelineData | null) => void;
   setClipboard: (entry: TimelineClipboardEntry | null) => void;
   setCurrentTime: (t: number) => void;
+  finishPlaybackAt: (time: number) => void;
   stepFrame: (deltaFrames: number) => void;
   resetToStart: () => void;
   setPlaying: (playing: boolean) => void;
@@ -167,7 +169,8 @@ function isItemSelection(sel: TimelineSelection): boolean {
 
 export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   selection: { kind: 'timeline' }, currentTime: 0, playing: false, speed: 1,
-  snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0, liveSyncNonce: 0,
+  snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0,
+  liveSyncNonce: 0, liveSyncFireEvents: false, liveSyncFromTime: null, scrubNonce: 0,
   globalCollapsed: false, collapsedInputs: {}, animDurations: {},
   expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
   pendingNodeCreate: null, clipboard: null,
@@ -253,7 +256,18 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     };
   }),
   setClipboard: (clipboard) => set({ clipboard }),
-  setCurrentTime: (t) => set({ currentTime: Number.isFinite(t) ? Math.max(0, t) : 0 }),
+  setCurrentTime: (t) => set((s) => ({
+    currentTime: Number.isFinite(t) ? Math.max(0, t) : 0,
+    liveSyncFireEvents: false,
+    liveSyncFromTime: null,
+    scrubNonce: s.scrubNonce + 1,
+  })),
+  finishPlaybackAt: (time) => set({
+    currentTime: Number.isFinite(time) ? Math.max(0, time) : 0,
+    playing: false,
+    liveSyncFireEvents: false,
+    liveSyncFromTime: null,
+  }),
   stepFrame: (deltaFrames) => {
     if (!deltaFrames) return;
     const st = get();
@@ -263,11 +277,24 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     const targetFrame = onGrid
       ? nearest + deltaFrames
       : (deltaFrames > 0 ? Math.ceil(rawFrame) + deltaFrames - 1 : Math.floor(rawFrame) + deltaFrames + 1);
-    set({ currentTime: roundTime(Math.max(0, targetFrame / TIMELINE_FPS)), playing: false, liveSyncNonce: st.liveSyncNonce + 1 });
+    set({
+      currentTime: roundTime(Math.max(0, targetFrame / TIMELINE_FPS)),
+      playing: false,
+      liveSyncFireEvents: deltaFrames > 0,
+      liveSyncFromTime: deltaFrames > 0 ? st.currentTime : null,
+      liveSyncNonce: st.liveSyncNonce + 1,
+    });
   },
-  resetToStart: () => set((s) => ({ currentTime: 0, playing: false, liveSyncNonce: s.liveSyncNonce + 1 })),
+  resetToStart: () => set((s) => ({
+    currentTime: 0,
+    playing: false,
+    liveSyncFireEvents: false,
+    liveSyncFromTime: null,
+    liveSyncNonce: s.liveSyncNonce + 1,
+  })),
   setPlaying: (playing) => {
     const st = get();
+    if (st.playing === playing) return;
     let nextTime = st.currentTime;
     if (playing) {
       const ed = useEditorStore.getState();
@@ -278,10 +305,16 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
         if (nextTime >= dur - 1e-4) nextTime = 0;
       }
     }
-    set({ playing, currentTime: nextTime });
+    set({
+      playing,
+      currentTime: nextTime,
+      liveSyncFireEvents: false,
+      liveSyncFromTime: null,
+      liveSyncNonce: st.liveSyncNonce + 1,
+    });
   },
   togglePlaying: () => get().setPlaying(!get().playing),
-  setSpeed: (speed) => set({ speed }),
+  setSpeed: (speed) => set({ speed, liveSyncFireEvents: false, liveSyncFromTime: null }),
   setSnapEnabled: (snapEnabled) => set({ snapEnabled }),
   setSnapStep: (snapStep) => set({ snapStep }),
   setPxPerSec: (px) => set({ pxPerSec: clampZoom(px) }),
@@ -365,10 +398,12 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     return makeInlineClipKey(p.inputIdx > deletedInputIdx ? p.inputIdx - 1 : p.inputIdx, p.trackIdx, p.itemIdx);
   })),
   setPendingNodeCreate: (pendingNodeCreate) => set({ pendingNodeCreate }),
-  resetForDocument: () => set({
-    selection: { kind: 'timeline' }, currentTime: 0, playing: false, scrollX: 0, pendingNodeCreate: null,
+  resetForDocument: () => set((s) => ({
+    selection: { kind: 'timeline' }, currentTime: 0, playing: false,
+    liveSyncFireEvents: false, liveSyncFromTime: null, liveSyncNonce: s.liveSyncNonce + 1,
+    scrollX: 0, pendingNodeCreate: null,
     globalCollapsed: false, expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
-  }),
+  })),
 }));
 
 export function updateTimelineDoc(updater: (prev: TimelineData) => TimelineData, recordUndo = true): void {

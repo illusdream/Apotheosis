@@ -187,7 +187,15 @@ public sealed class LiveLinkBridge : IDisposable
     {
         float time = OptFloat(p, "time") ?? throw new InvalidDataException("Missing finite numeric 'time' property.");
         PreviewOpts opt = ReadPreviewOpts(p, allowLayer: false, allowClearLoop: true, includeTime: false);
-        return SendCommandAsync("set_preview_time", w => { w.WriteNumber("time", time); WritePreviewOpts(w, opt); }, ct);
+        bool fireEvents = OptBool(p, "fireEvents") == true;
+        float? fromTime = OptFloat(p, "fromTime");
+        return SendCommandAsync("set_preview_time", w =>
+        {
+            w.WriteNumber("time", time);
+            WritePreviewOpts(w, opt);
+            if (fireEvents) w.WriteBoolean("fireEvents", true);
+            if (fromTime.HasValue) w.WriteNumber("fromTime", fromTime.Value);
+        }, ct);
     }
 
     /// <summary>停止当前活跃的实时预览（<c>stop_preview</c>）。</summary>
