@@ -1,13 +1,30 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ActionIcon, Badge, Group, Modal, ScrollArea, Stack, Text, TextInput } from '@mantine/core';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ActionIcon, Portal, TextInput } from '@mantine/core';
 import { Search, X } from 'lucide-react';
 import { useEditorStore } from '../../store/editorStore';
 import type { TimelineData, TimelinePolymorphicNodeSchema } from '../../types/assets';
 import { insertPolymorphicNode, useTimelineStore } from './timelineStore';
-import { groupNodesByCategory, partitionCompatibleNodes } from './timelineTypes';
+import { filterCompatibleNodes, getTrackAtScope } from './timelineTypes';
 
 interface TimelineAddNodeModalProps {
   owner: 'sequencer' | 'detail';
+}
+
+const POPUP_WIDTH = 264;
+const POPUP_MAX_HEIGHT = 300;
+
+function computePopupPosition(anchor?: { x: number; y: number } | null): { left: number; top: number } {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
+  if (!anchor) {
+    return {
+      left: Math.max(8, Math.round((vw - POPUP_WIDTH) / 2)),
+      top: Math.max(8, Math.round((vh - POPUP_MAX_HEIGHT) / 3)),
+    };
+  }
+  const left = Math.max(8, Math.min(vw - POPUP_WIDTH - 8, Math.round(anchor.x)));
+  const top = Math.max(8, Math.min(vh - POPUP_MAX_HEIGHT - 8, Math.round(anchor.y)));
+  return { left, top };
 }
 
 export function TimelineAddNodeModal({ owner }: TimelineAddNodeModalProps) {
@@ -18,120 +35,148 @@ export function TimelineAddNodeModal({ owner }: TimelineAddNodeModalProps) {
   const schema = useEditorStore((s) => s.timelineSchema.snapshot?.schema ?? null);
 
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const opened = pending !== null && pending.source === owner;
 
+  const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
+  const input = pending && doc && pending.scope !== 'global' ? (doc.inputs?.[pending.scope] ?? null) : null;
+  const track = pending && doc ? (getTrackAtScope(doc, pending.scope, pending.trackIdx) ?? null) : null;
+
+  const compatibleDefs = useMemo(() => {
+    if (!pending || !schema) return [];
+    const defs = pending.kind === 'event' ? schema.events : schema.windows;
+    return filterCompatibleNodes(defs, pending.scope, input?.type, track?.target);
+  }, [pending, schema, input?.type, track?.target]);
+
+  const visibleDefs = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return compatibleDefs;
+    return compatibleDefs.filter((d) => (
+      d.typeName.toLowerCase().includes(q) || d.typeId.toLowerCase().includes(q)
+    ));
+  }, [compatibleDefs, query]);
+
   useEffect(() => {
-    if (opened) setQuery('');
+    if (!opened) return;
+    setQuery('');
+    setActiveIndex(0);
+    const frame = requestAnimationFrame(() => inputRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
   }, [opened]);
 
-  const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
-  const slot = pending && doc ? (doc.slots?.[pending.slotIdx] ?? null) : null;
+  useEffect(() => {
+    setActiveIndex((prev) => (visibleDefs.length === 0 ? 0 : Math.min(prev, visibleDefs.length - 1)));
+  }, [visibleDefs.length]);
 
-  const { compatible, others } = useMemo(() => {
-    if (!pending || !schema) return { compatible: [], others: [] };
-    const defs = pending.kind === 'event' ? schema.events : schema.windows;
-    const q = query.trim().toLowerCase();
-    const filtered = q
-      ? defs.filter((d) => (
-        d.typeId.toLowerCase().includes(q)
-        || d.typeName.toLowerCase().includes(q)
-        || (d.category ?? '').toLowerCase().includes(q)
-        || (d.summary ?? '').toLowerCase().includes(q)
-      ))
-      : defs;
-    return partitionCompatibleNodes(filtered, slot?.targetType);
-  }, [pending, schema, slot?.targetType, query]);
+  useEffect(() => {
+    if (!opened) return;
+    itemRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [opened, activeIndex]);
 
-  const handleSelect = (def: TimelinePolymorphicNodeSchema) => {
-    if (!pending) return;
-    insertPolymorphicNode(pending.kind, pending.slotIdx, pending.trackIdx, pending.time, def);
+  useEffect(() => {
+    if (!opened) return;
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setPending(null);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown, true);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown, true);
+  }, [opened, setPending]);
+
+  if (!opened || !pending) return null;
+
+  const pos = computePopupPosition(pending.anchor);
+  const placeholder = pending.kind === 'window' ? '搜索窗口...' : '搜索事件...';
+
+  const commitDef = (def: TimelinePolymorphicNodeSchema | undefined) => {
+    if (!def) return;
+    insertPolymorphicNode(pending.kind, pending.scope, pending.trackIdx, pending.time, def);
     setPending(null);
   };
 
-  const kindLabel = pending?.kind === 'window' ? 'Window 持续窗口' : 'Event 瞬时事件';
-  const badgeColor = pending?.kind === 'window' ? 'violet' : 'orange';
-
-  const renderNodeButton = (def: TimelinePolymorphicNodeSchema) => (
-    <button
-      key={def.typeId}
-      type="button"
-      className="add-track-row"
-      style={{ flexDirection: 'column', alignItems: 'stretch', gap: 2, padding: '6px 8px', textAlign: 'left' }}
-      onClick={() => handleSelect(def)}
-    >
-      <Group justify="space-between" gap={6} wrap="nowrap">
-        <Text size="xs" ff="monospace" fw={600} style={{ color: 'var(--text)' }}>{def.typeId}</Text>
-        <Badge size="xs" variant="light" color={badgeColor}>{def.typeName}</Badge>
-      </Group>
-      {def.summary && (
-        <Text size="xs" c="dimmed" style={{ fontSize: 11, lineHeight: 1.35 }}>{def.summary}</Text>
-      )}
-    </button>
-  );
-
-  const renderGroup = (title: string, items: readonly TimelinePolymorphicNodeSchema[], isCompat: boolean) => {
-    if (items.length === 0) return null;
-    const catGroups = groupNodesByCategory(items);
-    const showCategoryHeaders = catGroups.length > 1;
-    return (
-      <Stack gap={4}>
-        <Group gap={6} align="center">
-          <Text size="xs" fw={600} c="dimmed">{title}</Text>
-          <Badge size="xs" variant="light" color={isCompat ? 'teal' : 'gray'}>{items.length}</Badge>
-        </Group>
-        {showCategoryHeaders ? catGroups.map((cat) => (
-          <Stack key={cat.category} gap={3}>
-            <Text size="xs" fw={600} c="dimmed" style={{ fontSize: 10.5, paddingLeft: 2, marginTop: 2 }}>
-              {cat.category}
-            </Text>
-            {cat.items.map(renderNodeButton)}
-          </Stack>
-        )) : items.map(renderNodeButton)}
-      </Stack>
-    );
-  };
-
   return (
-    <Modal
-      opened={opened}
-      onClose={() => setPending(null)}
-      title={(
-        <Group gap={8} align="center" wrap="nowrap">
-          <span>选择新建 {kindLabel}</span>
-          {slot?.slotId && <Badge size="xs" variant="light" color="indigo">{slot.slotId}</Badge>}
-        </Group>
-      )}
-      size={440}
-      zIndex={1400}
-    >
-      <Stack gap={8}>
-        <TextInput
-          placeholder="搜索 $type、类名或说明..."
-          data-autofocus
-          value={query}
-          onChange={(e) => setQuery(e.currentTarget.value)}
-          leftSection={<Search size={12} color="var(--text-dim)" />}
-          leftSectionWidth={26}
-          rightSection={query ? (
-            <ActionIcon variant="subtle" color="gray" w={18} h={18} onClick={() => setQuery('')} aria-label="清除搜索">
-              <X size={11} />
-            </ActionIcon>
-          ) : null}
-          rightSectionWidth={22}
-        />
+    <Portal>
+      <div
+        className="tl-picker-backdrop"
+        onMouseDown={() => setPending(null)}
+        onContextMenu={(e) => { e.preventDefault(); setPending(null); }}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={pending.kind === 'window' ? '新建窗口' : '新建事件'}
+          className="tl-picker-popup"
+          style={{ left: pos.left, top: pos.top, width: POPUP_WIDTH }}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          <div className="tl-picker-search">
+            <TextInput
+              ref={inputRef}
+              size="xs"
+              placeholder={placeholder}
+              value={query}
+              onChange={(e) => {
+                setQuery(e.currentTarget.value);
+                setActiveIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  if (visibleDefs.length > 0) setActiveIndex((i) => (i + 1) % visibleDefs.length);
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  if (visibleDefs.length > 0) setActiveIndex((i) => (i - 1 + visibleDefs.length) % visibleDefs.length);
+                } else if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitDef(visibleDefs[activeIndex]);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setPending(null);
+                }
+              }}
+              leftSection={<Search size={12} color="var(--text-dim)" />}
+              leftSectionWidth={26}
+              rightSection={query ? (
+                <ActionIcon variant="subtle" color="gray" w={18} h={18} onClick={() => setQuery('')} aria-label="清除搜索">
+                  <X size={11} />
+                </ActionIcon>
+              ) : null}
+              rightSectionWidth={22}
+            />
+          </div>
 
-        <ScrollArea.Autosize mah={320} type="auto" offsetScrollbars>
-          <Stack gap={10} pr={2}>
-            {renderGroup('当前槽位兼容', compatible, true)}
-            {renderGroup('其他类型', others, false)}
-            {compatible.length === 0 && others.length === 0 && (
-              <div className="panel-empty" style={{ padding: '20px 12px' }}>
-                <Text size="xs" c="dimmed">无匹配「{query}」的 {kindLabel} 类型</Text>
+          <div className="tl-picker-list" role="listbox">
+            {visibleDefs.length === 0 ? (
+              <div className="tl-picker-empty">
+                {compatibleDefs.length === 0 ? '无可用节点' : '无匹配结果'}
               </div>
+            ) : (
+              visibleDefs.map((def, idx) => (
+                <button
+                  key={def.typeId}
+                  ref={(el) => { itemRefs.current[idx] = el; }}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === activeIndex}
+                  className={`tl-picker-row${idx === activeIndex ? ' active' : ''}`}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => commitDef(def)}
+                >
+                  <span className="tl-picker-row-name">{def.typeName}</span>
+                </button>
+              ))
             )}
-          </Stack>
-        </ScrollArea.Autosize>
-      </Stack>
-    </Modal>
+          </div>
+        </div>
+      </div>
+    </Portal>
   );
 }

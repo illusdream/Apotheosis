@@ -32,28 +32,45 @@ export interface AnimationClipData { version?: number; name: string; wrap: WrapM
 // .timeline (Runtime/Timeline/Serialization/TimelineData.cs & Tracks/*.cs)
 export interface BlendEnvelopeData { easeIn: number; easeOut: number; easeInType: EaseType; easeOutType: EaseType; }
 export interface TimelineEventNodeData { $type?: string; type?: string; t: number; [key: string]: unknown; }
-export interface TimelineEventTrackData { kind: 'event'; name: string; muted: boolean; events: TimelineEventNodeData[]; }
+export interface TimelineEventTrackData { kind: 'event'; name: string; target?: string | null; muted: boolean; events: TimelineEventNodeData[]; }
 export interface TimelineWindowNodeData { $type?: string; type?: string; start: number; end: number; [key: string]: unknown; }
-export interface TimelineWindowTrackData { kind: 'window'; name: string; muted: boolean; windows: TimelineWindowNodeData[]; }
+export interface TimelineWindowTrackData { kind: 'window'; name: string; target?: string | null; muted: boolean; windows: TimelineWindowNodeData[]; }
 export interface TimelineAnimationClipData {
   clip: string; start: number; duration: number; clipIn: number; speed: number; weight: number;
   blend: ClipBlendMode; wrap: WrapMode; envelope: BlendEnvelopeData;
 }
 export interface TimelineAnimationTrackData {
-  kind: 'animation'; name: string; muted: boolean; layer: number; blend: ClipBlendMode;
+  kind: 'animation'; name: string; target?: string | null; muted: boolean; layer: number; blend: ClipBlendMode;
   mask?: string[] | null; fadeIn: number; fadeOut: number; ease: EaseType; transition: TransitionMode;
   clips: TimelineAnimationClipData[];
 }
 export type TimelineTrackData =
   | TimelineEventTrackData | TimelineWindowTrackData | TimelineAnimationTrackData;
-export interface TimelineSlotData { slotId: string; targetType: string; tracks: TimelineTrackData[]; }
-export interface TimelineData { version?: number; name: string; duration: number; wrap: WrapMode; slots: TimelineSlotData[]; }
+export interface TimelineInputData { id: string; type: string; tracks: TimelineTrackData[]; }
+export interface TimelineData { name: string; duration?: number; wrap: WrapMode; tracks: TimelineTrackData[]; inputs: TimelineInputData[]; }
 
-export interface TimelineTargetSchema {
-  key: string;
+export interface TimelineGlobalTargetSchema {
   typeName: string;
   fullTypeName: string;
-  category: string;
+}
+
+export interface TimelineInputMemberSchema {
+  key: string;
+  leafTypeName: string;
+  leafFullTypeName: string;
+  isAnimationRuntime: boolean;
+  summary: string | null;
+}
+
+export interface TimelineInputSchema {
+  typeId: string;
+  defaultId: string;
+  baseTypeId: string | null;
+  resetOnComplete: boolean;
+  typeName: string;
+  fullTypeName: string;
+  summary: string | null;
+  members: TimelineInputMemberSchema[];
 }
 
 export interface TimelineFieldSchema {
@@ -70,8 +87,9 @@ export interface TimelinePolymorphicNodeSchema {
   typeId: string;
   typeName: string;
   category: string;
-  targetFullTypeName: string | null;
-  compatibleTargets: string[];
+  isGlobalCompatible: boolean;
+  compatibleMembers: string[];
+  targetTypeNames: string[];
   summary: string | null;
   fields: TimelineFieldSchema[];
 }
@@ -91,27 +109,12 @@ export interface TimelinePropertyHostSchema {
   properties: TimelinePropertyMemberSchema[];
 }
 
-export interface TimelineHostSlotSchema {
-  targetType: string;
-  slotId: string;
-}
-
-export interface TimelineHostSchema {
-  typeName: string;
-  fullTypeName: string;
-  baseHostFullTypeName: string | null;
-  isAbstract: boolean;
-  summary: string;
-  slots: TimelineHostSlotSchema[];
-}
-
 export interface TimelineEditorSchema {
-  version: number;
-  targets: TimelineTargetSchema[];
+  globalTarget: TimelineGlobalTargetSchema;
+  inputs: TimelineInputSchema[];
   events: TimelinePolymorphicNodeSchema[];
   windows: TimelinePolymorphicNodeSchema[];
   properties: TimelinePropertyHostSchema[];
-  hosts: TimelineHostSchema[];
 }
 
 export type TimelineSchemaStatus = 'ready' | 'not_built' | 'error';

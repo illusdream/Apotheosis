@@ -126,7 +126,7 @@ export function AssetTreePanel() {
       if (!base) return;
       const prefix = current.dirPath ? `${current.dirPath.replace(/[\\/]+$/, '')}/` : 'Animation/';
       setModal(null);
-      await createAsset(`${prefix}${base}.${current.kind}`, current.kind, current.template);
+      await createAsset(`${prefix}${base}.${current.kind}`, current.kind, current.kind === 'timeline' ? 'empty' : current.template);
     } else if (current.mode === 'rename') {
       const trimmed = current.nextName.trim();
       setModal(null);
@@ -381,6 +381,7 @@ export function AssetTreePanel() {
                   ...prev,
                   kind: nextKind,
                   name: prev.name === `New_${prev.kind}` ? `New_${nextKind}` : prev.name,
+                  template: 'empty',
                 } : prev);
               }}
             />
@@ -393,13 +394,15 @@ export function AssetTreePanel() {
               rightSection={<Text size="xs" ff="monospace" c="dimmed" pr={6}>.{modal.kind}</Text>}
               rightSectionWidth={64}
             />
-            <Select
-              label="模板"
-              data={TEMPLATE_OPTIONS}
-              allowDeselect={false}
-              value={modal.template}
-              onChange={(val) => { if (val) setModal({ ...modal, template: val as AssetTemplate }); }}
-            />
+            {modal.kind !== 'timeline' && (
+              <Select
+                label="模板"
+                data={TEMPLATE_OPTIONS}
+                allowDeselect={false}
+                value={modal.template}
+                onChange={(val) => { if (val) setModal({ ...modal, template: val as AssetTemplate }); }}
+              />
+            )}
             <Group justify="flex-end" gap={6} mt={4}>
               <Button variant="default" onClick={() => setModal(null)}>取消</Button>
               <Button variant="filled" color="indigo" disabled={!modal.name.trim()} onClick={() => void submitModal()}>创建</Button>

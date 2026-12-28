@@ -68,7 +68,7 @@ export interface LiveLinkStoreState {
   connectionState: LiveLinkConnectionState; pipeName: string; hello: LiveLinkHelloInfo | null;
   schemas: LiveLinkTypeSchema[]; targets: LiveLinkTargetInfo[]; lastError: string | null;
   syncAnimEnabled: boolean; syncAnimTarget: string; syncTimelineEnabled: boolean;
-  timelineSlotMappings: Record<string, string>; activePreview: LiveLinkPreviewState | null;
+  timelineInputMappings: Record<string, string>; activePreview: LiveLinkPreviewState | null;
 }
 
 interface ActiveDocMirror {
@@ -127,7 +127,7 @@ interface EditorState extends ActiveDocMirror {
   applyLiveLinkSnapshot: (snap: LiveLinkStateSnapshot) => void;
   connectLiveLink: (pipeName?: string) => Promise<void>; disconnectLiveLink: () => Promise<void>; refreshLiveLink: () => Promise<void>;
   setLiveLinkOptions: (patch: Partial<Pick<LiveLinkStoreState, 'pipeName' | 'syncAnimEnabled' | 'syncAnimTarget' | 'syncTimelineEnabled'>>) => void;
-  setTimelineSlotMapping: (slotId: string, targetId: string) => void;
+  setTimelineInputMapping: (inputId: string, targetId: string) => void;
   queueWriteProps: (target: string, values: Record<string, unknown>, onResult?: (res: LiveLinkWriteResult) => void) => void;
   pushAnimPreview: (params: PreviewAnimParams) => Promise<LiveLinkPreviewState | null>;
   pushTimelinePreview: (params: PreviewTimelineParams) => Promise<LiveLinkPreviewState | null>;
@@ -143,7 +143,7 @@ const DEFAULT_VIEWPORT: ViewportState = {
 const DEFAULT_LIVELINK: LiveLinkStoreState = {
   connectionState: 'disconnected', pipeName: 'Apotheosis.LiveLink', hello: null, schemas: [], targets: [],
   lastError: null, syncAnimEnabled: false, syncAnimTarget: 'player:anim', syncTimelineEnabled: false,
-  timelineSlotMappings: {}, activePreview: null,
+  timelineInputMappings: {}, activePreview: null,
 };
 
 const DEFAULT_TIMELINE_SCHEMA: TimelineSchemaStoreState = {
@@ -222,8 +222,8 @@ function findTreePathByKey(nodes: readonly AssetTreeNode[], key: string): string
 function collectTimelineAnimRefs(doc: TimelineData): string[] {
   const seen = new Set<string>();
   const refs: string[] = [];
-  for (const slot of doc.slots ?? []) {
-    for (const tr of slot.tracks ?? []) {
+  const visitTracks = (tracks?: readonly TimelineData['tracks'][number][]) => {
+    for (const tr of tracks ?? []) {
       if (tr.kind !== 'animation') continue;
       for (const clip of tr.clips ?? []) {
         const raw = (clip.clip ?? '').trim();
@@ -233,6 +233,10 @@ function collectTimelineAnimRefs(doc: TimelineData): string[] {
         refs.push(raw);
       }
     }
+  };
+  visitTracks(doc.tracks);
+  for (const input of doc.inputs ?? []) {
+    visitTracks(input.tracks);
   }
   return refs;
 }
@@ -1073,35 +1077,89 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const nextKind = inferAssetKind(finalPath);
         const oldKey = canonicalDocKey(oldPath);
         const newKey = canonicalDocKey(finalPath);
+        const canonicalNewRef = finalPath ? `Assets/${normalizeRelativeAssetPath(finalPath)}` : '';
         invalidateDocKey(oldKey);
         if (newKey && newKey !== oldKey) invalidateDocKey(newKey);
         set((s) => {
           const oldTabIdx = findTabIndexByKey(s.openTabs, oldKey);
+          const oldLinked = oldKey in s.linkedDocs ? s.linkedDocs[oldKey] : undefined;
+          const isAnimRename = (nextKind ?? (oldTabIdx >= 0 ? s.openTabs[oldTabIdx].kind : oldLinked?.kind)) === 'anim';
+          const remapStack = (stack: DocumentHistoryEntry[]) => (
+            stack.map((e) => (e.targetKey === oldKey ? { ...e, targetKey: newKey, targetPath: finalPath } : e))
+          );
+          const rewriteTrackClips = (tracks: TimelineData['tracks']): { nextTracks: TimelineData['tracks']; changed: boolean } => {
+            let changed = false;
+            const nextTracks = (tracks ?? []).map((tr) => {
+              if (tr.kind !== 'animation') return tr;
+              let trackChanged = false;
+              const nextClips = (tr.clips ?? []).map((clip) => {
+                if (canonicalDocKey(clip.clip ?? '') !== oldKey) return clip;
+                trackChanged = true;
+                return { ...clip, clip: canonicalNewRef };
+              });
+              if (!trackChanged) return tr;
+              changed = true;
+              return { ...tr, clips: nextClips };
+            });
+            return { nextTracks, changed };
+          };
           const openTabs = s.openTabs.map((t, i) => {
             if (i === oldTabIdx) {
-              // Keep the renamed open tab alive at its new path and remap its own self-history entries.
-              const remapSelf = (stack: DocumentHistoryEntry[]) => (
-                stack.map((e) => (e.targetKey === oldKey ? { ...e, targetKey: newKey, targetPath: finalPath } : e))
-              );
               return {
                 ...t,
                 path: finalPath,
                 kind: nextKind ?? t.kind,
-                undoStack: remapSelf(t.undoStack),
-                redoStack: remapSelf(t.redoStack),
+                undoStack: remapStack(t.undoStack),
+                redoStack: remapStack(t.redoStack),
               };
             }
-            // Other tabs (e.g. .timeline) still reference oldKey on disk; drop stale history entries targeting oldKey.
+            if (isAnimRename && t.kind === 'timeline' && t.document && oldKey && newKey && oldKey !== newKey) {
+              const tlDoc = t.document as TimelineData;
+              const globalRes = rewriteTrackClips(tlDoc.tracks ?? []);
+              let inputsChanged = false;
+              const nextInputs = (tlDoc.inputs ?? []).map((inp) => {
+                const inpRes = rewriteTrackClips(inp.tracks ?? []);
+                if (!inpRes.changed) return inp;
+                inputsChanged = true;
+                return { ...inp, tracks: inpRes.nextTracks };
+              });
+              const refsUpdated = globalRes.changed || inputsChanged;
+              const hasRemappedHistory = t.undoStack.some((e) => e.targetKey === oldKey) || t.redoStack.some((e) => e.targetKey === oldKey);
+              if (refsUpdated || hasRemappedHistory) {
+                const nextRev = refsUpdated ? t.docRevision + 1 : t.docRevision;
+                const tabKey = canonicalDocKey(t.path);
+                let nextUndo = hasRemappedHistory ? remapStack(t.undoStack) : t.undoStack;
+                let nextRedo = hasRemappedHistory ? remapStack(t.redoStack) : t.redoStack;
+                if (refsUpdated) {
+                  nextUndo = rebaseMatchingHistoryTop(nextUndo, tabKey, t.docRevision, nextRev);
+                  nextRedo = rebaseMatchingHistoryTop(nextRedo, tabKey, t.docRevision, nextRev);
+                }
+                return {
+                  ...t,
+                  document: refsUpdated ? ({ ...tlDoc, tracks: globalRes.nextTracks, inputs: nextInputs } satisfies TimelineData) : tlDoc,
+                  dirty: t.dirty || refsUpdated,
+                  docRevision: nextRev,
+                  undoStack: nextUndo,
+                  redoStack: nextRedo,
+                };
+              }
+              return t;
+            }
             const nextUndo = t.undoStack.filter((e) => e.targetKey !== oldKey);
             const nextRedo = t.redoStack.filter((e) => e.targetKey !== oldKey);
             if (nextUndo.length === t.undoStack.length && nextRedo.length === t.redoStack.length) return t;
             return { ...t, undoStack: nextUndo, redoStack: nextRedo };
           });
           let linkedDocs = s.linkedDocs;
-          if (oldKey in s.linkedDocs || (oldTabIdx >= 0 && newKey in s.linkedDocs)) {
+          if (oldLinked || (oldTabIdx >= 0 && newKey in s.linkedDocs)) {
             const copy = { ...s.linkedDocs };
             delete copy[oldKey];
-            if (oldTabIdx >= 0 && newKey) delete copy[newKey];
+            if (oldTabIdx >= 0) {
+              if (newKey) delete copy[newKey];
+            } else if (oldLinked && newKey) {
+              // 保留已加载（尤其是未保存）的内联文档并迁移至新路径键，避免重命名丢失编辑。
+              copy[newKey] = { ...oldLinked, path: finalPath, kind: nextKind ?? oldLinked.kind };
+            }
             linkedDocs = copy;
           }
           const nextActive = s.activeAssetPath && canonicalDocKey(s.activeAssetPath) === oldKey ? finalPath : s.activeAssetPath;
@@ -1351,12 +1409,12 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
 
     setLiveLinkOptions: (patch) => set((s) => ({ liveLink: { ...s.liveLink, ...patch } })),
-    setTimelineSlotMapping: (slotId, targetId) =>
+    setTimelineInputMapping: (inputId, targetId) =>
       set((s) => {
-        const next = { ...s.liveLink.timelineSlotMappings };
-        if (targetId) next[slotId] = targetId;
-        else delete next[slotId];
-        return { liveLink: { ...s.liveLink, timelineSlotMappings: next } };
+        const next = { ...s.liveLink.timelineInputMappings };
+        if (targetId) next[inputId] = targetId;
+        else delete next[inputId];
+        return { liveLink: { ...s.liveLink, timelineInputMappings: next } };
       }),
 
     queueWriteProps: (target, values, onResult) => {

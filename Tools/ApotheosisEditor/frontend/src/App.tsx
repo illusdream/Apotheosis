@@ -120,7 +120,7 @@ function TimelineSlotPanel() {
     return (
       <div className="panel">
         <div className="panel-empty">
-          <Text size="xs" fw={500} c="dimmed">时间轴：{tl.name || '未命名'}（{tl.slots?.length ?? 0} 槽位 · {tl.duration}s）</Text>
+          <Text size="xs" fw={500} c="dimmed">时间轴：{tl.name || '未命名'}（{tl.inputs?.length ?? 0} 输入 · {tl.tracks?.length ?? 0} 全局轨 · {tl.duration ?? 0}s）</Text>
           <Text size="xs" style={{ color: 'var(--text-dim)' }}>时间轴轨道模块注册后将自动注入此处</Text>
         </div>
       </div>
@@ -158,7 +158,9 @@ function DetailSlotPanel() {
         <Stack gap={6} p={10}>
           <Group justify="space-between" wrap="nowrap"><Text size="xs" c="dimmed">路径</Text><Text size="xs" ff="monospace" fw={500} truncate>{activeAssetPath}</Text></Group>
           <Group justify="space-between"><Text size="xs" c="dimmed">类型</Text><Text size="xs" ff="monospace" fw={500}>.{activeKind}</Text></Group>
-          <Group justify="space-between"><Text size="xs" c="dimmed">版本</Text><Text size="xs" ff="monospace" fw={500}>{document.version ?? 1}</Text></Group>
+          {'version' in document && document.version != null && (
+            <Group justify="space-between"><Text size="xs" c="dimmed">版本</Text><Text size="xs" ff="monospace" fw={500}>{document.version}</Text></Group>
+          )}
         </Stack>
       </ScrollArea>
     </div>

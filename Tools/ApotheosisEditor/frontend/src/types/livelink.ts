@@ -2,7 +2,7 @@ export type LiveLinkConnectionState = 'disconnected' | 'connecting' | 'connected
 
 export interface LiveLinkHelloInfo { pipeName: string; inWorld: boolean; worldName: string; }
 export interface LiveLinkTargetInfo {
-  id: string; displayName: string; type: string; kind: 'builtin' | 'custom' | 'animation_runtime' | (string & {});
+  id: string; displayName: string; type: string; kind: 'builtin' | 'custom' | 'animation_runtime' | 'timeline_input' | (string & {});
 }
 export interface LiveLinkPropertySchema { id: string; valueType: string; canRead: boolean; canWrite: boolean; }
 export interface LiveLinkTypeSchema { type: string; name: string; properties: LiveLinkPropertySchema[]; }

@@ -1,87 +1,73 @@
 import { useEffect, useRef, useState } from 'react';
 import { assetsApi } from '../../api/rpcClient';
 import { canonicalDocKey, useEditorStore, type DocumentLookupState, type SharedDocumentEntry } from '../../store/editorStore';
-import type { AssetTreeNode, TimelineData, TimelineEditorSchema, TimelineSlotData } from '../../types/assets';
+import type { AssetTreeNode, TimelineData, TimelineEditorSchema, TimelineInputData, TimelineTrackData } from '../../types/assets';
 import type { LiveLinkTargetInfo } from '../../types/livelink';
 import { useTimelineStore } from './timelineStore';
-import { collectAnimNodes, normalizeAssetPath, normalizeWrapMode, resolveSlotTargetFullTypeName, toCanonicalAssetPath } from './timelineTypes';
+import {
+  collectAnimNodes, findInputSchema, isLiveTargetCompatibleWithInput, normalizeAssetPath, normalizeClrTypeName, normalizeWrapMode, toCanonicalAssetPath,
+} from './timelineTypes';
 
 type AnimNodeInfo = ReturnType<typeof collectAnimNodes>[number];
 
-const ANIMATION_RUNTIME_FULL_TYPE = 'Apotheosis.Runtime.Animation.AnimationRuntime';
-const DEFAULT_SLOT_TARGET_BY_TYPE: Record<string, string> = {
-  bloom: 'postprocess:bloom_anim',
-  distortion: 'postprocess:distortion_anim',
-  color_adjustments: 'postprocess:color_adjustments_anim',
-  split_toning: 'postprocess:split_toning_anim',
-  player_anim: 'player:anim',
-  player_rig: 'player:rig',
-};
-const LEGACY_POSTPROCESS_TO_ANIM: Record<string, string> = {
-  'postprocess:bloom': 'postprocess:bloom_anim',
-  'postprocess:distortion': 'postprocess:distortion_anim',
-  'postprocess:color_adjustments': 'postprocess:color_adjustments_anim',
-  'postprocess:split_toning': 'postprocess:split_toning_anim',
-};
-const KNOWN_ANIM_SLOT_TYPES = new Set(['player_anim', 'item_anim', 'bloom', 'distortion', 'color_adjustments', 'split_toning']);
-
-function isAnimationRuntimeSlot(slot: Pick<TimelineSlotData, 'targetType' | 'tracks'>, editorSchema: TimelineEditorSchema | null): boolean {
-  const clean = (slot.targetType ?? '').trim();
-  if (clean) {
-    if (KNOWN_ANIM_SLOT_TYPES.has(clean) || clean === ANIMATION_RUNTIME_FULL_TYPE || clean === 'AnimationRuntime') return true;
-    if (resolveSlotTargetFullTypeName(clean, editorSchema) === ANIMATION_RUNTIME_FULL_TYPE) return true;
+export function isLiveTargetCompatibleWithTimelineInput(
+  target: LiveLinkTargetInfo,
+  input: Pick<TimelineInputData, 'type'>,
+  editorSchema: TimelineEditorSchema | null | undefined,
+): boolean {
+  if (target.kind !== 'timeline_input') return false;
+  const typeId = (input.type ?? '').trim();
+  if (!typeId) return false;
+  if (editorSchema) {
+    const inputSchema = findInputSchema(editorSchema, typeId);
+    if (inputSchema) {
+      return isLiveTargetCompatibleWithInput(target.type, inputSchema, editorSchema.inputs);
+    }
   }
-  return (slot.tracks ?? []).some((tr) => tr.kind === 'animation');
+  const normTargetType = normalizeClrTypeName(target.type);
+  const normTypeId = normalizeClrTypeName(typeId);
+  return normTargetType === normTypeId || normTargetType.endsWith(`.${normTypeId}`);
 }
 
-function isAnimationRuntimeTarget(target: LiveLinkTargetInfo): boolean {
-  return target.kind === 'animation_runtime'
-    || target.type === ANIMATION_RUNTIME_FULL_TYPE
-    || target.type === 'AnimationRuntime';
-}
-
-function inferSlotTargetKey(slot: Pick<TimelineSlotData, 'slotId' | 'targetType'>): string {
-  const explicit = (slot.targetType ?? '').trim();
-  if (explicit) return explicit;
-  const id = (slot.slotId ?? '').trim();
-  const match = /^([a-z_]+)_\d+$/i.exec(id);
-  return match ? match[1].toLowerCase() : '';
-}
-
-function resolveSlotLiveTargetId(
-  slot: TimelineSlotData,
-  slotMappings: Record<string, string>,
+export function getCompatibleLiveTargetsForInput(
+  input: Pick<TimelineInputData, 'type'>,
   targets: readonly LiveLinkTargetInfo[],
-  editorSchema: TimelineEditorSchema | null,
+  editorSchema: TimelineEditorSchema | null | undefined,
+): LiveLinkTargetInfo[] {
+  return targets.filter((t) => isLiveTargetCompatibleWithTimelineInput(t, input, editorSchema));
+}
+
+export function resolveInputLiveTargetId(
+  input: Pick<TimelineInputData, 'id' | 'type'>,
+  inputMappings: Readonly<Record<string, string>>,
+  targets: readonly LiveLinkTargetInfo[],
+  editorSchema: TimelineEditorSchema | null | undefined,
 ): string | null {
-  const requiresAnim = isAnimationRuntimeSlot(slot, editorSchema);
-  const accept = (id: string | undefined | null): string | null => {
-    if (!id) return null;
-    const hit = targets.find((t) => t.id === id);
+  const accept = (targetId: string | null | undefined): string | null => {
+    const clean = (targetId ?? '').trim();
+    if (!clean) return null;
+    const hit = targets.find((t) => t.id === clean);
     if (!hit) return null;
-    if (requiresAnim && !isAnimationRuntimeTarget(hit)) return null;
+    if (!isLiveTargetCompatibleWithTimelineInput(hit, input, editorSchema)) return null;
     return hit.id;
   };
 
-  const explicit = (slotMappings[slot.slotId] ?? '').trim();
+  // 1. Respect explicit user override if present and type-compatible.
+  const explicit = (inputMappings[input.id] ?? '').trim();
   if (explicit) return accept(explicit);
 
-  const slotKey = inferSlotTargetKey(slot);
-  const byType = DEFAULT_SLOT_TARGET_BY_TYPE[slotKey];
-  if (byType) {
-    const matched = accept(byType);
-    if (matched) return matched;
+  // 2. Auto-match exact input.id first.
+  const byId = accept(input.id);
+  if (byId) return byId;
+
+  // 3. Fallback to registered input schema's defaultId if type-compatible.
+  const inputSchema = findInputSchema(editorSchema, input.type);
+  if (inputSchema && inputSchema.defaultId !== input.id) {
+    const byDefaultId = accept(inputSchema.defaultId);
+    if (byDefaultId) return byDefaultId;
   }
 
-  if (requiresAnim) {
-    const upgraded = LEGACY_POSTPROCESS_TO_ANIM[slot.slotId];
-    if (upgraded) {
-      const matched = accept(upgraded);
-      if (matched) return matched;
-    }
-  }
-
-  return accept(slot.slotId);
+  return null;
 }
 
 interface CollectedInlineClips {
@@ -138,6 +124,15 @@ function findInMemoryDoc(
   return uniqueHit;
 }
 
+function collectClipRefsFromTracks(tracks: readonly TimelineTrackData[] | undefined, refs: Set<string>): void {
+  for (const tr of tracks ?? []) {
+    if (tr.kind !== 'animation') continue;
+    for (const c of tr.clips ?? []) {
+      if (c.clip?.trim()) refs.add(c.clip.trim());
+    }
+  }
+}
+
 async function collectInlineAnimClips(
   doc: TimelineData,
   tree: readonly AssetTreeNode[],
@@ -147,11 +142,9 @@ async function collectInlineAnimClips(
   const isCancelled = opts?.isCancelled ?? (() => false);
   const getCacheEpoch = opts?.getCacheEpoch ?? (() => 0);
   const refs = new Set<string>();
-  for (const slot of doc.slots ?? []) {
-    for (const tr of slot.tracks ?? []) {
-      if (tr.kind === 'animation') for (const c of tr.clips ?? []) if (c.clip?.trim()) refs.add(c.clip.trim());
-    }
-  }
+  collectClipRefsFromTracks(doc.tracks, refs);
+  for (const input of doc.inputs ?? []) collectClipRefsFromTracks(input.tracks, refs);
+
   const clips: Record<string, string | Record<string, unknown>> = {};
   const resolvedPaths = new Map<string, string>();
   if (refs.size === 0 || isCancelled()) return { clips, resolvedPaths };
@@ -195,7 +188,6 @@ async function collectInlineAnimClips(
         continue;
       }
       if (isCancelled()) return { clips, resolvedPaths };
-      // Re-check in-memory store after await so a stale disk read never overrides newer in-memory edits.
       const postAwaitMem = findInMemoryDoc(useEditorStore.getState(), refKey, targetKey);
       if (postAwaitMem && postAwaitMem.entry.document !== null) {
         cache.delete(cacheKey);
@@ -222,24 +214,33 @@ async function collectInlineAnimClips(
   return { clips, resolvedPaths };
 }
 
+function sanitizeTrackForPreview(
+  tr: TimelineTrackData,
+  isGlobal: boolean,
+  resolvedPaths?: ReadonlyMap<string, string>,
+): Record<string, unknown> {
+  const base: Record<string, unknown> = { ...tr };
+  if (isGlobal) delete base.target;
+  if (tr.kind === 'animation') {
+    base.clips = (tr.clips ?? []).map((c) => {
+      const canonical = toCanonicalAssetPath(c.clip ?? '');
+      const clip = canonical ? (resolvedPaths?.get(canonical.toLowerCase()) ?? canonical) : '';
+      return { ...c, clip, wrap: normalizeWrapMode(c.wrap) };
+    });
+  }
+  return base;
+}
+
 function buildSanitizedTimeline(doc: TimelineData, resolvedPaths?: ReadonlyMap<string, string>): Record<string, unknown> {
   return {
-    ...doc, wrap: normalizeWrapMode(doc.wrap),
-    slots: (doc.slots ?? []).map((slot) => ({
-      ...slot,
-      tracks: (slot.tracks ?? []).map((tr) => {
-        if (tr.kind === 'animation') {
-          return {
-            ...tr,
-            clips: (tr.clips ?? []).map((c) => {
-              const canonical = toCanonicalAssetPath(c.clip ?? '');
-              const clip = canonical ? (resolvedPaths?.get(canonical.toLowerCase()) ?? canonical) : '';
-              return { ...c, clip, wrap: normalizeWrapMode(c.wrap) };
-            }),
-          };
-        }
-        return tr;
-      }),
+    name: doc.name ?? '',
+    duration: typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration >= 0 ? doc.duration : 0,
+    wrap: normalizeWrapMode(doc.wrap),
+    tracks: (doc.tracks ?? []).map((tr) => sanitizeTrackForPreview(tr, true, resolvedPaths)),
+    inputs: (doc.inputs ?? []).map((input) => ({
+      id: input.id,
+      type: input.type,
+      tracks: (input.tracks ?? []).map((tr) => sanitizeTrackForPreview(tr, false, resolvedPaths)),
     })),
   };
 }
@@ -259,21 +260,19 @@ export function useTimelineLiveLink(): void {
   const worldName = useEditorStore((s) => s.liveLink.hello?.worldName ?? '');
   const targets = useEditorStore((s) => s.liveLink.targets);
   const syncEnabled = useEditorStore((s) => s.liveLink.syncTimelineEnabled);
-  const slotMappings = useEditorStore((s) => s.liveLink.timelineSlotMappings);
+  const inputMappings = useEditorStore((s) => s.liveLink.timelineInputMappings);
   const schemaSnap = useEditorStore((s) => s.timelineSchema.snapshot);
   const editorSchema = schemaSnap?.status === 'ready' ? schemaSnap.schema : null;
   const linkedAnimRevisionsKey = useEditorStore((s) => {
     if (s.activeKind !== 'timeline' || !s.document) return '';
     const tlDoc = s.document as TimelineData;
+    const rawRefs = new Set<string>();
+    collectClipRefsFromTracks(tlDoc.tracks, rawRefs);
+    for (const input of tlDoc.inputs ?? []) collectClipRefsFromTracks(input.tracks, rawRefs);
     const refKeys = new Set<string>();
-    for (const slot of tlDoc.slots ?? []) {
-      for (const tr of slot.tracks ?? []) {
-        if (tr.kind !== 'animation') continue;
-        for (const c of tr.clips ?? []) {
-          const key = canonicalDocKey(c.clip ?? '');
-          if (key) refKeys.add(key);
-        }
-      }
+    for (const raw of rawRefs) {
+      const key = canonicalDocKey(raw);
+      if (key) refKeys.add(key);
     }
     if (refKeys.size === 0) return '';
     const animNodes = collectAnimNodes(s.assetTree);
@@ -294,15 +293,15 @@ export function useTimelineLiveLink(): void {
   const liveSyncNonce = useTimelineStore((s) => s.liveSyncNonce);
 
   const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
-  const docSlots = doc?.slots ?? [];
-  const matchedTargetsKey = docSlots
-    .map((slot) => {
-      const targetId = resolveSlotLiveTargetId(slot, slotMappings, targets, editorSchema);
-      return targetId ? `${slot.slotId}=${targetId}` : '';
+  const docInputs = doc?.inputs ?? [];
+  const matchedTargetsKey = docInputs
+    .map((input) => {
+      const targetId = resolveInputLiveTargetId(input, inputMappings, targets, editorSchema);
+      return targetId ? `${input.id}=${targetId}` : '';
     })
     .filter(Boolean)
     .join('|');
-  const targetsReady = docSlots.length === 0 ? true : matchedTargetsKey.length > 0;
+  const targetsReady = docInputs.length === 0 ? true : matchedTargetsKey.length > 0;
   const active = doc !== null && connState === 'connected' && inWorld && syncEnabled && targetsReady;
 
   const [assetTreeRev, setAssetTreeRev] = useState(0);
@@ -339,7 +338,7 @@ export function useTimelineLiveLink(): void {
     return () => { cancelled = true; };
   }, [doc, assetTree, rpcConnected, active, linkedAnimRevisionsKey]);
 
-  // Debounced full preview push when enabled, world/targets recover, document, or slot mappings change
+  // Debounced full preview push when enabled, world/targets recover, document, or input mappings change
   useEffect(() => {
     if (pushTimerRef.current !== null) { window.clearTimeout(pushTimerRef.current); pushTimerRef.current = null; }
     if (!active || !doc) {
@@ -362,10 +361,11 @@ export function useTimelineLiveLink(): void {
       cancelPendingScrub();
       const latestState = useEditorStore.getState();
       const latestSchema = latestState.timelineSchema.snapshot?.status === 'ready' ? latestState.timelineSchema.snapshot.schema : null;
+      // DebugTool/LiveLink/LiveLinkServer.cs HandlePreviewTimeline expects `{ [input.id]: targetId }` under protocol key "slots".
       const slots: Record<string, string> = {};
-      for (const slot of doc.slots ?? []) {
-        const resolved = resolveSlotLiveTargetId(slot, slotMappings, latestState.liveLink.targets, latestSchema);
-        if (resolved) slots[slot.slotId] = resolved;
+      for (const input of doc.inputs ?? []) {
+        const resolved = resolveInputLiveTargetId(input, inputMappings, latestState.liveLink.targets, latestSchema);
+        if (resolved) slots[input.id] = resolved;
       }
       const { clips, resolvedPaths } = await collectInlineAnimClips(doc, latestState.assetTree, cacheRef.current, {
         isCancelled: () => cancelled || seq !== pushSeqRef.current,
@@ -374,7 +374,9 @@ export function useTimelineLiveLink(): void {
       if (cancelled || seq !== pushSeqRef.current) return;
       const tl = useTimelineStore.getState();
       const res = await useEditorStore.getState().pushTimelinePreview({
-        timeline: buildSanitizedTimeline(doc, resolvedPaths), slots, clips: Object.keys(clips).length > 0 ? clips : undefined,
+        timeline: buildSanitizedTimeline(doc, resolvedPaths),
+        slots,
+        clips: Object.keys(clips).length > 0 ? clips : undefined,
         time: tl.currentTime, playing: tl.playing, speed: tl.speed,
       });
       if (cancelled || seq !== pushSeqRef.current) return;
@@ -382,7 +384,7 @@ export function useTimelineLiveLink(): void {
       if (res !== null) pushedRef.current = true;
     }, delay);
     return () => { cancelled = true; if (pushTimerRef.current !== null) { window.clearTimeout(pushTimerRef.current); pushTimerRef.current = null; } };
-  }, [active, doc, slotMappings, worldName, matchedTargetsKey, linkedAnimRevisionsKey, assetTreeRev]);
+  }, [active, doc, inputMappings, worldName, matchedTargetsKey, linkedAnimRevisionsKey, assetTreeRev]);
 
   useEffect(() => {
     const prev = prevEdgeRef.current; prevEdgeRef.current = { playing, speed, liveSyncNonce };

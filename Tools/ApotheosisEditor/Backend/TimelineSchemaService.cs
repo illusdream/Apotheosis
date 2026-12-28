@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
@@ -10,19 +9,27 @@ using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Binding;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Timeline;
-using Apotheosis.Runtime.Timeline.Hosting;
+using Apotheosis.Runtime.Timeline.Serialization;
 using Microsoft.Xna.Framework;
 
 namespace ApotheosisEditor.Backend;
 
-/// <summary>时间轴目标短键到运行时类型的 Schema 描述。</summary>
-public sealed record TimelineTargetSchema(string Key, string TypeName, string FullTypeName, string Category);
+/// <summary>顶层全局轨道目标的 Schema 描述。</summary>
+public sealed record TimelineGlobalTargetSchema(string TypeName, string FullTypeName);
+
+/// <summary>单个 <see cref="TimelineInput"/> 暴露成员的 Schema 描述。</summary>
+public sealed record TimelineInputMemberSchema(string Key, string LeafTypeName, string LeafFullTypeName, bool IsAnimationRuntime, string? Summary);
+
+/// <summary>已注册 <see cref="TimelineInput"/> 类型的 Schema 描述。</summary>
+public sealed record TimelineInputSchema(string TypeId, string DefaultId, string? BaseTypeId, bool ResetOnComplete, string TypeName, string FullTypeName, string? Summary,
+    List<TimelineInputMemberSchema> Members);
 
 /// <summary>时间轴事件或窗口节点上的可序列化字段 Schema 描述。</summary>
 public sealed record TimelineFieldSchema(string Name, string ValueType, bool Nullable, List<string>? EnumValues, bool HasDefault, JsonElement? DefaultValue, string? Summary);
 
 /// <summary>时间轴多态事件或窗口节点的 Schema 描述。</summary>
-public sealed record TimelineNodeSchema(string TypeId, string TypeName, string Category, string? TargetFullTypeName, List<string> CompatibleTargets, string? Summary, List<TimelineFieldSchema> Fields);
+public sealed record TimelineNodeSchema(string TypeId, string TypeName, string Category, bool IsGlobalCompatible, List<string> CompatibleMembers, List<string> TargetTypeNames,
+    string? Summary, List<TimelineFieldSchema> Fields);
 
 /// <summary>宿主类型上单个可绑定属性的 Schema 描述。</summary>
 public sealed record TimelinePropertyMemberSchema(string Name, string ValueType, bool CanRead, bool CanWrite, string DeclaringType);
@@ -30,20 +37,14 @@ public sealed record TimelinePropertyMemberSchema(string Name, string ValueType,
 /// <summary>单个宿主类型的可绑定属性集合 Schema 描述。</summary>
 public sealed record TimelinePropertyTypeSchema(string TypeName, string FullTypeName, string Category, List<TimelinePropertyMemberSchema> Properties);
 
-/// <summary>宿主类声明提供的单个时间轴槽位 Schema 描述。</summary>
-public sealed record TimelineHostSlotSchema(string TargetType, string SlotId);
-
-/// <summary>可托管时间轴的宿主类及其提供槽位的 Schema 描述。</summary>
-public sealed record TimelineHostSchema(string TypeName, string FullTypeName, string? BaseHostFullTypeName, bool IsAbstract, string Summary, List<TimelineHostSlotSchema> Slots);
-
 /// <summary>面向编辑器的时间轴 Schema 根模型。</summary>
-public sealed record TimelineEditorSchema(int Version, List<TimelineTargetSchema> Targets, List<TimelineNodeSchema> Events, List<TimelineNodeSchema> Windows,
-    List<TimelinePropertyTypeSchema> Properties, List<TimelineHostSchema> Hosts);
+public sealed record TimelineEditorSchema(TimelineGlobalTargetSchema GlobalTarget, List<TimelineInputSchema> Inputs, List<TimelineNodeSchema> Events,
+    List<TimelineNodeSchema> Windows, List<TimelinePropertyTypeSchema> Properties);
 
 /// <summary>返回给编辑器的时间轴 Schema 状态快照。</summary>
 public sealed record TimelineSchemaSnapshot(string Status, string? Message, DateTime? GeneratedAtUtc, TimelineEditorSchema? Schema);
 
-/// <summary>基于主 Mod 真实运行时反射与 XML 文档构建并缓存时间轴 Schema，并提供槽位兼容性告警的服务。</summary>
+/// <summary>基于主 Mod 真实运行时反射与 XML 文档构建并缓存时间轴 Schema，并提供输入与轨道兼容性告警的服务。</summary>
 public sealed class TimelineSchemaService
 {
     /// <summary>Schema 已成功构建并可用。</summary>
@@ -53,111 +54,285 @@ public sealed class TimelineSchemaService
 
     private readonly Lazy<CachedSchemaState> _state;
 
-    /// <summary>项目根目录绝对路径（可为空）。</summary>
-    public string? ProjectRoot { get; }
-
     /// <summary>初始化时间轴 Schema 服务（首次读取时一次性构建并缓存运行时 Schema）。</summary>
-    public TimelineSchemaService(string? projectRoot = null)
+    public TimelineSchemaService()
     {
-        ProjectRoot = string.IsNullOrWhiteSpace(projectRoot) ? null : Path.GetFullPath(projectRoot);
         _state = new Lazy<CachedSchemaState>(BuildState);
     }
 
     /// <summary>获取当前时间轴 Schema 状态快照（始终返回就绪态）。</summary>
     public TimelineSchemaSnapshot GetSnapshot() => _state.Value.Snapshot;
 
-    /// <summary>检查时间轴文档中事件/窗口节点与所属槽位目标类型的兼容性，仅产出告警不阻断保存。</summary>
-    public void CollectSlotCompatibilityWarnings(JsonElement root, List<string> warnings)
+    /// <summary>检查时间轴文档的全局轨道、输入声明与成员目标兼容性，仅产出告警不阻断保存。</summary>
+    public List<string> CollectCompatibilityWarnings(TimelineData data)
     {
+        ArgumentNullException.ThrowIfNull(data);
+        List<string> warnings = new();
+        CollectCompatibilityWarnings(data, warnings);
+        return warnings;
+    }
+
+    /// <summary>检查时间轴文档的全局轨道、输入声明与成员目标兼容性并追加至告警列表。</summary>
+    public void CollectCompatibilityWarnings(TimelineData data, List<string> warnings)
+    {
+        ArgumentNullException.ThrowIfNull(data);
         ArgumentNullException.ThrowIfNull(warnings);
-        if (!root.TryGetProperty("slots", out JsonElement slotsEl) || slotsEl.ValueKind != JsonValueKind.Array)
+
+        // 确保注册表与 Schema 状态已就绪。
+        _ = _state.Value;
+
+        if (data.Tracks is not null)
+        {
+            for (int i = 0; i < data.Tracks.Count; i++)
+            {
+                TimelineTrackData? track = data.Tracks[i];
+                if (track is null)
+                {
+                    warnings.Add($"Global track at index {i} is null.");
+                    continue;
+                }
+
+                string trackLabel = FormatTrackLabel(track, i);
+                if (track.Target is not null)
+                    warnings.Add($"Global track '{trackLabel}' specifies redundant 'target' ('{track.Target}'); top-level tracks always target '{nameof(TimelineContext)}'.");
+
+                if (track is TimelineAnimationTrackData)
+                {
+                    warnings.Add($"Global track '{trackLabel}' cannot be an Animation track (global target is '{nameof(TimelineContext)}').");
+                    continue;
+                }
+
+                ValidateTrackNodeCompatibility(track, typeof(TimelineContext), $"Global track '{trackLabel}'", warnings);
+            }
+        }
+
+        if (data.Inputs is null)
             return;
 
-        CachedSchemaState state = _state.Value;
-        foreach (JsonElement slot in slotsEl.EnumerateArray())
+        HashSet<string> seenInputIds = new(StringComparer.Ordinal);
+        for (int i = 0; i < data.Inputs.Count; i++)
         {
-            if (slot.ValueKind != JsonValueKind.Object)
-                continue;
-
-            string? slotId = ReadOptionalString(slot, "slotId");
-            string? slotTargetType = ReadOptionalString(slot, "targetType");
-            if (string.IsNullOrWhiteSpace(slotTargetType))
-                continue;
-            if (!slot.TryGetProperty("tracks", out JsonElement tracksEl) || tracksEl.ValueKind != JsonValueKind.Array)
-                continue;
-
-            string slotLabel = string.IsNullOrWhiteSpace(slotId) ? "<unnamed>" : slotId;
-            foreach (JsonElement track in tracksEl.EnumerateArray())
+            TimelineInputData? input = data.Inputs[i];
+            if (input is null)
             {
-                if (track.ValueKind != JsonValueKind.Object)
-                    continue;
-                string? trackKind = ReadOptionalString(track, "kind");
-                if (trackKind is not ("event" or "window"))
-                    continue;
+                warnings.Add($"Input at index {i} is null.");
+                continue;
+            }
 
-                bool isEvent = trackKind == "event";
-                string listProp = isEvent ? "events" : "windows";
-                if (!track.TryGetProperty(listProp, out JsonElement listEl) || listEl.ValueKind != JsonValueKind.Array)
-                    continue;
+            string rawId = input.Id ?? string.Empty;
+            string inputLabel = !string.IsNullOrWhiteSpace(rawId) ? rawId : $"<input#{i}>";
+            if (string.IsNullOrWhiteSpace(rawId))
+            {
+                warnings.Add($"Input at index {i} has an empty id.");
+            }
+            else
+            {
+                if (HasEdgeWhitespace(rawId))
+                    warnings.Add($"Input id '{rawId}' at index {i} contains leading or trailing whitespace.");
+                if (!seenInputIds.Add(rawId))
+                    warnings.Add($"Duplicate input id '{rawId}' at index {i}.");
+            }
 
-                Dictionary<string, IndexedNodeSchema> lookup = isEvent ? state.EventsById : state.WindowsById;
-                foreach (JsonElement node in listEl.EnumerateArray())
+            string rawType = input.Type ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(rawType))
+            {
+                warnings.Add($"Input '{inputLabel}' has an empty type.");
+                continue;
+            }
+
+            if (!TimelineInputRegistry.TryGet(rawType, out TimelineInputDescriptor? desc))
+            {
+                string wsHint = HasEdgeWhitespace(rawType) ? " (contains leading/trailing whitespace)" : string.Empty;
+                warnings.Add($"Input '{inputLabel}' references unregistered input type '{rawType}'{wsHint}.");
+                continue;
+            }
+
+            if (input.Tracks is null)
+                continue;
+
+            for (int j = 0; j < input.Tracks.Count; j++)
+            {
+                TimelineTrackData? track = input.Tracks[j];
+                if (track is null)
                 {
-                    if (node.ValueKind != JsonValueKind.Object)
-                        continue;
-                    string? typeId = ReadOptionalString(node, "$type");
-                    if (string.IsNullOrWhiteSpace(typeId) || !lookup.TryGetValue(typeId, out IndexedNodeSchema? indexed))
-                        continue;
+                    warnings.Add($"Input '{inputLabel}' contains a null track at index {j}.");
+                    continue;
+                }
 
-                    // 仅当目标约束为空或 System.Object 时视为通用节点；有目标约束但未命中槽位（含 0 命中 TimelineTargets）均记告警。
-                    bool isUniversal = string.IsNullOrWhiteSpace(indexed.Schema.TargetFullTypeName)
-                        || string.Equals(indexed.Schema.TargetFullTypeName, "System.Object", StringComparison.Ordinal);
-                    if (!isUniversal && !indexed.CompatibleTargets.Contains(slotTargetType))
-                    {
-                        string expectedDesc = indexed.Schema.CompatibleTargets.Count > 0
-                            ? $"[{string.Join(", ", indexed.Schema.CompatibleTargets)}]"
-                            : $"target '{indexed.Schema.TargetFullTypeName}' (no matching TimelineTargets key)";
-                        warnings.Add($"Slot '{slotLabel}' (targetType='{slotTargetType}') uses {trackKind} '{typeId}' which requires {expectedDesc}.");
-                    }
+                string trackLabel = FormatTrackLabel(track, j);
+                string rawTarget = track.Target ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(rawTarget))
+                {
+                    warnings.Add($"Track '{trackLabel}' in input '{inputLabel}' ({desc.TypeId}) must specify a non-empty target member.");
+                    continue;
+                }
+
+                if (!desc.TryGetMember(rawTarget, out TimelineMemberDescriptor? member))
+                {
+                    string wsHint = HasEdgeWhitespace(rawTarget) ? " (contains leading/trailing whitespace)" : string.Empty;
+                    warnings.Add($"Track '{trackLabel}' in input '{inputLabel}' ({desc.TypeId}) references unknown member '{rawTarget}'{wsHint}.");
+                    continue;
+                }
+
+                string scopeLabel = $"Input '{inputLabel}.{member.Key}' ({desc.TypeId}) track '{trackLabel}'";
+                if (track is TimelineAnimationTrackData animTrack)
+                {
+                    if (!member.IsAnimationRuntime)
+                        warnings.Add($"{scopeLabel} is an Animation track but member '{member.Key}' has leaf type '{member.LeafType.Name}' (requires AnimationRuntime).");
+                    ValidateAnimationTrackData(animTrack, scopeLabel, warnings);
+                    continue;
+                }
+
+                ValidateTrackNodeCompatibility(track, member.LeafType, scopeLabel, warnings);
+            }
+        }
+    }
+
+    private static bool HasEdgeWhitespace(string value)
+        => value.Length > 0 && (char.IsWhiteSpace(value[0]) || char.IsWhiteSpace(value[^1]));
+
+    private static void ValidateAnimationTrackData(TimelineAnimationTrackData animTrack, string scopeLabel, List<string> warnings)
+    {
+        if (!float.IsFinite(animTrack.FadeIn) || animTrack.FadeIn < 0f)
+            warnings.Add($"{scopeLabel} has invalid fadeIn ({animTrack.FadeIn}); must be a non-negative finite number.");
+        if (!float.IsFinite(animTrack.FadeOut) || animTrack.FadeOut < 0f)
+            warnings.Add($"{scopeLabel} has invalid fadeOut ({animTrack.FadeOut}); must be a non-negative finite number.");
+
+        if (animTrack.MaskProperties is { Count: > 0 })
+        {
+            for (int i = 0; i < animTrack.MaskProperties.Count; i++)
+            {
+                if (string.IsNullOrWhiteSpace(animTrack.MaskProperties[i]))
+                    warnings.Add($"{scopeLabel} contains an empty mask property at index {i}.");
+            }
+        }
+
+        if (animTrack.Clips is null)
+            return;
+
+        for (int i = 0; i < animTrack.Clips.Count; i++)
+        {
+            TimelineAnimationClipData? clip = animTrack.Clips[i];
+            if (clip is null)
+            {
+                warnings.Add($"{scopeLabel} contains a null animation clip at index {i}.");
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(clip.ClipPath))
+                warnings.Add($"{scopeLabel} clip #{i} has an empty 'clip' path.");
+            if (!float.IsFinite(clip.StartTime))
+                warnings.Add($"{scopeLabel} clip #{i} has non-finite start ({clip.StartTime}).");
+            if (!float.IsFinite(clip.Duration) || clip.Duration < 0f)
+                warnings.Add($"{scopeLabel} clip #{i} has invalid duration ({clip.Duration}); must be >= 0.");
+            if (!float.IsFinite(clip.ClipIn))
+                warnings.Add($"{scopeLabel} clip #{i} has non-finite clipIn ({clip.ClipIn}).");
+            if (!float.IsFinite(clip.Speed))
+                warnings.Add($"{scopeLabel} clip #{i} has non-finite speed ({clip.Speed}).");
+            if (!float.IsFinite(clip.Weight) || clip.Weight < 0f)
+                warnings.Add($"{scopeLabel} clip #{i} has invalid weight ({clip.Weight}); must be >= 0.");
+        }
+    }
+
+    private static void ValidateTrackNodeCompatibility(TimelineTrackData track, Type leafType, string scopeLabel, List<string> warnings)
+    {
+        if (track is TimelineEventTrackData eventTrack && eventTrack.Events is not null)
+        {
+            Type requiredIface = typeof(ITimelineEvent<>).MakeGenericType(leafType);
+            for (int i = 0; i < eventTrack.Events.Count; i++)
+            {
+                TimelineEvent? evt = eventTrack.Events[i];
+                if (evt is null)
+                    continue;
+
+                if (!requiredIface.IsAssignableFrom(evt.GetType()))
+                {
+                    warnings.Add($"{scopeLabel} uses event '{evt.GetType().Name}' which is incompatible with target type '{leafType.Name}'.");
+                }
+            }
+        }
+        else if (track is TimelineWindowTrackData windowTrack && windowTrack.Windows is not null)
+        {
+            Type requiredIface = typeof(ITimelineWindow<>).MakeGenericType(leafType);
+            for (int i = 0; i < windowTrack.Windows.Count; i++)
+            {
+                TimelineWindow? win = windowTrack.Windows[i];
+                if (win is null)
+                    continue;
+
+                if (!requiredIface.IsAssignableFrom(win.GetType()))
+                {
+                    warnings.Add($"{scopeLabel} uses window '{win.GetType().Name}' which is incompatible with target type '{leafType.Name}'.");
                 }
             }
         }
     }
+
+    private static string FormatTrackLabel(TimelineTrackData track, int index)
+        => string.IsNullOrWhiteSpace(track.Name) ? $"#{index}" : track.Name.Trim();
 
     private static CachedSchemaState BuildState()
     {
         ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
         Dictionary<string, string> xmlDocs = LoadXmlSummaries();
 
-        List<(string Key, Type TargetType, string Category)> sortedTargets = new(TimelineTargets.Types.Count);
-        foreach (KeyValuePair<string, (Type Type, string Category)> kvp in TimelineTargets.Types)
-            sortedTargets.Add((kvp.Key, kvp.Value.Type, kvp.Value.Category));
-        sortedTargets.Sort(static (a, b) => string.CompareOrdinal(a.Key, b.Key));
+        IReadOnlyList<TimelineInputDescriptor> descriptors = TimelineInputRegistry.GetAll();
+        List<TimelineInputSchema> inputs = new(descriptors.Count);
+        List<(string MemberId, Type LeafType)> allMembers = new();
 
-        List<TimelineTargetSchema> targets = new(sortedTargets.Count);
-        for (int i = 0; i < sortedTargets.Count; i++)
+        for (int i = 0; i < descriptors.Count; i++)
         {
-            (string key, Type targetType, string category) = sortedTargets[i];
-            string normalizedCategory = string.IsNullOrWhiteSpace(category) ? "Other" : category.Trim();
-            targets.Add(new TimelineTargetSchema(key, targetType.Name, FormatFullTypeName(targetType), normalizedCategory));
+            TimelineInputDescriptor desc = descriptors[i];
+            List<TimelineInputMemberSchema> members = new(desc.Members.Count);
+            foreach (KeyValuePair<string, TimelineMemberDescriptor> pair in desc.Members)
+            {
+                TimelineMemberDescriptor member = pair.Value;
+                string? memberSummary = LookupTargetMemberSummary(xmlDocs, desc.RootType, member.Key);
+                members.Add(new TimelineInputMemberSchema(
+                    member.Key,
+                    FormatShortTypeName(member.LeafType),
+                    FormatFullTypeName(member.LeafType),
+                    member.IsAnimationRuntime,
+                    memberSummary));
+                allMembers.Add(($"{desc.TypeId}:{member.Key}", member.LeafType));
+            }
+
+            string? typeSummary = LookupTypeSummary(xmlDocs, desc.RootType);
+            inputs.Add(new TimelineInputSchema(
+                desc.TypeId,
+                desc.DefaultId,
+                desc.BaseTypeId,
+                desc.ResetOnComplete,
+                desc.RootType.Name,
+                FormatFullTypeName(desc.RootType),
+                typeSummary,
+                members));
         }
 
-        List<TimelineNodeSchema> events = BuildNodeSchemas(JsonPolymorphicRegistry<TimelineEvent>.GetRegisteredEntries(), isEvent: true, sortedTargets, xmlDocs);
-        List<TimelineNodeSchema> windows = BuildNodeSchemas(JsonPolymorphicRegistry<TimelineWindow>.GetRegisteredEntries(), isEvent: false, sortedTargets, xmlDocs);
+        TimelineGlobalTargetSchema globalTarget = new(nameof(TimelineContext), FormatFullTypeName(typeof(TimelineContext)));
+        List<TimelineNodeSchema> events = BuildNodeSchemas(JsonPolymorphicRegistry<TimelineEvent>.GetRegisteredEntries(), isEvent: true, allMembers, xmlDocs);
+        List<TimelineNodeSchema> windows = BuildNodeSchemas(JsonPolymorphicRegistry<TimelineWindow>.GetRegisteredEntries(), isEvent: false, allMembers, xmlDocs);
         List<TimelinePropertyTypeSchema> properties = BuildPropertySchemas();
-        List<TimelineHostSchema> hosts = BuildHostSchemas(xmlDocs);
 
-        TimelineEditorSchema schema = new(1, targets, events, windows, properties, hosts);
+        TimelineEditorSchema schema = new(globalTarget, inputs, events, windows, properties);
         TimelineSchemaSnapshot snapshot = new(StatusReady, null, DateTime.UtcNow, schema);
-        return new CachedSchemaState(snapshot, BuildNodeIndex(events), BuildNodeIndex(windows));
+        return new CachedSchemaState(snapshot);
     }
 
-    private static List<TimelineNodeSchema> BuildNodeSchemas(JsonPolymorphicEntry[] entries, bool isEvent, List<(string Key, Type TargetType, string Category)> targets,
+    private static List<TimelineNodeSchema> BuildNodeSchemas(JsonPolymorphicEntry[] entries, bool isEvent, List<(string MemberId, Type LeafType)> allMembers,
         Dictionary<string, string> xmlDocs)
     {
         Array.Sort(entries, static (a, b) => string.CompareOrdinal(a.TypeId, b.TypeId));
         List<TimelineNodeSchema> results = new(entries.Length);
         NullabilityInfoContext nullability = new();
+
+        Type globalIface = isEvent ? typeof(ITimelineEvent<TimelineContext>) : typeof(ITimelineWindow<TimelineContext>);
+        Type genericIfaceDef = isEvent ? typeof(ITimelineEvent<>) : typeof(ITimelineWindow<>);
+
+        // 预先闭合所有叶目标的逆变事件/窗口接口，兼容引用类型继承逆变与值类型精确匹配（与运行时 CompileInto 100% 同口径）。
+        Type[] memberIfaces = new Type[allMembers.Count];
+        for (int i = 0; i < allMembers.Count; i++)
+            memberIfaces[i] = genericIfaceDef.MakeGenericType(allMembers[i].LeafType);
 
         for (int i = 0; i < entries.Length; i++)
         {
@@ -166,14 +341,53 @@ public sealed class TimelineSchemaService
             if (type.IsAbstract || type.IsGenericTypeDefinition)
                 continue;
 
-            ResolveTargetConstraints(type, isEvent, targets, out string? targetFullTypeName, out List<string> compatibleTargets);
+            bool isGlobalCompatible = globalIface.IsAssignableFrom(type);
+            List<string> compatibleMembers = new();
+            for (int m = 0; m < allMembers.Count; m++)
+            {
+                if (memberIfaces[m].IsAssignableFrom(type))
+                    compatibleMembers.Add(allMembers[m].MemberId);
+            }
+
+            List<string> targetTypeNames = CollectTargetTypeNames(type, isEvent);
             string category = ResolveNodeCategory(entry.TypeId);
             string? summary = LookupTypeSummary(xmlDocs, type);
             List<TimelineFieldSchema> fields = CollectNodeFields(type, isEvent, nullability, xmlDocs);
-            results.Add(new TimelineNodeSchema(entry.TypeId, type.Name, category, targetFullTypeName, compatibleTargets, summary, fields));
+            results.Add(new TimelineNodeSchema(entry.TypeId, type.Name, category, isGlobalCompatible, compatibleMembers, targetTypeNames, summary, fields));
         }
 
         return results;
+    }
+
+    private static List<string> CollectTargetTypeNames(Type nodeType, bool isEvent)
+    {
+        Type genericBaseDef = isEvent ? typeof(TimelineEvent<>) : typeof(TimelineWindow<>);
+        Type genericIfaceDef = isEvent ? typeof(ITimelineEvent<>) : typeof(ITimelineWindow<>);
+
+        List<string> names = new();
+        HashSet<Type> seen = new();
+
+        for (Type? cur = nodeType.BaseType; cur is not null && cur != typeof(object); cur = cur.BaseType)
+        {
+            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == genericBaseDef)
+            {
+                Type arg = cur.GetGenericArguments()[0];
+                if (seen.Add(arg))
+                    names.Add(FormatShortTypeName(arg));
+            }
+        }
+
+        foreach (Type iface in nodeType.GetInterfaces())
+        {
+            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == genericIfaceDef)
+            {
+                Type arg = iface.GetGenericArguments()[0];
+                if (seen.Add(arg))
+                    names.Add(FormatShortTypeName(arg));
+            }
+        }
+
+        return names;
     }
 
     private static string ResolveNodeCategory(string typeId)
@@ -192,63 +406,6 @@ public sealed class TimelineSchemaService
         return prefix.Length == 1
             ? char.ToUpperInvariant(prefix[0]).ToString()
             : char.ToUpperInvariant(prefix[0]) + prefix[1..];
-    }
-
-    private static void ResolveTargetConstraints(Type nodeType, bool isEvent, List<(string Key, Type TargetType, string Category)> targets,
-        out string? primaryTargetFullTypeName, out List<string> compatibleTargets)
-    {
-        Type genericBaseDef = isEvent ? typeof(TimelineEvent<>) : typeof(TimelineWindow<>);
-        Type genericIfaceDef = isEvent ? typeof(ITimelineEvent<>) : typeof(ITimelineWindow<>);
-
-        List<Type> constraints = new();
-        HashSet<Type> seen = new();
-        bool isUniversal = false;
-
-        for (Type? cur = nodeType.BaseType; cur is not null && cur != typeof(object); cur = cur.BaseType)
-        {
-            if (cur.IsGenericType && cur.GetGenericTypeDefinition() == genericBaseDef)
-                AddConstraint(cur.GetGenericArguments()[0], constraints, seen, ref isUniversal);
-        }
-
-        foreach (Type iface in nodeType.GetInterfaces())
-        {
-            if (iface.IsGenericType && iface.GetGenericTypeDefinition() == genericIfaceDef)
-                AddConstraint(iface.GetGenericArguments()[0], constraints, seen, ref isUniversal);
-        }
-
-        if (isUniversal || constraints.Count == 0)
-        {
-            primaryTargetFullTypeName = null;
-            compatibleTargets = new List<string>();
-            return;
-        }
-
-        primaryTargetFullTypeName = FormatFullTypeName(constraints[0]);
-        compatibleTargets = new List<string>();
-        for (int i = 0; i < targets.Count; i++)
-        {
-            (string key, Type slotType, _) = targets[i];
-            for (int j = 0; j < constraints.Count; j++)
-            {
-                if (constraints[j].IsAssignableFrom(slotType))
-                {
-                    compatibleTargets.Add(key);
-                    break;
-                }
-            }
-        }
-    }
-
-    private static void AddConstraint(Type targetArg, List<Type> constraints, HashSet<Type> seen, ref bool isUniversal)
-    {
-        if (targetArg == typeof(object))
-        {
-            isUniversal = true;
-            return;
-        }
-
-        if (seen.Add(targetArg))
-            constraints.Add(targetArg);
     }
 
     private static List<TimelineFieldSchema> CollectNodeFields(Type nodeType, bool isEvent, NullabilityInfoContext nullability, Dictionary<string, string> xmlDocs)
@@ -544,8 +701,6 @@ public sealed class TimelineSchemaService
         HashSet<Type> candidates = new();
         foreach (Type type in PropertyBindingRegistry.GetRegisteredTypes())
             candidates.Add(type);
-        foreach ((Type Type, string Category) entry in TimelineTargets.Types.Values)
-            candidates.Add(entry.Type);
 
         List<TimelinePropertyTypeSchema> hosts = new();
         foreach (Type type in candidates)
@@ -571,120 +726,6 @@ public sealed class TimelineSchemaService
 
         hosts.Sort(static (a, b) => string.CompareOrdinal(a.FullTypeName, b.FullTypeName));
         return hosts;
-    }
-
-    private static List<TimelineHostSchema> BuildHostSchemas(Dictionary<string, string> xmlDocs)
-    {
-        Type?[] assemblyTypes = GetLoadableTypes(typeof(TimelineTargets).Assembly);
-        HashSet<Type> hostSet = new();
-        for (int i = 0; i < assemblyTypes.Length; i++)
-        {
-            Type? type = assemblyTypes[i];
-            if (type is null || !type.IsClass || type.IsInterface || type.IsGenericTypeDefinition || IsCompilerGeneratedType(type))
-                continue;
-
-            // 凡直接或继承声明了 [TimelineProvidesSlot] 的宿主类（含抽象基类与具体子类）均纳入宿主树。
-            if (HasAnyProvidedSlotAttribute(type))
-                hostSet.Add(type);
-        }
-
-        List<TimelineHostSchema> hosts = new(hostSet.Count);
-        foreach (Type type in hostSet)
-        {
-            string? baseHostFullTypeName = FindNearestBaseHostFullTypeName(type, hostSet);
-            List<TimelineHostSlotSchema> slots = CollectHostSlots(type);
-            string summary = LookupTypeSummary(xmlDocs, type) ?? string.Empty;
-            hosts.Add(new TimelineHostSchema(type.Name, FormatFullTypeName(type), baseHostFullTypeName, type.IsAbstract, summary, slots));
-        }
-
-        hosts.Sort(static (a, b) => string.CompareOrdinal(a.FullTypeName, b.FullTypeName));
-        return hosts;
-    }
-
-    private static Type?[] GetLoadableTypes(Assembly assembly)
-    {
-        try
-        {
-            return assembly.GetTypes();
-        }
-        catch (ReflectionTypeLoadException ex)
-        {
-            return ex.Types;
-        }
-    }
-
-    private static bool IsCompilerGeneratedType(Type type)
-    {
-        for (Type? cur = type; cur is not null; cur = cur.DeclaringType)
-        {
-            if (cur.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false) || cur.Name.StartsWith('<'))
-                return true;
-        }
-        return false;
-    }
-
-    private static bool IsValidProvidedSlotAttribute(TimelineProvidesSlotAttribute attr)
-        => !string.IsNullOrWhiteSpace(attr.TargetType)
-            && !string.IsNullOrWhiteSpace(attr.SlotId)
-            && TimelineTargets.Types.ContainsKey(attr.TargetType);
-
-    private static bool HasAnyProvidedSlotAttribute(Type type)
-    {
-        foreach (TimelineProvidesSlotAttribute attr in type.GetCustomAttributes<TimelineProvidesSlotAttribute>(inherit: true))
-        {
-            if (IsValidProvidedSlotAttribute(attr))
-                return true;
-        }
-        return false;
-    }
-
-    private static string? FindNearestBaseHostFullTypeName(Type type, HashSet<Type> hostSet)
-    {
-        for (Type? cur = type.BaseType; cur is not null && cur != typeof(object); cur = cur.BaseType)
-        {
-            if (hostSet.Contains(cur))
-                return FormatFullTypeName(cur);
-        }
-        return null;
-    }
-
-    private static List<TimelineHostSlotSchema> CollectHostSlots(Type type)
-    {
-        List<Type> chain = new();
-        for (Type? cur = type; cur is not null && cur != typeof(object); cur = cur.BaseType)
-            chain.Add(cur);
-        chain.Reverse();
-
-        // 按根基类到当前类顺序合并，子类同名 SlotId 覆盖基类；最终按 SlotId 序保持确定性输出。
-        Dictionary<string, TimelineHostSlotSchema> bySlotId = new(StringComparer.Ordinal);
-        List<TimelineProvidesSlotAttribute> declared = new();
-        for (int c = 0; c < chain.Count; c++)
-        {
-            declared.Clear();
-            foreach (TimelineProvidesSlotAttribute attr in chain[c].GetCustomAttributes<TimelineProvidesSlotAttribute>(inherit: false))
-            {
-                // 忽略空白或未在 TimelineTargets.Types 中注册的无效条目，避免单处拼写错误破坏整个 Schema 缓存。
-                if (IsValidProvidedSlotAttribute(attr))
-                    declared.Add(attr);
-            }
-            declared.Sort(static (a, b) =>
-            {
-                int cmp = string.CompareOrdinal(a.SlotId, b.SlotId);
-                return cmp != 0 ? cmp : string.CompareOrdinal(a.TargetType, b.TargetType);
-            });
-
-            for (int i = 0; i < declared.Count; i++)
-            {
-                TimelineProvidesSlotAttribute attr = declared[i];
-                bySlotId[attr.SlotId] = new TimelineHostSlotSchema(attr.TargetType, attr.SlotId);
-            }
-        }
-
-        List<TimelineHostSlotSchema> slots = new(bySlotId.Count);
-        foreach (TimelineHostSlotSchema slot in bySlotId.Values)
-            slots.Add(slot);
-        slots.Sort(static (a, b) => string.CompareOrdinal(a.SlotId, b.SlotId));
-        return slots;
     }
 
     private static string ResolvePropertyCategory(Type type)
@@ -714,21 +755,6 @@ public sealed class TimelineSchemaService
         if (ValueCodecRegistry.TryGetByType(underlying, out IValueCodec? codec))
             return codec.TypeId;
         return underlying.Name;
-    }
-
-    private static Dictionary<string, IndexedNodeSchema> BuildNodeIndex(List<TimelineNodeSchema> nodes)
-    {
-        Dictionary<string, IndexedNodeSchema> map = new(nodes.Count, StringComparer.Ordinal);
-        for (int i = 0; i < nodes.Count; i++)
-        {
-            TimelineNodeSchema node = nodes[i];
-            if (string.IsNullOrWhiteSpace(node.TypeId) || map.ContainsKey(node.TypeId))
-                continue;
-
-            HashSet<string> compatible = new(node.CompatibleTargets, StringComparer.Ordinal);
-            map.Add(node.TypeId, new IndexedNodeSchema(node, compatible));
-        }
-        return map;
     }
 
     private static Dictionary<string, string> LoadXmlSummaries()
@@ -783,6 +809,33 @@ public sealed class TimelineSchemaService
     private static string? LookupTypeSummary(Dictionary<string, string> xmlDocs, Type type)
         => xmlDocs.TryGetValue("T:" + FormatXmlDocTypeName(type), out string? summary) ? summary : null;
 
+    private static string? LookupTargetMemberSummary(Dictionary<string, string> xmlDocs, Type rootType, string key)
+    {
+        const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+        // 沿子类向基类查找，优先取子类覆写上的摘要，缺失时回退基类声明摘要。
+        for (Type? cur = rootType; cur is not null && cur != typeof(TimelineInput); cur = cur.BaseType)
+        {
+            foreach (PropertyInfo prop in cur.GetProperties(flags))
+            {
+                if (prop.GetCustomAttribute<TimelineTargetAttribute>(inherit: false) is { } attr && string.Equals(attr.Key, key, StringComparison.Ordinal))
+                {
+                    if (LookupMemberSummary(xmlDocs, prop) is { } summary)
+                        return summary;
+                }
+            }
+
+            foreach (MethodInfo method in cur.GetMethods(flags))
+            {
+                if (method.GetCustomAttribute<TimelineTargetAttribute>(inherit: false) is { } attr && string.Equals(attr.Key, key, StringComparison.Ordinal))
+                {
+                    if (LookupMethodSummary(xmlDocs, method) is { } summary)
+                        return summary;
+                }
+            }
+        }
+        return null;
+    }
+
     private static string? LookupMemberSummary(Dictionary<string, string> xmlDocs, MemberInfo member)
     {
         Type? declaring = member.DeclaringType;
@@ -792,6 +845,56 @@ public sealed class TimelineSchemaService
         char prefix = member is PropertyInfo ? 'P' : 'F';
         string key = $"{prefix}:{FormatXmlDocTypeName(declaring)}.{member.Name}";
         return xmlDocs.TryGetValue(key, out string? summary) ? summary : null;
+    }
+
+    private static string? LookupMethodSummary(Dictionary<string, string> xmlDocs, MethodInfo method)
+    {
+        Type? declaring = method.DeclaringType;
+        if (declaring is null)
+            return null;
+
+        ParameterInfo[] parameters = method.GetParameters();
+        string baseId = $"M:{FormatXmlDocTypeName(declaring)}.{method.Name}";
+        if (parameters.Length == 0)
+            return xmlDocs.TryGetValue(baseId, out string? noParamSummary) ? noParamSummary : null;
+
+        StringBuilder sb = new(baseId);
+        sb.Append('(');
+        for (int i = 0; i < parameters.Length; i++)
+        {
+            if (i > 0) sb.Append(',');
+            Type pType = parameters[i].ParameterType;
+            bool isByRef = pType.IsByRef;
+            Type elem = isByRef ? pType.GetElementType()! : pType;
+            sb.Append(FormatXmlDocParamType(elem));
+            if (isByRef) sb.Append('@');
+        }
+        sb.Append(')');
+        return xmlDocs.TryGetValue(sb.ToString(), out string? summary) ? summary : null;
+    }
+
+    private static string FormatXmlDocParamType(Type type)
+    {
+        if (type.IsArray)
+            return FormatXmlDocParamType(type.GetElementType()!) + "[]";
+        if (type.IsGenericType)
+        {
+            Type def = type.GetGenericTypeDefinition();
+            string defName = FormatXmlDocTypeName(def);
+            int tick = defName.IndexOf('`');
+            if (tick >= 0) defName = defName[..tick];
+            Type[] args = type.GetGenericArguments();
+            StringBuilder sb = new(defName);
+            sb.Append('{');
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(FormatXmlDocParamType(args[i]));
+            }
+            sb.Append('}');
+            return sb.ToString();
+        }
+        return FormatXmlDocTypeName(type);
     }
 
     private static string FormatXmlDocTypeName(Type type)
@@ -805,6 +908,26 @@ public sealed class TimelineSchemaService
     {
         string full = type.FullName ?? type.Name;
         return full.Replace('+', '.');
+    }
+
+    private static string FormatShortTypeName(Type type)
+    {
+        if (!type.IsGenericType)
+            return type.Name;
+
+        string name = type.Name;
+        int tick = name.IndexOf('`');
+        if (tick >= 0) name = name[..tick];
+        Type[] args = type.GetGenericArguments();
+        StringBuilder sb = new(name);
+        sb.Append('<');
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0) sb.Append(", ");
+            sb.Append(FormatShortTypeName(args[i]));
+        }
+        sb.Append('>');
+        return sb.ToString();
     }
 
     private static void CollectXmlText(XElement element, StringBuilder sb)
@@ -888,11 +1011,5 @@ public sealed class TimelineSchemaService
     private static float NormalizeZero(float value) => value == 0f ? 0f : value;
     private static double NormalizeZero(double value) => value == 0d ? 0d : value;
 
-    private static string? ReadOptionalString(JsonElement obj, string name)
-        => obj.TryGetProperty(name, out JsonElement el) && el.ValueKind == JsonValueKind.String ? el.GetString() : null;
-
-    private sealed record IndexedNodeSchema(TimelineNodeSchema Schema, HashSet<string> CompatibleTargets);
-
-    private sealed record CachedSchemaState(TimelineSchemaSnapshot Snapshot, Dictionary<string, IndexedNodeSchema> EventsById,
-        Dictionary<string, IndexedNodeSchema> WindowsById);
+    private sealed record CachedSchemaState(TimelineSchemaSnapshot Snapshot);
 }

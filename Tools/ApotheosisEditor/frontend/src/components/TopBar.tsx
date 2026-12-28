@@ -108,7 +108,7 @@ export function TopBar() {
     if (!clean) return;
     const target = dialog;
     setDialog(null);
-    await createAsset(`${DEFAULT_DIRS[target.kind]}/${clean}.${target.kind}`, target.kind, target.template);
+    await createAsset(`${DEFAULT_DIRS[target.kind]}/${clean}.${target.kind}`, target.kind, target.kind === 'timeline' ? 'empty' : target.template);
   };
 
   return (
@@ -219,6 +219,7 @@ export function TopBar() {
                   ...prev,
                   kind: nextKind,
                   name: prev.name === `New_${prev.kind}` ? `New_${nextKind}` : prev.name,
+                  template: 'empty',
                 } : null);
               }}
             />
@@ -231,13 +232,15 @@ export function TopBar() {
               rightSection={<Text size="xs" ff="monospace" c="dimmed" pr={6}>.{dialog.kind}</Text>}
               rightSectionWidth={64}
             />
-            <Select
-              label="初始模板"
-              data={TEMPLATE_OPTIONS}
-              allowDeselect={false}
-              value={dialog.template}
-              onChange={(val) => { if (val) setDialog({ ...dialog, template: val as AssetTemplate }); }}
-            />
+            {dialog.kind !== 'timeline' && (
+              <Select
+                label="初始模板"
+                data={TEMPLATE_OPTIONS}
+                allowDeselect={false}
+                value={dialog.template}
+                onChange={(val) => { if (val) setDialog({ ...dialog, template: val as AssetTemplate }); }}
+              />
+            )}
             <Group justify="flex-end" gap={6} mt={4}>
               <Button variant="default" onClick={() => setDialog(null)}>取消</Button>
               <Button variant="filled" color="indigo" disabled={!dialog.name.trim()} onClick={() => void submitCreate()}>创建</Button>

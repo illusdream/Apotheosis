@@ -2,17 +2,15 @@ import { create } from 'zustand';
 import { canonicalDocKey, useEditorStore } from '../../store/editorStore';
 import type {
   AnimationClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData,
-  TimelineEventNodeData, TimelineHostSchema, TimelinePolymorphicNodeSchema, TimelineSlotData,
+  TimelineEventNodeData, TimelineInputData, TimelinePolymorphicNodeSchema,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import { deleteKeyframes } from '../animation/animationEval';
 import {
   basenameOf, cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createWindowNode,
-  getNodeTypeId, makeInlineClipKey, normalizeAssetPath, normalizeWrapMode, partitionCompatibleNodes, roundTime, snapTime,
-  toCanonicalAssetPath, type TimelineSelection,
+  getNodeTypeId, getTrackAtScope, getTracksForScope, makeInlineClipKey, normalizeWrapMode,
+  roundTime, snapTime, toCanonicalAssetPath, type TimelineSelection, type TrackScope,
 } from './timelineTypes';
-
-export const TIMELINE_HOST_STORAGE_KEY = 'apotheosis.v2.timelineHostByFile';
 
 export const TIMELINE_FPS = 60;
 export const TIMELINE_FRAME_SEC = 1 / TIMELINE_FPS;
@@ -21,25 +19,27 @@ export const MAX_TIMELINE_ZOOM_PX = 4200;
 
 export interface PendingNodeCreateRequest {
   kind: 'event' | 'window';
-  slotIdx: number;
+  scope: TrackScope;
   trackIdx: number;
   time: number;
   source: 'sequencer' | 'detail';
+  anchor?: { x: number; y: number } | null;
 }
 
 export type TimelineClipboardEntry =
-  | { kind: 'animationClip'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineAnimationClipData }
-  | { kind: 'event'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineEventNodeData }
-  | { kind: 'window'; sourceDocPath: string | null; sourceSlotIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineWindowNodeData };
+  | { kind: 'animationClip'; sourceDocPath: string | null; sourceInputIdx: number; sourceTrackRef: TimelineTrackData; item: TimelineAnimationClipData }
+  | { kind: 'event'; sourceDocPath: string | null; sourceScope: TrackScope; sourceTrackRef: TimelineTrackData; item: TimelineEventNodeData }
+  | { kind: 'window'; sourceDocPath: string | null; sourceScope: TrackScope; sourceTrackRef: TimelineTrackData; item: TimelineWindowNodeData };
 
 interface TimelineModuleState {
   selection: TimelineSelection; currentTime: number; playing: boolean; speed: number;
   snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number; liveSyncNonce: number;
-  collapsedSlots: Record<string, boolean>; animDurations: Record<string, number>;
+  globalCollapsed: boolean;
+  collapsedInputs: Record<string, boolean>;
+  animDurations: Record<string, number>;
   expandedInlineClips: Record<string, string>;
   expandedInlineCurves: Record<string, true>;
   inlineActiveChannels: Record<string, string>;
-  hostByFile: Record<string, string>;
   pendingNodeCreate: PendingNodeCreateRequest | null;
   clipboard: TimelineClipboardEntry | null;
   setSelection: (sel: TimelineSelection) => void;
@@ -57,17 +57,18 @@ interface TimelineModuleState {
   setPxPerSec: (px: number) => void;
   setScrollX: (x: number) => void;
   setView: (pxPerSec: number, scrollX: number) => void;
-  toggleSlotCollapsed: (slotId: string) => void;
-  setSlotCollapsed: (slotId: string, collapsed: boolean) => void;
+  toggleGlobalCollapsed: () => void;
+  setGlobalCollapsed: (collapsed: boolean) => void;
+  toggleInputCollapsed: (inputId: string) => void;
+  setInputCollapsed: (inputId: string, collapsed: boolean) => void;
   setAnimDuration: (clipPath: string, duration: number) => void;
   setInlineClipExpanded: (clipKey: string, expanded: boolean, animPath?: string) => void;
   collapseInlineClip: (clipKey: string) => void;
   toggleInlineCurveExpanded: (curveKey: string) => void;
   setInlineActiveChannel: (curveKey: string, channel: string) => void;
-  pruneInlineAfterClipDelete: (slotIdx: number, trackIdx: number, deletedItemIdx: number) => void;
-  pruneInlineAfterTrackDelete: (slotIdx: number, deletedTrackIdx: number) => void;
-  pruneInlineAfterSlotDelete: (deletedSlotIdx: number) => void;
-  setHostForFile: (assetPath: string | null | undefined, hostFullTypeName: string | null) => void;
+  pruneInlineAfterClipDelete: (inputIdx: number, trackIdx: number, deletedItemIdx: number) => void;
+  pruneInlineAfterTrackDelete: (inputIdx: number, deletedTrackIdx: number) => void;
+  pruneInlineAfterInputDelete: (deletedInputIdx: number) => void;
   setPendingNodeCreate: (req: PendingNodeCreateRequest | null) => void;
   resetForDocument: () => void;
 }
@@ -75,48 +76,19 @@ interface TimelineModuleState {
 const clampZoom = (px: number) => Math.max(MIN_TIMELINE_ZOOM_PX, Math.min(MAX_TIMELINE_ZOOM_PX, Number.isFinite(px) ? px : 160));
 const clampScroll = (x: number) => (Number.isFinite(x) ? Math.max(0, x) : 0);
 
-function loadHostByFileFromStorage(): Record<string, string> {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return {};
-    const raw = window.localStorage.getItem(TIMELINE_HOST_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      const normKey = normalizeAssetPath(k);
-      if (normKey && typeof v === 'string' && v.trim()) out[normKey] = v.trim();
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function saveHostByFileToStorage(map: Record<string, string>): void {
-  try {
-    if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(TIMELINE_HOST_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // Ignore storage quota or restricted storage access.
-  }
-}
-
-const initialHostByFile = loadHostByFileFromStorage();
-
-function parseInlineClipKey(clipKey: string): { slotIdx: number; trackIdx: number; itemIdx: number } | null {
+function parseInlineClipKey(clipKey: string): { inputIdx: number; trackIdx: number; itemIdx: number } | null {
   const parts = clipKey.split(':');
   if (parts.length !== 3) return null;
-  const slotIdx = Number(parts[0]);
+  const inputIdx = Number(parts[0]);
   const trackIdx = Number(parts[1]);
   const itemIdx = Number(parts[2]);
-  if (!Number.isInteger(slotIdx) || !Number.isInteger(trackIdx) || !Number.isInteger(itemIdx)) return null;
-  return { slotIdx, trackIdx, itemIdx };
+  if (!Number.isInteger(inputIdx) || !Number.isInteger(trackIdx) || !Number.isInteger(itemIdx)) return null;
+  return { inputIdx, trackIdx, itemIdx };
 }
 
 function remapInlineMaps(
   state: Pick<TimelineModuleState, 'expandedInlineClips' | 'expandedInlineCurves' | 'inlineActiveChannels'>,
-  remapClipKey: (parsed: { slotIdx: number; trackIdx: number; itemIdx: number }) => string | null,
+  remapClipKey: (parsed: { inputIdx: number; trackIdx: number; itemIdx: number }) => string | null,
 ): Pick<TimelineModuleState, 'expandedInlineClips' | 'expandedInlineCurves' | 'inlineActiveChannels'> {
   const expandedInlineClips: Record<string, string> = {};
   for (const [ck, animKey] of Object.entries(state.expandedInlineClips)) {
@@ -145,19 +117,24 @@ function remapInlineMaps(
 }
 
 function isSelectionValidForDoc(sel: TimelineSelection, doc: TimelineData | null): boolean {
-  if (sel.kind === 'timeline') return true;
+  if (sel.kind === 'timeline' || sel.kind === 'globalGroup') return true;
   if (!doc) return false;
-  const slot = doc.slots?.[sel.slotIdx];
-  if (!slot) return false;
-  if (sel.kind === 'slot') return true;
-  const track = slot.tracks?.[sel.trackIdx];
-  if (!track) return false;
-  if (sel.kind === 'track') return true;
-  if (sel.kind === 'animationClip') return track.kind === 'animation' && sel.itemIdx >= 0 && sel.itemIdx < (track.clips?.length ?? 0);
-  if (sel.kind === 'event') return track.kind === 'event' && sel.itemIdx >= 0 && sel.itemIdx < (track.events?.length ?? 0);
-  if (sel.kind === 'window') return track.kind === 'window' && sel.itemIdx >= 0 && sel.itemIdx < (track.windows?.length ?? 0);
+  if (sel.kind === 'input') return Boolean(doc.inputs?.[sel.inputIdx]);
+  if (sel.kind === 'track') {
+    return Boolean(getTrackAtScope(doc, sel.scope, sel.trackIdx));
+  }
+  if (sel.kind === 'event') {
+    const tr = getTrackAtScope(doc, sel.scope, sel.trackIdx);
+    return tr?.kind === 'event' && sel.itemIdx >= 0 && sel.itemIdx < (tr.events?.length ?? 0);
+  }
+  if (sel.kind === 'window') {
+    const tr = getTrackAtScope(doc, sel.scope, sel.trackIdx);
+    return tr?.kind === 'window' && sel.itemIdx >= 0 && sel.itemIdx < (tr.windows?.length ?? 0);
+  }
+  const track = doc.inputs?.[sel.inputIdx]?.tracks?.[sel.trackIdx];
+  if (!track || track.kind !== 'animation') return false;
+  if (sel.kind === 'animationClip') return sel.itemIdx >= 0 && sel.itemIdx < (track.clips?.length ?? 0);
   if (sel.kind === 'inlineAnimTrack' || sel.kind === 'inlineAnimKeys') {
-    if (track.kind !== 'animation') return false;
     const clip = track.clips?.[sel.itemIdx];
     if (!clip) return false;
     const clipAnimKey = canonicalDocKey(clip.clip ?? '');
@@ -191,18 +168,17 @@ function isItemSelection(sel: TimelineSelection): boolean {
 export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   selection: { kind: 'timeline' }, currentTime: 0, playing: false, speed: 1,
   snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0, liveSyncNonce: 0,
-  collapsedSlots: {}, animDurations: {},
+  globalCollapsed: false, collapsedInputs: {}, animDurations: {},
   expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
-  hostByFile: initialHostByFile, pendingNodeCreate: null, clipboard: null,
+  pendingNodeCreate: null, clipboard: null,
   setSelection: (selection) => set({ selection }),
   validateSelection: (doc, clearItemSelection = false) => set((s) => {
     if (clearItemSelection && isItemSelection(s.selection)) return { selection: { kind: 'timeline' } };
     if (isSelectionValidForDoc(s.selection, doc)) return s;
-    // Fallback inline selection to parent animationClip if the clip itself still exists.
     if (s.selection.kind === 'inlineAnimTrack' || s.selection.kind === 'inlineAnimKeys') {
       const parentClipSel: TimelineSelection = {
         kind: 'animationClip',
-        slotIdx: s.selection.slotIdx,
+        inputIdx: s.selection.inputIdx,
         trackIdx: s.selection.trackIdx,
         itemIdx: s.selection.itemIdx,
       };
@@ -220,7 +196,7 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
 
     for (const [ck, expectedAnimKey] of clipEntries) {
       const p = parseInlineClipKey(ck);
-      const tr = p ? doc?.slots?.[p.slotIdx]?.tracks?.[p.trackIdx] : undefined;
+      const tr = p ? doc?.inputs?.[p.inputIdx]?.tracks?.[p.trackIdx] : undefined;
       const clip = p && tr?.kind === 'animation' ? tr.clips?.[p.itemIdx] : undefined;
       const liveAnimKey = clip ? canonicalDocKey(clip.clip ?? '') : '';
       if (!liveAnimKey || (expectedAnimKey && liveAnimKey !== expectedAnimKey)) {
@@ -297,7 +273,8 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
       const ed = useEditorStore.getState();
       const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
       if (doc && normalizeWrapMode(doc.wrap) === 'Clamp') {
-        const dur = Math.max(TIMELINE_FRAME_SEC, doc.duration > 0 ? doc.duration : computeTimelineDuration(doc));
+        const docDur = typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration > 0 ? doc.duration : 0;
+        const dur = Math.max(TIMELINE_FRAME_SEC, docDur || computeTimelineDuration(doc, st.animDurations));
         if (nextTime >= dur - 1e-4) nextTime = 0;
       }
     }
@@ -310,9 +287,11 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   setPxPerSec: (px) => set({ pxPerSec: clampZoom(px) }),
   setScrollX: (x) => set({ scrollX: clampScroll(x) }),
   setView: (pxPerSec, scrollX) => set({ pxPerSec: clampZoom(pxPerSec), scrollX: clampScroll(scrollX) }),
-  toggleSlotCollapsed: (slotId) => set((s) => ({ collapsedSlots: { ...s.collapsedSlots, [slotId]: !s.collapsedSlots[slotId] } })),
-  setSlotCollapsed: (slotId, collapsed) => set((s) => (
-    Boolean(s.collapsedSlots[slotId]) === collapsed ? s : { collapsedSlots: { ...s.collapsedSlots, [slotId]: collapsed } }
+  toggleGlobalCollapsed: () => set((s) => ({ globalCollapsed: !s.globalCollapsed })),
+  setGlobalCollapsed: (globalCollapsed) => set((s) => (s.globalCollapsed === globalCollapsed ? s : { globalCollapsed })),
+  toggleInputCollapsed: (inputId) => set((s) => ({ collapsedInputs: { ...s.collapsedInputs, [inputId]: !s.collapsedInputs[inputId] } })),
+  setInputCollapsed: (inputId, collapsed) => set((s) => (
+    Boolean(s.collapsedInputs[inputId]) === collapsed ? s : { collapsedInputs: { ...s.collapsedInputs, [inputId]: collapsed } }
   )),
   setAnimDuration: (clipPath, duration) => {
     const key = toCanonicalAssetPath(clipPath);
@@ -345,11 +324,11 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     let nextSel = s.selection;
     if (
       (s.selection.kind === 'inlineAnimTrack' || s.selection.kind === 'inlineAnimKeys')
-      && makeInlineClipKey(s.selection.slotIdx, s.selection.trackIdx, s.selection.itemIdx) === clipKey
+      && makeInlineClipKey(s.selection.inputIdx, s.selection.trackIdx, s.selection.itemIdx) === clipKey
     ) {
       nextSel = {
         kind: 'animationClip',
-        slotIdx: s.selection.slotIdx,
+        inputIdx: s.selection.inputIdx,
         trackIdx: s.selection.trackIdx,
         itemIdx: s.selection.itemIdx,
       };
@@ -371,53 +350,26 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   setInlineActiveChannel: (curveKey, channel) => set((s) => (
     s.inlineActiveChannels[curveKey] === channel ? s : { inlineActiveChannels: { ...s.inlineActiveChannels, [curveKey]: channel } }
   )),
-  pruneInlineAfterClipDelete: (slotIdx, trackIdx, deletedItemIdx) => set((s) => remapInlineMaps(s, (p) => {
-    if (p.slotIdx !== slotIdx || p.trackIdx !== trackIdx) return makeInlineClipKey(p.slotIdx, p.trackIdx, p.itemIdx);
+  pruneInlineAfterClipDelete: (inputIdx, trackIdx, deletedItemIdx) => set((s) => remapInlineMaps(s, (p) => {
+    if (p.inputIdx !== inputIdx || p.trackIdx !== trackIdx) return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx);
     if (p.itemIdx === deletedItemIdx) return null;
-    return makeInlineClipKey(p.slotIdx, p.trackIdx, p.itemIdx > deletedItemIdx ? p.itemIdx - 1 : p.itemIdx);
+    return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx > deletedItemIdx ? p.itemIdx - 1 : p.itemIdx);
   })),
-  pruneInlineAfterTrackDelete: (slotIdx, deletedTrackIdx) => set((s) => remapInlineMaps(s, (p) => {
-    if (p.slotIdx !== slotIdx) return makeInlineClipKey(p.slotIdx, p.trackIdx, p.itemIdx);
+  pruneInlineAfterTrackDelete: (inputIdx, deletedTrackIdx) => set((s) => remapInlineMaps(s, (p) => {
+    if (p.inputIdx !== inputIdx) return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx);
     if (p.trackIdx === deletedTrackIdx) return null;
-    return makeInlineClipKey(p.slotIdx, p.trackIdx > deletedTrackIdx ? p.trackIdx - 1 : p.trackIdx, p.itemIdx);
+    return makeInlineClipKey(p.inputIdx, p.trackIdx > deletedTrackIdx ? p.trackIdx - 1 : p.trackIdx, p.itemIdx);
   })),
-  pruneInlineAfterSlotDelete: (deletedSlotIdx) => set((s) => remapInlineMaps(s, (p) => {
-    if (p.slotIdx === deletedSlotIdx) return null;
-    return makeInlineClipKey(p.slotIdx > deletedSlotIdx ? p.slotIdx - 1 : p.slotIdx, p.trackIdx, p.itemIdx);
+  pruneInlineAfterInputDelete: (deletedInputIdx) => set((s) => remapInlineMaps(s, (p) => {
+    if (p.inputIdx === deletedInputIdx) return null;
+    return makeInlineClipKey(p.inputIdx > deletedInputIdx ? p.inputIdx - 1 : p.inputIdx, p.trackIdx, p.itemIdx);
   })),
-  setHostForFile: (assetPath, hostFullTypeName) => {
-    const key = normalizeAssetPath(assetPath ?? '');
-    if (!key) return;
-    const cleanHost = (hostFullTypeName ?? '').trim();
-    set((s) => {
-      const prev = s.hostByFile[key] ?? '';
-      if (prev === cleanHost) return s;
-      const next = { ...s.hostByFile };
-      if (cleanHost) next[key] = cleanHost;
-      else delete next[key];
-      saveHostByFileToStorage(next);
-      return { hostByFile: next };
-    });
-  },
   setPendingNodeCreate: (pendingNodeCreate) => set({ pendingNodeCreate }),
   resetForDocument: () => set({
     selection: { kind: 'timeline' }, currentTime: 0, playing: false, scrollX: 0, pendingNodeCreate: null,
-    expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
+    globalCollapsed: false, expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
   }),
 }));
-
-/** Resolve the active host schema for the given file path without clearing unmatched persisted IDs. */
-export function resolveActiveHostForFile(
-  hostByFile: Readonly<Record<string, string>>,
-  assetPath: string | null | undefined,
-  hosts: readonly TimelineHostSchema[] | null | undefined,
-): TimelineHostSchema | null {
-  const key = normalizeAssetPath(assetPath ?? '');
-  if (!key || !hosts || hosts.length === 0) return null;
-  const hostFullName = hostByFile[key];
-  if (!hostFullName) return null;
-  return hosts.find((h) => h.fullTypeName === hostFullName) ?? null;
-}
 
 export function updateTimelineDoc(updater: (prev: TimelineData) => TimelineData, recordUndo = true): void {
   const s = useEditorStore.getState();
@@ -451,18 +403,20 @@ export function preserveOrphanDirtyLinkedAnims(candidatePaths: readonly string[]
 
   const ed = useEditorStore.getState();
   const stillReferenced = new Set<string>();
+  const scanTracks = (tracks?: readonly TimelineTrackData[]) => {
+    for (const tr of tracks ?? []) {
+      if (tr.kind !== 'animation') continue;
+      for (const c of tr.clips ?? []) {
+        const k = canonicalDocKey(c.clip ?? '');
+        if (k) stillReferenced.add(k);
+      }
+    }
+  };
   for (const tab of ed.openTabs) {
     if (tab.kind !== 'timeline' || !tab.document) continue;
     const tlDoc = tab.document as TimelineData;
-    for (const slot of tlDoc.slots ?? []) {
-      for (const tr of slot.tracks ?? []) {
-        if (tr.kind !== 'animation') continue;
-        for (const c of tr.clips ?? []) {
-          const k = canonicalDocKey(c.clip ?? '');
-          if (k) stillReferenced.add(k);
-        }
-      }
-    }
+    scanTracks(tlDoc.tracks);
+    for (const input of tlDoc.inputs ?? []) scanTracks(input.tracks);
   }
 
   const promotedNames: string[] = [];
@@ -495,11 +449,10 @@ export function deleteInlineAnimTrack(animPath: string, animTrackIdx: number): b
   }));
   if (!ok) return false;
 
-  // Remap any inline selection referencing the same .anim document across all clip instances.
   if (prevSel.kind === 'inlineAnimTrack' && canonicalDocKey(prevSel.animPath) === targetAnimKey) {
     if (prevSel.animTrackIdx === animTrackIdx) {
       useTimelineStore.getState().setSelection({
-        kind: 'animationClip', slotIdx: prevSel.slotIdx, trackIdx: prevSel.trackIdx, itemIdx: prevSel.itemIdx,
+        kind: 'animationClip', inputIdx: prevSel.inputIdx, trackIdx: prevSel.trackIdx, itemIdx: prevSel.itemIdx,
       });
     } else if (prevSel.animTrackIdx > animTrackIdx) {
       useTimelineStore.getState().setSelection({ ...prevSel, animTrackIdx: prevSel.animTrackIdx - 1 });
@@ -514,12 +467,11 @@ export function deleteInlineAnimTrack(animPath: string, animTrackIdx: number): b
       useTimelineStore.getState().setSelection({ ...prevSel, selectedKeys: nextKeys });
     } else {
       useTimelineStore.getState().setSelection({
-        kind: 'animationClip', slotIdx: prevSel.slotIdx, trackIdx: prevSel.trackIdx, itemIdx: prevSel.itemIdx,
+        kind: 'animationClip', inputIdx: prevSel.inputIdx, trackIdx: prevSel.trackIdx, itemIdx: prevSel.itemIdx,
       });
     }
   }
 
-  // Prune expanded curve entries targeting the deleted property for all clips referencing this .anim.
   if (deletedProp) {
     useTimelineStore.setState((s) => {
       let changed = false;
@@ -543,32 +495,43 @@ export function deleteInlineAnimTrack(animPath: string, animTrackIdx: number): b
   return true;
 }
 
-export function mutateSlot(slotIdx: number, updater: (slot: TimelineSlotData) => TimelineSlotData, recordUndo = true): void {
+export function mutateInput(inputIdx: number, updater: (input: TimelineInputData) => TimelineInputData, recordUndo = true): void {
   updateTimelineDoc((doc) => {
-    const slots = doc.slots ?? [];
-    if (slotIdx < 0 || slotIdx >= slots.length) return doc;
-    const next = slots.slice();
-    next[slotIdx] = updater(slots[slotIdx]);
-    return { ...doc, slots: next };
+    const inputs = doc.inputs ?? [];
+    if (inputIdx < 0 || inputIdx >= inputs.length) return doc;
+    const next = inputs.slice();
+    next[inputIdx] = updater(inputs[inputIdx]);
+    return { ...doc, inputs: next };
   }, recordUndo);
 }
 
 export function mutateTrack<T extends TimelineTrackData = TimelineTrackData>(
-  slotIdx: number, trackIdx: number, updater: (track: T) => T, recordUndo = true,
+  scope: TrackScope, trackIdx: number, updater: (track: T) => T, recordUndo = true,
 ): void {
-  mutateSlot(slotIdx, (slot) => {
-    const tracks = slot.tracks ?? [];
-    if (trackIdx < 0 || trackIdx >= tracks.length) return slot;
+  if (scope === 'global') {
+    updateTimelineDoc((doc) => {
+      const tracks = doc.tracks ?? [];
+      if (trackIdx < 0 || trackIdx >= tracks.length) return doc;
+      const next = tracks.slice();
+      next[trackIdx] = updater(tracks[trackIdx] as T);
+      return { ...doc, tracks: next };
+    }, recordUndo);
+    return;
+  }
+
+  mutateInput(scope, (input) => {
+    const tracks = input.tracks ?? [];
+    if (trackIdx < 0 || trackIdx >= tracks.length) return input;
     const next = tracks.slice();
     next[trackIdx] = updater(tracks[trackIdx] as T);
-    return { ...slot, tracks: next };
+    return { ...input, tracks: next };
   }, recordUndo);
 }
 
 export function mutatePolymorphicNodeIfMatched<T extends TimelineEventNodeData | TimelineWindowNodeData>(
   expectedDocPath: string | null,
   kind: 'event' | 'window',
-  slotIdx: number,
+  scope: TrackScope,
   trackIdx: number,
   itemIdx: number,
   expectedTypeId: string,
@@ -578,13 +541,13 @@ export function mutatePolymorphicNodeIfMatched<T extends TimelineEventNodeData |
   const ed = useEditorStore.getState();
   if (ed.activeKind !== 'timeline' || !ed.document || ed.activeAssetPath !== expectedDocPath) return false;
   const doc = ed.document as TimelineData;
-  const track = doc.slots?.[slotIdx]?.tracks?.[trackIdx];
+  const track = getTrackAtScope(doc, scope, trackIdx);
   if (!track || track.kind !== kind) return false;
   const list = track.kind === 'event' ? (track.events ?? []) : (track.windows ?? []);
   const current = list[itemIdx];
   if (!current || getNodeTypeId(current) !== expectedTypeId) return false;
 
-  mutateTrack(slotIdx, trackIdx, (tr) => {
+  mutateTrack(scope, trackIdx, (tr) => {
     if (kind === 'event' && tr.kind === 'event') {
       const items = (tr.events ?? []).slice();
       const target = items[itemIdx];
@@ -606,30 +569,30 @@ export function mutatePolymorphicNodeIfMatched<T extends TimelineEventNodeData |
 
 export function insertPolymorphicNode(
   kind: 'event' | 'window',
-  slotIdx: number,
+  scope: TrackScope,
   trackIdx: number,
   time: number,
   def: TimelinePolymorphicNodeSchema,
 ): void {
   const ed = useEditorStore.getState();
   const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
-  const track = doc?.slots?.[slotIdx]?.tracks?.[trackIdx];
+  const track = getTrackAtScope(doc, scope, trackIdx);
   if (!track || track.kind !== kind) return;
 
   const setSel = useTimelineStore.getState().setSelection;
   if (kind === 'event' && track.kind === 'event') {
     const itemIdx = (track.events ?? []).length;
-    mutateTrack(slotIdx, trackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), createEventNode(def, time)] } : tr));
-    setSel({ kind: 'event', slotIdx, trackIdx, itemIdx });
+    mutateTrack(scope, trackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), createEventNode(def, time)] } : tr));
+    setSel({ kind: 'event', scope, trackIdx, itemIdx });
   } else if (kind === 'window' && track.kind === 'window') {
     const itemIdx = (track.windows ?? []).length;
-    mutateTrack(slotIdx, trackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), createWindowNode(def, time)] } : tr));
-    setSel({ kind: 'window', slotIdx, trackIdx, itemIdx });
+    mutateTrack(scope, trackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), createWindowNode(def, time)] } : tr));
+    setSel({ kind: 'window', scope, trackIdx, itemIdx });
   }
 }
 
 export function addAnimationClip(
-  slotIdx: number,
+  inputIdx: number,
   trackIdx: number,
   time: number,
   clipPath = '',
@@ -637,36 +600,36 @@ export function addAnimationClip(
   const ed = useEditorStore.getState();
   const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
   if (!doc) return false;
-  const slots = doc.slots ?? [];
-  if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= slots.length) return false;
-  const tracks = slots[slotIdx]?.tracks ?? [];
+  const inputs = doc.inputs ?? [];
+  if (!Number.isInteger(inputIdx) || inputIdx < 0 || inputIdx >= inputs.length) return false;
+  const tracks = inputs[inputIdx]?.tracks ?? [];
   if (!Number.isInteger(trackIdx) || trackIdx < 0 || trackIdx >= tracks.length) return false;
   const track = tracks[trackIdx];
   if (!track || track.kind !== 'animation') return false;
 
   const itemIdx = (track.clips ?? []).length;
-  mutateTrack<TimelineAnimationTrackData>(slotIdx, trackIdx, (tr) => ({
+  mutateTrack<TimelineAnimationTrackData>(inputIdx, trackIdx, (tr) => ({
     ...tr,
     clips: [...(tr.clips ?? []), createAnimationClip(time, 0.5, clipPath)],
   }));
-  useTimelineStore.getState().setSelection({ kind: 'animationClip', slotIdx, trackIdx, itemIdx });
+  useTimelineStore.getState().setSelection({ kind: 'animationClip', inputIdx, trackIdx, itemIdx });
   return true;
 }
 
 export function addItemToTrack(
-  slotIdx: number,
+  scope: TrackScope,
   trackIdx: number,
   track: TimelineTrackData,
   time: number,
   defaultAnimPath = '',
   source: 'sequencer' | 'detail' = 'sequencer',
+  anchor?: { x: number; y: number } | null,
 ): void {
   if (track.kind === 'animation') {
-    addAnimationClip(slotIdx, trackIdx, time, defaultAnimPath);
+    if (scope !== 'global') addAnimationClip(scope, trackIdx, time, defaultAnimPath);
     return;
   }
 
-  // Event / Window tracks require a ready compile-time schema — never emit illegal 'Event'/'Window' placeholders.
   const ed = useEditorStore.getState();
   const snap = ed.timelineSchema.snapshot;
   const kindLabel = track.kind === 'event' ? 'Event' : 'Window';
@@ -675,33 +638,19 @@ export function addItemToTrack(
     return;
   }
 
-  const defs = track.kind === 'event' ? snap.schema.events : snap.schema.windows;
-  if (defs.length === 0) {
-    ed.setStatus(`当前 Schema 中尚未注册任何 ${kindLabel} 类型`);
-    return;
-  }
-
-  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
-  const slotTargetType = doc?.slots?.[slotIdx]?.targetType ?? '';
-  const { compatible } = partitionCompatibleNodes(defs, slotTargetType);
-
-  if (compatible.length === 1) {
-    insertPolymorphicNode(track.kind, slotIdx, trackIdx, time, compatible[0]);
-    return;
-  }
-
   useTimelineStore.getState().setPendingNodeCreate({
     kind: track.kind,
-    slotIdx,
+    scope,
     trackIdx,
     time,
     source,
+    anchor: anchor ?? null,
   });
 }
 
 export function deleteTrackItem(
   kind: 'animationClip' | 'event' | 'window',
-  slotIdx: number,
+  scope: TrackScope,
   trackIdx: number,
   itemIdx: number,
   expectedItem?: unknown,
@@ -709,9 +658,7 @@ export function deleteTrackItem(
   const ed = useEditorStore.getState();
   const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
   if (!doc) return false;
-  const slots = doc.slots ?? [];
-  if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= slots.length) return false;
-  const tracks = slots[slotIdx]?.tracks ?? [];
+  const tracks = getTracksForScope(doc, scope);
   if (!Number.isInteger(trackIdx) || trackIdx < 0 || trackIdx >= tracks.length) return false;
   const track = tracks[trackIdx];
   if (!track) return false;
@@ -728,17 +675,17 @@ export function deleteTrackItem(
     ? ((track.clips?.[itemIdx]?.clip ?? '').trim())
     : '';
 
-  mutateTrack(slotIdx, trackIdx, (tr) => {
+  mutateTrack(scope, trackIdx, (tr) => {
     if (kind === 'animationClip' && tr.kind === 'animation') return { ...tr, clips: (tr.clips ?? []).filter((_, i) => i !== itemIdx) };
     if (kind === 'event' && tr.kind === 'event') return { ...tr, events: (tr.events ?? []).filter((_, i) => i !== itemIdx) };
     if (kind === 'window' && tr.kind === 'window') return { ...tr, windows: (tr.windows ?? []).filter((_, i) => i !== itemIdx) };
     return tr;
   });
-  if (kind === 'animationClip') {
-    useTimelineStore.getState().pruneInlineAfterClipDelete(slotIdx, trackIdx, itemIdx);
+  if (kind === 'animationClip' && scope !== 'global') {
+    useTimelineStore.getState().pruneInlineAfterClipDelete(scope, trackIdx, itemIdx);
     if (removedAnimPath) preserveOrphanDirtyLinkedAnims([removedAnimPath]);
   }
-  useTimelineStore.getState().setSelection({ kind: 'track', slotIdx, trackIdx });
+  useTimelineStore.getState().setSelection({ kind: 'track', scope, trackIdx });
   return true;
 }
 
@@ -754,7 +701,7 @@ export function deleteSelectedItem(): boolean {
     if (animDoc && primaryTrackIdx !== undefined && animDoc.tracks?.[primaryTrackIdx]) {
       useTimelineStore.getState().setSelection({
         kind: 'inlineAnimTrack',
-        slotIdx: sel.slotIdx,
+        inputIdx: sel.inputIdx,
         trackIdx: sel.trackIdx,
         itemIdx: sel.itemIdx,
         animPath: sel.animPath,
@@ -763,50 +710,55 @@ export function deleteSelectedItem(): boolean {
     } else {
       useTimelineStore.getState().setSelection({
         kind: 'animationClip',
-        slotIdx: sel.slotIdx,
+        inputIdx: sel.inputIdx,
         trackIdx: sel.trackIdx,
         itemIdx: sel.itemIdx,
       });
     }
     return true;
   }
-  if (sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
-  return deleteTrackItem(sel.kind, sel.slotIdx, sel.trackIdx, sel.itemIdx);
+  if (sel.kind === 'animationClip') return deleteTrackItem('animationClip', sel.inputIdx, sel.trackIdx, sel.itemIdx);
+  if (sel.kind === 'event' || sel.kind === 'window') return deleteTrackItem(sel.kind, sel.scope, sel.trackIdx, sel.itemIdx);
+  return false;
 }
 
 export function copySelectedItem(): boolean {
   const sel = useTimelineStore.getState().selection;
-  if (sel.kind !== 'animationClip' && sel.kind !== 'event' && sel.kind !== 'window') return false;
   const ed = useEditorStore.getState();
   const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
-  const track = doc?.slots?.[sel.slotIdx]?.tracks?.[sel.trackIdx];
-  if (!track) return false;
+  if (!doc) return false;
 
-  if (sel.kind === 'animationClip' && track.kind === 'animation') {
+  if (sel.kind === 'animationClip') {
+    const track = doc.inputs?.[sel.inputIdx]?.tracks?.[sel.trackIdx];
+    if (!track || track.kind !== 'animation') return false;
     const item = track.clips?.[sel.itemIdx];
     if (!item) return false;
     useTimelineStore.getState().setClipboard({
-      kind: 'animationClip', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      kind: 'animationClip', sourceDocPath: ed.activeAssetPath, sourceInputIdx: sel.inputIdx, sourceTrackRef: track,
       item: cloneJsonValue(item),
     });
     ed.setStatus('已复制动画片段');
     return true;
   }
-  if (sel.kind === 'event' && track.kind === 'event') {
+  if (sel.kind === 'event') {
+    const track = getTrackAtScope(doc, sel.scope, sel.trackIdx);
+    if (!track || track.kind !== 'event') return false;
     const item = track.events?.[sel.itemIdx];
     if (!item) return false;
     useTimelineStore.getState().setClipboard({
-      kind: 'event', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      kind: 'event', sourceDocPath: ed.activeAssetPath, sourceScope: sel.scope, sourceTrackRef: track,
       item: cloneJsonValue(item),
     });
     ed.setStatus('已复制事件节点');
     return true;
   }
-  if (sel.kind === 'window' && track.kind === 'window') {
+  if (sel.kind === 'window') {
+    const track = getTrackAtScope(doc, sel.scope, sel.trackIdx);
+    if (!track || track.kind !== 'window') return false;
     const item = track.windows?.[sel.itemIdx];
     if (!item) return false;
     useTimelineStore.getState().setClipboard({
-      kind: 'window', sourceDocPath: ed.activeAssetPath, sourceSlotIdx: sel.slotIdx, sourceTrackRef: track,
+      kind: 'window', sourceDocPath: ed.activeAssetPath, sourceScope: sel.scope, sourceTrackRef: track,
       item: cloneJsonValue(item),
     });
     ed.setStatus('已复制窗口节点');
@@ -815,9 +767,9 @@ export function copySelectedItem(): boolean {
   return false;
 }
 
-function isTrackCompatibleWithClipboard(track: TimelineTrackData | undefined, entry: TimelineClipboardEntry): boolean {
+function isTrackCompatibleWithClipboard(track: TimelineTrackData | undefined, entry: TimelineClipboardEntry, scope: TrackScope): boolean {
   if (!track) return false;
-  if (entry.kind === 'animationClip') return track.kind === 'animation';
+  if (entry.kind === 'animationClip') return scope !== 'global' && track.kind === 'animation';
   if (entry.kind === 'event') return track.kind === 'event';
   return track.kind === 'window';
 }
@@ -832,51 +784,65 @@ export function pasteClipboardAtPlayhead(): boolean {
 
   const sel = tl.selection;
   if (sel.kind === 'inlineAnimTrack' || sel.kind === 'inlineAnimKeys') return false;
-  let targetSlotIdx = -1;
+
+  let targetScope: TrackScope | null = null;
   let targetTrackIdx = -1;
-  if ('slotIdx' in sel && 'trackIdx' in sel && isTrackCompatibleWithClipboard(doc.slots?.[sel.slotIdx]?.tracks?.[sel.trackIdx], entry)) {
-    targetSlotIdx = sel.slotIdx;
+
+  if ((sel.kind === 'track' || sel.kind === 'event' || sel.kind === 'window')
+    && isTrackCompatibleWithClipboard(getTrackAtScope(doc, sel.scope, sel.trackIdx), entry, sel.scope)) {
+    targetScope = sel.scope;
+    targetTrackIdx = sel.trackIdx;
+  } else if (sel.kind === 'animationClip'
+    && isTrackCompatibleWithClipboard(getTrackAtScope(doc, sel.inputIdx, sel.trackIdx), entry, sel.inputIdx)) {
+    targetScope = sel.inputIdx;
     targetTrackIdx = sel.trackIdx;
   } else if (entry.sourceDocPath === ed.activeAssetPath) {
-    // Only fall back to the source track when the exact copied track object still lives in the same slot.
-    const sourceTracks = doc.slots?.[entry.sourceSlotIdx]?.tracks;
-    const matchedIdx = sourceTracks ? sourceTracks.indexOf(entry.sourceTrackRef) : -1;
-    if (matchedIdx >= 0 && isTrackCompatibleWithClipboard(sourceTracks?.[matchedIdx], entry)) {
-      targetSlotIdx = entry.sourceSlotIdx;
+    const srcScope: TrackScope = entry.kind === 'animationClip' ? entry.sourceInputIdx : entry.sourceScope;
+    const sourceTracks = getTracksForScope(doc, srcScope);
+    const matchedIdx = sourceTracks.indexOf(entry.sourceTrackRef);
+    if (matchedIdx >= 0 && isTrackCompatibleWithClipboard(sourceTracks[matchedIdx], entry, srcScope)) {
+      targetScope = srcScope;
       targetTrackIdx = matchedIdx;
     }
   }
 
-  if (targetSlotIdx < 0 || targetTrackIdx < 0) {
+  if (targetScope === null || targetTrackIdx < 0) {
     ed.setStatus('请先选中目标轨道再粘贴');
     return false;
   }
 
-  const slot = doc.slots?.[targetSlotIdx];
-  const track = slot?.tracks?.[targetTrackIdx];
-  if (!slot || !track) return false;
+  const track = getTrackAtScope(doc, targetScope, targetTrackIdx);
+  if (!track) return false;
 
   const rawT = Math.max(0, tl.currentTime);
   const pasteTime = tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
 
-  if (entry.kind === 'animationClip' && track.kind === 'animation') {
+  const expandTargetScope = () => {
+    if (targetScope === 'global') tl.setGlobalCollapsed(false);
+    else {
+      const inp = doc.inputs?.[targetScope];
+      if (inp) tl.setInputCollapsed(inp.id, false);
+    }
+  };
+
+  if (entry.kind === 'animationClip' && track.kind === 'animation' && targetScope !== 'global') {
     const itemIdx = (track.clips ?? []).length;
     const cloned: TimelineAnimationClipData = { ...cloneJsonValue(entry.item), start: pasteTime };
-    mutateTrack<TimelineAnimationTrackData>(targetSlotIdx, targetTrackIdx, (tr) => ({
+    mutateTrack<TimelineAnimationTrackData>(targetScope, targetTrackIdx, (tr) => ({
       ...tr,
       clips: [...(tr.clips ?? []), cloned],
     }));
-    tl.setSlotCollapsed(slot.slotId, false);
-    tl.setSelection({ kind: 'animationClip', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    expandTargetScope();
+    tl.setSelection({ kind: 'animationClip', inputIdx: targetScope, trackIdx: targetTrackIdx, itemIdx });
     return true;
   }
 
   if (entry.kind === 'event' && track.kind === 'event') {
     const itemIdx = (track.events ?? []).length;
     const cloned: TimelineEventNodeData = { ...cloneJsonValue(entry.item), t: pasteTime };
-    mutateTrack(targetSlotIdx, targetTrackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), cloned] } : tr));
-    tl.setSlotCollapsed(slot.slotId, false);
-    tl.setSelection({ kind: 'event', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    mutateTrack(targetScope, targetTrackIdx, (tr) => (tr.kind === 'event' ? { ...tr, events: [...(tr.events ?? []), cloned] } : tr));
+    expandTargetScope();
+    tl.setSelection({ kind: 'event', scope: targetScope, trackIdx: targetTrackIdx, itemIdx });
     return true;
   }
 
@@ -886,9 +852,9 @@ export function pasteClipboardAtPlayhead(): boolean {
     const rawEnd = Number.isFinite(entry.item.end) ? entry.item.end : rawStart;
     const dur = Math.max(0, roundTime(rawEnd - rawStart));
     const cloned: TimelineWindowNodeData = { ...cloneJsonValue(entry.item), start: pasteTime, end: roundTime(pasteTime + dur) };
-    mutateTrack(targetSlotIdx, targetTrackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), cloned] } : tr));
-    tl.setSlotCollapsed(slot.slotId, false);
-    tl.setSelection({ kind: 'window', slotIdx: targetSlotIdx, trackIdx: targetTrackIdx, itemIdx });
+    mutateTrack(targetScope, targetTrackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), cloned] } : tr));
+    expandTargetScope();
+    tl.setSelection({ kind: 'window', scope: targetScope, trackIdx: targetTrackIdx, itemIdx });
     return true;
   }
 

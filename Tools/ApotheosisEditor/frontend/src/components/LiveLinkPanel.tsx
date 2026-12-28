@@ -5,6 +5,7 @@ import {
 } from '@mantine/core';
 import { AlertCircle, Info, Plug, RefreshCw, RotateCcw, Search, Square, Unplug, X } from 'lucide-react';
 import { liveLinkApi } from '../api/rpcClient';
+import { getCompatibleLiveTargetsForInput, resolveInputLiveTargetId } from '../modules/timeline/useTimelineLiveLink';
 import { useEditorStore } from '../store/editorStore';
 import { COMPOSITE_ARM_STRETCH_VALUES, type TimelineData } from '../types/assets';
 import type { LiveLinkPropertySchema } from '../types/livelink';
@@ -239,7 +240,9 @@ export function LiveLinkPanel() {
   const disconnectLiveLink = useEditorStore((s) => s.disconnectLiveLink);
   const refreshLiveLink = useEditorStore((s) => s.refreshLiveLink);
   const setLiveLinkOptions = useEditorStore((s) => s.setLiveLinkOptions);
-  const setTimelineSlotMapping = useEditorStore((s) => s.setTimelineSlotMapping);
+  const setTimelineInputMapping = useEditorStore((s) => s.setTimelineInputMapping);
+  const timelineSchemaSnap = useEditorStore((s) => s.timelineSchema.snapshot);
+  const editorSchema = timelineSchemaSnap?.status === 'ready' ? timelineSchemaSnap.schema : null;
   const queueWriteProps = useEditorStore((s) => s.queueWriteProps);
   const stopLivePreview = useEditorStore((s) => s.stopLivePreview);
 
@@ -302,7 +305,7 @@ export function LiveLinkPanel() {
     [liveLink.targets],
   );
 
-  const timelineSlots = activeKind === 'timeline' && document ? (document as TimelineData).slots ?? [] : [];
+  const timelineInputs = activeKind === 'timeline' && document ? (document as TimelineData).inputs ?? [] : [];
   const connColor = isConnected ? 'teal' : liveLink.connectionState === 'error' ? 'red' : isConnecting ? 'indigo' : 'gray';
   const connLabel = isConnected ? '已连接' : isConnecting ? '连接中...' : liveLink.connectionState === 'error' ? '连接错误' : '未连接';
 
@@ -384,28 +387,37 @@ export function LiveLinkPanel() {
             </Group>
 
             <Switch
-              label=".timeline 槽位同步"
+              label=".timeline 输入同步"
               checked={liveLink.syncTimelineEnabled}
               onChange={(e) => setLiveLinkOptions({ syncTimelineEnabled: e.currentTarget.checked })}
             />
 
-            {timelineSlots.length > 0 && (
+            {timelineInputs.length > 0 && (
               <Stack gap={4} pl={8} miw={0}>
-                {timelineSlots.map((slot) => (
-                  <Group key={slot.slotId} gap={6} wrap="nowrap" miw={0}>
-                    <Text size="xs" ff="monospace" c="dimmed" w={84} truncate title={slot.slotId}>{slot.slotId}</Text>
-                    <Select
-                      style={{ flex: 1, minWidth: 0 }}
-                      allowDeselect={false}
-                      data={[
-                        { value: '', label: `自动 (${slot.slotId})` },
-                        ...liveLink.targets.map((t) => ({ value: t.id, label: `${t.displayName} (${t.id})` })),
-                      ]}
-                      value={liveLink.timelineSlotMappings[slot.slotId] ?? ''}
-                      onChange={(val) => setTimelineSlotMapping(slot.slotId, val ?? '')}
-                    />
-                  </Group>
-                ))}
+                {timelineInputs.map((input, idx) => {
+                  const compatible = getCompatibleLiveTargetsForInput(input, liveLink.targets, editorSchema);
+                  const autoResolved = resolveInputLiveTargetId(input, {}, liveLink.targets, editorSchema);
+                  const explicitVal = liveLink.timelineInputMappings[input.id] ?? '';
+                  const opts = [
+                    { value: '', label: autoResolved ? `自动 → ${autoResolved}` : `自动 (${input.id})` },
+                    ...compatible.map((t) => ({ value: t.id, label: `${t.displayName} (${t.id})` })),
+                  ];
+                  if (explicitVal && !opts.some((o) => o.value === explicitVal)) {
+                    opts.push({ value: explicitVal, label: `${explicitVal} (不可用)` });
+                  }
+                  return (
+                    <Group key={`${input.id}-${idx}`} gap={6} wrap="nowrap" miw={0}>
+                      <Text size="xs" ff="monospace" c="dimmed" w={84} truncate title={`${input.id} (${input.type})`}>{input.id || '<empty>'}</Text>
+                      <Select
+                        style={{ flex: 1, minWidth: 0 }}
+                        allowDeselect={false}
+                        data={opts}
+                        value={explicitVal}
+                        onChange={(val) => setTimelineInputMapping(input.id, val ?? '')}
+                      />
+                    </Group>
+                  );
+                })}
               </Stack>
             )}
 

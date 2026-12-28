@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Menu, Tooltip } from '@mantine/core';
 import { X } from 'lucide-react';
-import { useEditorStore } from '../store/editorStore';
+import { tabHasUnsavedChanges, useEditorStore } from '../store/editorStore';
 import { AssetKindIcon } from './AssetKindIcon';
 
 function basenameOf(path: string): string {
@@ -11,6 +11,7 @@ function basenameOf(path: string): string {
 
 export function DocumentTabBar() {
   const openTabs = useEditorStore((s) => s.openTabs);
+  const linkedDocs = useEditorStore((s) => s.linkedDocs);
   const activeAssetPath = useEditorStore((s) => s.activeAssetPath);
   const switchTab = useEditorStore((s) => s.switchTab);
   const closeTab = useEditorStore((s) => s.closeTab);
@@ -42,6 +43,7 @@ export function DocumentTabBar() {
         <div ref={listRef} className="doc-tabbar-scroll" onWheel={onWheel}>
           {openTabs.map((tab) => {
             const isActive = tab.path === activeAssetPath;
+            const isDirty = tabHasUnsavedChanges({ openTabs, linkedDocs }, tab);
             const fileName = basenameOf(tab.path);
             return (
               <Tooltip key={tab.path} label={tab.path} openDelay={450}>
@@ -49,7 +51,7 @@ export function DocumentTabBar() {
                   ref={isActive ? activeTabRef : undefined}
                   role="tab"
                   aria-selected={isActive}
-                  className={`doc-tab${isActive ? ' active' : ''}${tab.dirty ? ' dirty' : ''}`}
+                  className={`doc-tab${isActive ? ' active' : ''}${isDirty ? ' dirty' : ''}`}
                   onClick={() => switchTab(tab.path)}
                   onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
                   onAuxClick={(e) => {
@@ -66,7 +68,7 @@ export function DocumentTabBar() {
                 >
                   <AssetKindIcon kind={tab.kind} size={14} />
                   <span className="doc-tab-name">{fileName}</span>
-                  {tab.dirty && <span className="doc-tab-dirty" title="有未保存更改" />}
+                  {isDirty && <span className="doc-tab-dirty" title="有未保存更改" />}
                   <button
                     type="button"
                     className="doc-tab-close"

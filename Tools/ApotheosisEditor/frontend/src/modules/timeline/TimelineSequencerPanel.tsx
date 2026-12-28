@@ -1,16 +1,16 @@
 import type React from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Popover, Portal, ScrollArea, Select, Stack, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Portal, Select, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
-  AlertTriangle, Box, Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Eye, EyeOff, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
-  Save, Search, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
+  AlertTriangle, Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Eye, EyeOff, Globe, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
+  Save, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { canonicalDocKey, useEditorStore, type SharedDocumentEntry } from '../../store/editorStore';
 import type {
   AnimationClipData, AnimationTrackData, BlendEnvelopeData, KnownValueType, TimelineAnimationClipData,
-  TimelineAnimationTrackData, TimelineData, TimelineEventNodeData, TimelinePolymorphicNodeSchema,
+  TimelineAnimationTrackData, TimelineData, TimelineEventNodeData, TimelineInputSchema,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import { AnimationAddTrackModal, type TrackAddRequest } from '../animation/AnimationAddTrackModal';
@@ -21,24 +21,25 @@ import {
 import {
   InlineCurveCanvas, InlineCurveHeader, type CurveTimeTransform, type CurveYRange,
 } from '../animation/AnimationInlineCurveDrawer';
+import { TimelineAddInputModal } from './TimelineAddInputModal';
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import {
   addAnimationClip, addItemToTrack, copySelectedItem, deleteInlineAnimTrack, deleteSelectedItem, deleteTrackItem,
-  insertPolymorphicNode, MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateInlineAnimDoc, mutateSlot, mutateTrack,
-  pasteClipboardAtPlayhead, preserveOrphanDirtyLinkedAnims, resolveActiveHostForFile, TIMELINE_FPS, TIMELINE_FRAME_SEC,
+  MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_ZOOM_PX, mutateInlineAnimDoc, mutateInput, mutateTrack,
+  pasteClipboardAtPlayhead, preserveOrphanDirtyLinkedAnims, TIMELINE_FPS, TIMELINE_FRAME_SEC,
   updateTimelineDoc, useTimelineStore,
 } from './timelineStore';
 import {
-  basenameOf, buildHostInheritanceTree, buildTargetCategoryTree, clampTime, collectAnimNodes, computeTimelineDuration,
-  createInlineClipTimeTransform, createSlot, createTrack, ensureEnvelope, filterHostInheritanceTree, flattenTargetCategoryTree,
-  getSlotHostBindingStatus, groupNodesByCategory, isDisplayTimeInsideClip, makeInlineClipKey, makeInlineCurveKey,
-  normalizeWrapMode, partitionCompatibleNodes, PLAYBACK_SPEEDS, resolveInlineClipDuration, resolveSlotSchema,
-  roundTime, snapTime, toCanonicalAssetPath, TRACK_META, type FlattenedTargetCategoryGroup, type TimelineHostTreeNode,
-  type TrackKind,
+  basenameOf, clampTime, collectAnimNodes, computeTimelineDuration,
+  createInlineClipTimeTransform, createInput, createTrack, ensureEnvelope, findInputSchema,
+  getInputValidationIssue, getTrackAtScope, getTrackTargetIssue, isDisplayTimeInsideClip,
+  makeInlineClipKey, makeInlineCurveKey, normalizeWrapMode,
+  PLAYBACK_SPEEDS, resolveInlineClipDuration, roundTime, snapTime, toCanonicalAssetPath,
+  TRACK_META, type TrackKind, type TrackScope,
 } from './timelineTypes';
-import { useTimelineLiveLink } from './useTimelineLiveLink';
+import { resolveInputLiveTargetId, useTimelineLiveLink } from './useTimelineLiveLink';
 
-const HEADER_W = 240;
+const HEADER_W = 264;
 const RULER_H = 32;
 const ROW_H = 32;
 const INLINE_HEADER_H = 28;
@@ -50,8 +51,15 @@ function initialInlineAnimTrackValue(property: string, type: KnownValueType): un
   return animDefaultValueForType(type);
 }
 
+function formatShortInputType(typeId: string): string {
+  const trimmed = (typeId ?? '').trim();
+  if (!trimmed) return '?';
+  const stripped = trimmed.replace(/TimelineInput$/, '');
+  return stripped || trimmed;
+}
+
 interface ExpandedInlineClipInfo {
-  slotIdx: number;
+  inputIdx: number;
   trackIdx: number;
   itemIdx: number;
   clipKey: string;
@@ -147,8 +155,8 @@ type DragMode = 'move' | 'resize-left' | 'resize-right';
 type LaneItemRef = TimelineAnimationClipData | TimelineWindowNodeData | TimelineEventNodeData;
 
 type LaneContextTarget =
-  | { kind: 'item'; itemKind: DragItemKind; slotIdx: number; trackIdx: number; itemIdx: number; itemRef: LaneItemRef }
-  | { kind: 'track'; slotIdx: number; trackIdx: number; clickTime: number };
+  | { kind: 'item'; itemKind: DragItemKind; scope: TrackScope; trackIdx: number; itemIdx: number; itemRef: LaneItemRef }
+  | { kind: 'track'; scope: TrackScope; trackIdx: number; clickTime: number };
 
 interface LaneContextMenuState {
   x: number;
@@ -158,11 +166,10 @@ interface LaneContextMenuState {
 
 const RIGHT_DRAG_THRESHOLD_PX = 4;
 const CTX_MENU_LIST_MAX_HEIGHT = 'min(60vh, 360px)';
-const ANIMATION_RUNTIME_FULL_TYPE = 'Apotheosis.Runtime.Animation.AnimationRuntime';
 
 interface DragPreview {
   kind: DragItemKind;
-  slotIdx: number;
+  scope: TrackScope;
   trackIdx: number;
   itemIdx: number;
   start: number;
@@ -199,7 +206,6 @@ export function TimelineSequencerPanel() {
   const linkedDocs = useEditorStore((s) => s.linkedDocs);
   const assetTree = useEditorStore((s) => s.assetTree);
   const liveLink = useEditorStore((s) => s.liveLink);
-  const cachedSchemas = useEditorStore((s) => s.cachedSchemas);
   const timelineSchema = useEditorStore((s) => s.timelineSchema);
   const refreshTimelineSchema = useEditorStore((s) => s.refreshTimelineSchema);
   const tl = useTimelineStore();
@@ -216,78 +222,52 @@ export function TimelineSequencerPanel() {
   const [dragPreview, setDragPreview] = useState<DragPreview | null>(null);
   const [snapGuide, setSnapGuide] = useState<number | null>(null);
 
-  // Integrated slot & track management state
-  const [renamingSlot, setRenamingSlot] = useState<{ idx: number; value: string } | null>(null);
-  const [renamingTrack, setRenamingTrack] = useState<{ slotIdx: number; trackIdx: number; value: string } | null>(null);
+  const [renamingInput, setRenamingInput] = useState<{ idx: number; value: string } | null>(null);
+  const renamingInputRef = useRef(renamingInput);
+  renamingInputRef.current = renamingInput;
+  const inputRenameDoneRef = useRef(false);
+  const [renamingTrack, setRenamingTrack] = useState<{ scope: TrackScope; trackIdx: number; value: string } | null>(null);
   const renamingTrackRef = useRef(renamingTrack);
   renamingTrackRef.current = renamingTrack;
   const trackRenameDoneRef = useRef(false);
-  const [addMenuSlotIdx, setAddMenuSlotIdx] = useState<number | null>(null);
-  const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
-  const hostPopoverOpenRef = useRef(false);
-  hostPopoverOpenRef.current = hostPopoverOpen;
-  const [hostQuery, setHostQuery] = useState('');
-  const [collapsedHosts, setCollapsedHosts] = useState<Record<string, boolean>>({});
+  const [addMenuScope, setAddMenuScope] = useState<TrackScope | null>(null);
+  const [addInputPopup, setAddInputPopup] = useState<{ anchor: { x: number; y: number } | null } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<LaneContextMenuState | null>(null);
   const ctxMenuRef = useRef(ctxMenu);
   ctxMenuRef.current = ctxMenu;
-  const [inlineAddTrackTarget, setInlineAddTrackTarget] = useState<{ slotIdx: number; trackIdx: number; itemIdx: number; animPath: string } | null>(null);
+  const [inlineAddTrackTarget, setInlineAddTrackTarget] = useState<{ inputIdx: number; trackIdx: number; itemIdx: number; animPath: string } | null>(null);
   const [inlineCustomYRanges, setInlineCustomYRanges] = useState<Record<string, CurveYRange | null>>({});
   const [draggingInlineKey, setDraggingInlineKey] = useState(false);
 
   const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
   const hasDoc = doc !== null;
-  const slots = doc?.slots ?? [];
+  const globalTracks = doc?.tracks ?? [];
+  const inputs = doc?.inputs ?? [];
   const animNodes = useMemo(() => collectAnimNodes(assetTree), [assetTree]);
   const firstAnimPath = animNodes[0]?.path ?? '';
   const isLive = liveLink.connectionState === 'connected';
   const schemaSnap = timelineSchema.snapshot;
   const editorSchema = schemaSnap?.status === 'ready' ? schemaSnap.schema : null;
-  const allHosts = editorSchema?.hosts ?? [];
-  const standardTargets = editorSchema?.targets ?? [];
-  const activeHost = useMemo(
-    () => resolveActiveHostForFile(tl.hostByFile, activeAssetPath, editorSchema?.hosts),
-    [tl.hostByFile, activeAssetPath, editorSchema?.hosts],
+  const liveTargetsByInputIdx = useMemo(
+    () => inputs.map((inp) => (isLive ? resolveInputLiveTargetId(inp, liveLink.timelineInputMappings, liveLink.targets, editorSchema) : null)),
+    [inputs, isLive, liveLink.timelineInputMappings, liveLink.targets, editorSchema],
   );
-  const hostTargetTypes = useMemo(
-    () => new Set((activeHost?.slots ?? []).map((s) => s.targetType)),
-    [activeHost],
-  );
-  const allTargetGroups = useMemo(
-    () => flattenTargetCategoryTree(buildTargetCategoryTree(standardTargets)),
-    [standardTargets],
-  );
-  const { boundTargetGroups, unboundTargetGroups, unboundTargetCount } = useMemo(() => {
-    if (!activeHost) {
-      return { boundTargetGroups: allTargetGroups, unboundTargetGroups: [] as FlattenedTargetCategoryGroup[], unboundTargetCount: 0 };
-    }
-    const bound = standardTargets.filter((t) => hostTargetTypes.has(t.key));
-    const unbound = standardTargets.filter((t) => !hostTargetTypes.has(t.key));
-    return {
-      boundTargetGroups: flattenTargetCategoryTree(buildTargetCategoryTree(bound)),
-      unboundTargetGroups: flattenTargetCategoryTree(buildTargetCategoryTree(unbound)),
-      unboundTargetCount: unbound.length,
-    };
-  }, [activeHost, allTargetGroups, standardTargets, hostTargetTypes]);
-  const hostTree = useMemo(() => buildHostInheritanceTree(allHosts), [allHosts]);
-  const filteredHostTree = useMemo(() => filterHostInheritanceTree(hostTree, hostQuery), [hostTree, hostQuery]);
-  const slotSchemas = useMemo(
-    () => slots.map((s) => resolveSlotSchema(s, liveLink, editorSchema, cachedSchemas)),
-    [slots, liveLink, editorSchema, cachedSchemas],
-  );
+
   const animRefCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const s of slots) {
-      for (const tr of s.tracks ?? []) {
+    const scan = (tracks?: readonly TimelineTrackData[]) => {
+      for (const tr of tracks ?? []) {
         if (tr.kind !== 'animation') continue;
         for (const c of tr.clips ?? []) {
           const k = canonicalDocKey(c.clip ?? '');
           if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
         }
       }
-    }
+    };
+    scan(globalTracks);
+    for (const inp of inputs) scan(inp.tracks);
     return counts;
-  }, [slots]);
+  }, [globalTracks, inputs]);
 
   const resolveSharedAnimEntry = useCallback((animPath: string): SharedDocumentEntry | null => {
     const key = canonicalDocKey(animPath);
@@ -298,22 +278,23 @@ export function TimelineSequencerPanel() {
   }, [openTabs, linkedDocs]);
 
   useEffect(() => {
+    activeDragCleanupRef.current?.();
+    activeDragCleanupRef.current = null;
     useTimelineStore.getState().resetForDocument();
     setDraftDuration(null);
     setDragPreview(null);
     setSnapGuide(null);
-    setRenamingSlot(null);
+    setRenamingInput(null);
     setRenamingTrack(null);
-    setAddMenuSlotIdx(null);
-    setHostPopoverOpen(false);
-    setHostQuery('');
+    setAddMenuScope(null);
+    setAddInputPopup(null);
     setCtxMenu(null);
     setInlineAddTrackTarget(null);
     setInlineCustomYRanges({});
     setDraggingInlineKey(false);
   }, [activeAssetPath]);
 
-  // Keep expanded inline clips synced with shared document store; auto-collapse if clip/path disappears.
+  // Keep expanded inline clips synced with shared document store; react to deletions/renames so deleted files never stick on loading.
   useEffect(() => {
     if (!doc) return;
     const expandedKeys = Object.keys(tl.expandedInlineClips);
@@ -321,11 +302,11 @@ export function TimelineSequencerPanel() {
     const ed = useEditorStore.getState();
     for (const ck of expandedKeys) {
       const parts = ck.split(':');
-      const sIdx = Number(parts[0]);
+      const iIdx = Number(parts[0]);
       const tIdx = Number(parts[1]);
-      const iIdx = Number(parts[2]);
-      const tr = doc.slots?.[sIdx]?.tracks?.[tIdx];
-      const clip = tr?.kind === 'animation' ? tr.clips?.[iIdx] : undefined;
+      const cIdx = Number(parts[2]);
+      const tr = doc.inputs?.[iIdx]?.tracks?.[tIdx];
+      const clip = tr?.kind === 'animation' ? tr.clips?.[cIdx] : undefined;
       const animPath = clip ? toCanonicalAssetPath(clip.clip ?? '') : '';
       if (!clip || !animPath) {
         useTimelineStore.getState().collapseInlineClip(ck);
@@ -336,7 +317,7 @@ export function TimelineSequencerPanel() {
         void ed.ensureDocumentLoaded(animPath);
       }
     }
-  }, [doc, tl.expandedInlineClips]);
+  }, [doc, tl.expandedInlineClips, linkedDocs, openTabs]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -347,7 +328,6 @@ export function TimelineSequencerPanel() {
     };
   }, []);
 
-  // Auto-close context menu whenever timeline document mutates (Undo/Redo, slot/track/item edits)
   useEffect(() => {
     setCtxMenu(null);
   }, [doc]);
@@ -361,7 +341,6 @@ export function TimelineSequencerPanel() {
     return () => window.removeEventListener('keydown', onEsc);
   }, [ctxMenu]);
 
-  // Track ruler & lanes viewport widths for tick rendering and Fit View
   useEffect(() => {
     const el = rulerHostRef.current;
     if (!el) return;
@@ -384,10 +363,14 @@ export function TimelineSequencerPanel() {
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [hasDoc, slots.length]);
+  }, [hasDoc]);
 
-  const totalDuration = useMemo(() => (doc ? Math.max(doc.duration || 0, computeTimelineDuration(doc)) : 1), [doc]);
-  const explicitDuration = doc && doc.duration > 0 ? doc.duration : totalDuration;
+  const totalDuration = useMemo(() => {
+    if (!doc) return 1;
+    const docDur = typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration > 0 ? doc.duration : 0;
+    return Math.max(docDur, computeTimelineDuration(doc, tl.animDurations));
+  }, [doc, tl.animDurations]);
+  const explicitDuration = doc && typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration > 0 ? doc.duration : totalDuration;
   const effectiveDuration = draftDuration ?? explicitDuration;
 
   const fitTimelineView = useCallback(() => {
@@ -400,7 +383,6 @@ export function TimelineSequencerPanel() {
   const fitRef = useRef(fitTimelineView);
   fitRef.current = fitTimelineView;
 
-  // Non-passive wheel listeners: wheel zooms around cursor X, Shift+wheel / deltaX pans horizontally
   useEffect(() => {
     const onTimeWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -435,9 +417,8 @@ export function TimelineSequencerPanel() {
       rulerEl?.removeEventListener('wheel', onTimeWheel);
       lanesEl?.removeEventListener('wheel', onTimeWheel);
     };
-  }, [hasDoc, slots.length]);
+  }, [hasDoc]);
 
-  // 60fps playback ticker
   useEffect(() => {
     if (!tl.playing || !doc) return;
     let raf = 0;
@@ -448,7 +429,8 @@ export function TimelineSequencerPanel() {
       const st = useTimelineStore.getState();
       const curDoc = useEditorStore.getState().document as TimelineData | null;
       if (!curDoc || !st.playing) return;
-      const totalDur = Math.max(TIMELINE_FRAME_SEC, curDoc.duration > 0 ? curDoc.duration : computeTimelineDuration(curDoc));
+      const curDur = typeof curDoc.duration === 'number' && Number.isFinite(curDoc.duration) && curDoc.duration > 0 ? curDoc.duration : 0;
+      const totalDur = Math.max(TIMELINE_FRAME_SEC, curDur || computeTimelineDuration(curDoc, st.animDurations));
       let next = st.currentTime + dt * st.speed;
       if (next >= totalDur) {
         if (normalizeWrapMode(curDoc.wrap) === 'Loop') next %= totalDur;
@@ -461,7 +443,6 @@ export function TimelineSequencerPanel() {
     return () => cancelAnimationFrame(raf);
   }, [tl.playing, doc]);
 
-  // Keyboard shortcuts aligned with AnimationTimelinePanel
   useEffect(() => {
     if (!doc) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -474,10 +455,9 @@ export function TimelineSequencerPanel() {
         }
         return;
       }
-      if (renamingTrackRef.current) return;
+      if (renamingTrackRef.current || renamingInputRef.current) return;
       if (
-        hostPopoverOpenRef.current
-        || useTimelineStore.getState().pendingNodeCreate !== null
+        useTimelineStore.getState().pendingNodeCreate !== null
         || Boolean(window.document.querySelector('[role="dialog"][aria-modal="true"]'))
       ) {
         return;
@@ -568,7 +548,7 @@ export function TimelineSequencerPanel() {
       },
     );
     activeDragCleanupRef.current = cleanup;
-  }, []);
+  }, [blurActiveEditable]);
 
   const startRightPanOrContextMenu = useCallback((e: React.PointerEvent, target: LaneContextTarget | null) => {
     blurActiveEditable(e.target);
@@ -614,9 +594,15 @@ export function TimelineSequencerPanel() {
         const dragged = panning || Math.hypot(ev.clientX - startX, ev.clientY - startY) > RIGHT_DRAG_THRESHOLD_PX;
         if (!dragged && ev.type === 'pointerup' && target && isMountedRef.current) {
           if (target.kind === 'item') {
-            useTimelineStore.getState().setSelection({
-              kind: target.itemKind, slotIdx: target.slotIdx, trackIdx: target.trackIdx, itemIdx: target.itemIdx,
-            });
+            if (target.itemKind === 'animationClip' && target.scope !== 'global') {
+              useTimelineStore.getState().setSelection({
+                kind: 'animationClip', inputIdx: target.scope, trackIdx: target.trackIdx, itemIdx: target.itemIdx,
+              });
+            } else if (target.itemKind === 'event' || target.itemKind === 'window') {
+              useTimelineStore.getState().setSelection({
+                kind: target.itemKind, scope: target.scope, trackIdx: target.trackIdx, itemIdx: target.itemIdx,
+              });
+            }
           }
           const x = Math.max(8, Math.min(window.innerWidth - 8, ev.clientX));
           const y = Math.max(8, Math.min(window.innerHeight - 8, ev.clientY));
@@ -625,47 +611,49 @@ export function TimelineSequencerPanel() {
       },
     );
     activeDragCleanupRef.current = cleanup;
-  }, []);
+  }, [blurActiveEditable]);
 
-  // Collect snap candidate edges across the timeline, excluding the active dragged item
-  const collectSnapTargets = useCallback((exclude?: { kind: DragItemKind; slotIdx: number; trackIdx: number; itemIdx: number }): number[] => {
+  const collectSnapTargets = useCallback((exclude?: { kind: DragItemKind; scope: TrackScope; trackIdx: number; itemIdx: number }): number[] => {
     const targets: number[] = [0, explicitDuration, useTimelineStore.getState().currentTime];
     const curDoc = useEditorStore.getState().document as TimelineData | null;
     const animDurs = useTimelineStore.getState().animDurations;
     if (!curDoc) return targets;
 
-    (curDoc.slots ?? []).forEach((slot, sIdx) => {
-      (slot.tracks ?? []).forEach((tr, tIdx) => {
+    const scanTracks = (scope: TrackScope, tracks?: readonly TimelineTrackData[]) => {
+      (tracks ?? []).forEach((tr, tIdx) => {
         if (tr.kind === 'animation') {
           (tr.clips ?? []).forEach((c, iIdx) => {
-            if (exclude?.kind === 'animationClip' && exclude.slotIdx === sIdx && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
+            if (exclude?.kind === 'animationClip' && exclude.scope === scope && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
             const s = Math.max(0, c.start || 0);
             const dur = Math.max(0.05, c.duration > 0 ? c.duration : (animDurs[toCanonicalAssetPath(c.clip)] ?? 0.5));
             targets.push(s, roundTime(s + dur));
           });
         } else if (tr.kind === 'window') {
           (tr.windows ?? []).forEach((w, iIdx) => {
-            if (exclude?.kind === 'window' && exclude.slotIdx === sIdx && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
+            if (exclude?.kind === 'window' && exclude.scope === scope && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
             const s = Math.max(0, w.start || 0);
             targets.push(s, Math.max(s + 0.02, w.end || s + 0.02));
           });
         } else {
           (tr.events ?? []).forEach((ev, iIdx) => {
-            if (exclude?.kind === 'event' && exclude.slotIdx === sIdx && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
+            if (exclude?.kind === 'event' && exclude.scope === scope && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
             targets.push(Math.max(0, ev.t || 0));
           });
         }
       });
-    });
+    };
+
+    scanTracks('global', curDoc.tracks);
+    (curDoc.inputs ?? []).forEach((inp, idx) => scanTracks(idx, inp.tracks));
     return targets;
   }, [explicitDuration]);
 
   const commitItemBounds = useCallback((
-    kind: DragItemKind, slotIdx: number, trackIdx: number, itemIdx: number, rawStart: number, rawEnd: number, isResize: boolean,
+    kind: DragItemKind, scope: TrackScope, trackIdx: number, itemIdx: number, rawStart: number, rawEnd: number, isResize: boolean,
   ) => {
     const nextStart = clampTime(rawStart, 0);
     if (kind === 'event') {
-      mutateTrack(slotIdx, trackIdx, (tr) => {
+      mutateTrack(scope, trackIdx, (tr) => {
         if (tr.kind !== 'event' || !tr.events?.[itemIdx]) return tr;
         if (Math.abs(nextStart - (tr.events[itemIdx].t || 0)) < 1e-4) return tr;
         const events = tr.events.slice();
@@ -676,7 +664,7 @@ export function TimelineSequencerPanel() {
     }
 
     if (kind === 'animationClip') {
-      mutateTrack<TimelineAnimationTrackData>(slotIdx, trackIdx, (tr) => {
+      mutateTrack<TimelineAnimationTrackData>(scope, trackIdx, (tr) => {
         const clips = (tr.clips ?? []).slice();
         const c = clips[itemIdx];
         if (!c) return tr;
@@ -689,7 +677,7 @@ export function TimelineSequencerPanel() {
     }
 
     const nextEnd = clampTime(Math.max(nextStart + 0.02, rawEnd), nextStart + 0.02);
-    mutateTrack(slotIdx, trackIdx, (tr) => {
+    mutateTrack(scope, trackIdx, (tr) => {
       if (tr.kind !== 'window' || !tr.windows?.[itemIdx]) return tr;
       const w = tr.windows[itemIdx];
       if (Math.abs(nextStart - (w.start || 0)) < 1e-4 && Math.abs(nextEnd - (w.end || 0)) < 1e-4) return tr;
@@ -701,19 +689,24 @@ export function TimelineSequencerPanel() {
 
   const startItemDrag = useCallback((
     e: React.PointerEvent,
-    item: { kind: DragItemKind; slotIdx: number; trackIdx: number; itemIdx: number; start: number; end: number },
+    item: { kind: DragItemKind; scope: TrackScope; trackIdx: number; itemIdx: number; start: number; end: number },
     mode: DragMode,
   ) => {
-    // Allow right/middle button drag to bubble up to Spine-style horizontal pan
     if (e.button === 1 || e.button === 2) return;
     if (e.button !== 0) return;
     blurActiveEditable(e.target);
     e.stopPropagation();
     e.preventDefault();
 
-    useTimelineStore.getState().setSelection({
-      kind: item.kind, slotIdx: item.slotIdx, trackIdx: item.trackIdx, itemIdx: item.itemIdx,
-    });
+    if (item.kind === 'animationClip' && item.scope !== 'global') {
+      useTimelineStore.getState().setSelection({
+        kind: 'animationClip', inputIdx: item.scope, trackIdx: item.trackIdx, itemIdx: item.itemIdx,
+      });
+    } else if (item.kind === 'event' || item.kind === 'window') {
+      useTimelineStore.getState().setSelection({
+        kind: item.kind, scope: item.scope, trackIdx: item.trackIdx, itemIdx: item.itemIdx,
+      });
+    }
 
     const startClientX = e.clientX;
     const origStart = item.start;
@@ -726,10 +719,12 @@ export function TimelineSequencerPanel() {
     let latestStart = origStart;
     let latestEnd = origEnd;
 
+    activeDragCleanupRef.current?.();
     window.document.body.style.cursor = mode === 'move' ? 'grabbing' : 'ew-resize';
     window.document.body.style.userSelect = 'none';
 
-    bindDrag(
+    let cleanup: () => void = () => {};
+    cleanup = bindDrag(
       (ev) => {
         const dx = ev.clientX - startClientX;
         if (!moved && Math.abs(dx) < 3) return;
@@ -775,59 +770,87 @@ export function TimelineSequencerPanel() {
         }
 
         setDragPreview({
-          kind: item.kind, slotIdx: item.slotIdx, trackIdx: item.trackIdx, itemIdx: item.itemIdx,
+          kind: item.kind, scope: item.scope, trackIdx: item.trackIdx, itemIdx: item.itemIdx,
           start: latestStart, end: latestEnd,
         });
       },
-      () => {
+      (ev) => {
+        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
         window.document.body.style.cursor = '';
         window.document.body.style.userSelect = '';
-        setDragPreview(null);
-        setSnapGuide(null);
-        if (moved) {
-          commitItemBounds(item.kind, item.slotIdx, item.trackIdx, item.itemIdx, latestStart, latestEnd, mode !== 'move');
+        if (isMountedRef.current) {
+          setDragPreview(null);
+          setSnapGuide(null);
+        }
+        if (moved && ev !== null) {
+          commitItemBounds(item.kind, item.scope, item.trackIdx, item.itemIdx, latestStart, latestEnd, mode !== 'move');
         }
       },
     );
-  }, [collectSnapTargets, commitItemBounds]);
+    activeDragCleanupRef.current = cleanup;
+  }, [blurActiveEditable, collectSnapTargets, commitItemBounds]);
 
-  // Slot & track CRUD handlers (integrated directly in Sequencer left list)
-  const handleAddSlot = (targetType?: string) => {
-    const newSlot = createSlot(targetType, slots, activeHost);
-    updateTimelineDoc((prev) => ({ ...prev, slots: [...(prev.slots ?? []), newSlot] }));
-    tl.setSlotCollapsed(newSlot.slotId, false);
-    tl.setSelection({ kind: 'slot', slotIdx: slots.length });
+  // Input & Track CRUD handlers
+  const handleAddInput = (schema: TimelineInputSchema) => {
+    const newInput = createInput(schema, inputs);
+    const nextIdx = inputs.length;
+    updateTimelineDoc((prev) => ({ ...prev, inputs: [...(prev.inputs ?? []), newInput] }));
+    tl.setInputCollapsed(newInput.id, false);
+    tl.setSelection({ kind: 'input', inputIdx: nextIdx });
   };
 
-  const commitRenameSlot = () => {
-    if (!renamingSlot) return;
-    const nextId = renamingSlot.value.trim();
-    const { idx } = renamingSlot;
-    setRenamingSlot(null);
-    const oldId = slots[idx]?.slotId;
-    if (!nextId || !oldId || oldId === nextId || slots.some((s, i) => i !== idx && s.slotId === nextId)) return;
-    const wasCollapsed = Boolean(tl.collapsedSlots[oldId]);
-    mutateSlot(idx, (slot) => ({ ...slot, slotId: nextId }));
-    tl.setSlotCollapsed(nextId, wasCollapsed);
-    const mapped = useEditorStore.getState().liveLink.timelineSlotMappings[oldId];
-    if (mapped) useEditorStore.getState().setTimelineSlotMapping(nextId, mapped);
+  const openAddInputPicker = (e: React.MouseEvent<HTMLElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setAddInputPopup({ anchor: { x: rect.left, y: rect.bottom + 4 } });
   };
 
-  const startRenameTrack = (slotIdx: number, trackIdx: number, currentName: string) => {
+  const startRenameInput = (idx: number, currentId: string) => {
+    inputRenameDoneRef.current = false;
+    setRenamingInput({ idx, value: currentId });
+  };
+
+  const commitRenameInput = () => {
+    if (inputRenameDoneRef.current || !renamingInput) return;
+    inputRenameDoneRef.current = true;
+    const nextId = renamingInput.value.trim();
+    const { idx } = renamingInput;
+    setRenamingInput(null);
+    const oldId = inputs[idx]?.id ?? '';
+    if (!nextId || oldId === nextId || inputs.some((inp, i) => i !== idx && inp.id === nextId)) return;
+    const oldIdStillUsed = oldId.length > 0 && inputs.some((inp, i) => i !== idx && inp.id === oldId);
+    const wasCollapsed = oldId ? Boolean(tl.collapsedInputs[oldId]) : false;
+    mutateInput(idx, (inp) => ({ ...inp, id: nextId }));
+    if (oldId) tl.setInputCollapsed(nextId, wasCollapsed);
+    if (oldId) {
+      const ed = useEditorStore.getState();
+      const mapped = ed.liveLink.timelineInputMappings[oldId];
+      if (mapped && !ed.liveLink.timelineInputMappings[nextId]) {
+        if (!oldIdStillUsed) ed.setTimelineInputMapping(oldId, '');
+        ed.setTimelineInputMapping(nextId, mapped);
+      }
+    }
+  };
+
+  const cancelRenameInput = () => {
+    inputRenameDoneRef.current = true;
+    setRenamingInput(null);
+  };
+
+  const startRenameTrack = (scope: TrackScope, trackIdx: number, currentName: string) => {
     trackRenameDoneRef.current = false;
-    setRenamingTrack({ slotIdx, trackIdx, value: currentName });
+    setRenamingTrack({ scope, trackIdx, value: currentName });
   };
 
   const commitRenameTrack = () => {
     if (trackRenameDoneRef.current || !renamingTrack) return;
     trackRenameDoneRef.current = true;
-    const { slotIdx, trackIdx, value } = renamingTrack;
+    const { scope, trackIdx, value } = renamingTrack;
     setRenamingTrack(null);
-    const curTrack = slots[slotIdx]?.tracks?.[trackIdx];
+    const curTrack = getTrackAtScope(doc, scope, trackIdx);
     if (!curTrack) return;
     const nextName = value.trim();
     if (nextName === (curTrack.name ?? '')) return;
-    mutateTrack(slotIdx, trackIdx, (tr) => ({ ...tr, name: nextName }));
+    mutateTrack(scope, trackIdx, (tr) => ({ ...tr, name: nextName }));
   };
 
   const cancelRenameTrack = () => {
@@ -835,57 +858,82 @@ export function TimelineSequencerPanel() {
     setRenamingTrack(null);
   };
 
-  const handleDeleteSlot = (slotIdx: number) => {
+  const handleDeleteInput = (inputIdx: number) => {
     const sel = useTimelineStore.getState().selection;
     const removedAnims: string[] = [];
-    for (const tr of slots[slotIdx]?.tracks ?? []) {
+    for (const tr of inputs[inputIdx]?.tracks ?? []) {
       if (tr.kind === 'animation') {
         for (const c of tr.clips ?? []) if (c.clip?.trim()) removedAnims.push(c.clip.trim());
       }
     }
-    updateTimelineDoc((prev) => ({ ...prev, slots: (prev.slots ?? []).filter((_, i) => i !== slotIdx) }));
-    tl.pruneInlineAfterSlotDelete(slotIdx);
+    updateTimelineDoc((prev) => ({ ...prev, inputs: (prev.inputs ?? []).filter((_, i) => i !== inputIdx) }));
+    tl.pruneInlineAfterInputDelete(inputIdx);
     if (removedAnims.length > 0) preserveOrphanDirtyLinkedAnims(removedAnims);
-    if (addMenuSlotIdx === slotIdx) setAddMenuSlotIdx(null);
+    if (addMenuScope === inputIdx) setAddMenuScope(null);
     setRenamingTrack(null);
     setCtxMenu(null);
-    if ('slotIdx' in sel) {
-      if (sel.slotIdx === slotIdx) tl.setSelection({ kind: 'timeline' });
-      else if (sel.slotIdx > slotIdx) tl.setSelection({ ...sel, slotIdx: sel.slotIdx - 1 });
+    if ('inputIdx' in sel) {
+      if (sel.inputIdx === inputIdx) tl.setSelection({ kind: 'timeline' });
+      else if (sel.inputIdx > inputIdx) tl.setSelection({ ...sel, inputIdx: sel.inputIdx - 1 });
+    } else if ('scope' in sel && typeof sel.scope === 'number') {
+      if (sel.scope === inputIdx) tl.setSelection({ kind: 'timeline' });
+      else if (sel.scope > inputIdx) tl.setSelection({ ...sel, scope: sel.scope - 1 });
     }
   };
 
-  const handleAddSingleTrack = (slotIdx: number, kind: TrackKind) => {
-    const slot = slots[slotIdx];
-    if (!slot) return;
+  const handleAddGlobalTrack = (kind: 'event' | 'window') => {
     const tr = createTrack(kind);
-    const nextIdx = (slot.tracks ?? []).length;
-    mutateSlot(slotIdx, (s) => ({ ...s, tracks: [...(s.tracks ?? []), tr] }));
-    tl.setSlotCollapsed(slot.slotId, false);
-    tl.setSelection({ kind: 'track', slotIdx, trackIdx: nextIdx });
-    setAddMenuSlotIdx(null);
+    const nextIdx = globalTracks.length;
+    updateTimelineDoc((prev) => ({ ...prev, tracks: [...(prev.tracks ?? []), tr] }));
+    tl.setGlobalCollapsed(false);
+    tl.setSelection({ kind: 'track', scope: 'global', trackIdx: nextIdx });
+    setAddMenuScope(null);
   };
 
-  const handleDeleteTrack = (slotIdx: number, trackIdx: number) => {
+  const handleAddInputTrack = (inputIdx: number, targetKey: string, kind: TrackKind) => {
+    const inp = inputs[inputIdx];
+    if (!inp) return;
+    const defaultName = kind === 'animation' ? targetKey : `${targetKey} ${TRACK_META[kind].label}`;
+    const tr = createTrack(kind, { name: defaultName, target: targetKey });
+    const nextIdx = (inp.tracks ?? []).length;
+    mutateInput(inputIdx, (cur) => ({ ...cur, tracks: [...(cur.tracks ?? []), tr] }));
+    tl.setInputCollapsed(inp.id, false);
+    tl.setSelection({ kind: 'track', scope: inputIdx, trackIdx: nextIdx });
+    setAddMenuScope(null);
+  };
+
+  const handleDeleteTrack = (scope: TrackScope, trackIdx: number) => {
     const sel = useTimelineStore.getState().selection;
-    const targetTrack = slots[slotIdx]?.tracks?.[trackIdx];
+    const targetTrack = getTrackAtScope(doc, scope, trackIdx);
     const removedAnims = targetTrack?.kind === 'animation'
       ? (targetTrack.clips ?? []).map((c) => c.clip?.trim() ?? '').filter(Boolean)
       : [];
-    mutateSlot(slotIdx, (slot) => ({ ...slot, tracks: (slot.tracks ?? []).filter((_, i) => i !== trackIdx) }));
-    tl.pruneInlineAfterTrackDelete(slotIdx, trackIdx);
+
+    if (scope === 'global') {
+      updateTimelineDoc((prev) => ({ ...prev, tracks: (prev.tracks ?? []).filter((_, i) => i !== trackIdx) }));
+    } else {
+      mutateInput(scope, (inp) => ({ ...inp, tracks: (inp.tracks ?? []).filter((_, i) => i !== trackIdx) }));
+      tl.pruneInlineAfterTrackDelete(scope, trackIdx);
+    }
     if (removedAnims.length > 0) preserveOrphanDirtyLinkedAnims(removedAnims);
     setRenamingTrack(null);
     setCtxMenu(null);
-    if ('slotIdx' in sel && sel.slotIdx === slotIdx && 'trackIdx' in sel) {
-      if (sel.trackIdx === trackIdx) tl.setSelection({ kind: 'slot', slotIdx });
+
+    if ('scope' in sel && sel.scope === scope && 'trackIdx' in sel) {
+      if (sel.trackIdx === trackIdx) {
+        tl.setSelection(scope === 'global' ? { kind: 'globalGroup' } : { kind: 'input', inputIdx: scope });
+      } else if (sel.trackIdx > trackIdx) {
+        tl.setSelection({ ...sel, trackIdx: sel.trackIdx - 1 });
+      }
+    } else if ('inputIdx' in sel && typeof scope === 'number' && sel.inputIdx === scope && 'trackIdx' in sel) {
+      if (sel.trackIdx === trackIdx) tl.setSelection({ kind: 'input', inputIdx: scope });
       else if (sel.trackIdx > trackIdx) tl.setSelection({ ...sel, trackIdx: sel.trackIdx - 1 });
     }
   };
 
-  const handleToggleInlineClip = (slotIdx: number, trackIdx: number, itemIdx: number, animPath: string) => {
+  const handleToggleInlineClip = (inputIdx: number, trackIdx: number, itemIdx: number, animPath: string) => {
     if (!animPath) return;
-    const clipKey = makeInlineClipKey(slotIdx, trackIdx, itemIdx);
+    const clipKey = makeInlineClipKey(inputIdx, trackIdx, itemIdx);
     if (useTimelineStore.getState().expandedInlineClips[clipKey]) {
       useTimelineStore.getState().collapseInlineClip(clipKey);
     } else {
@@ -896,7 +944,7 @@ export function TimelineSequencerPanel() {
 
   const handleAddInlineAnimTracks = (items: readonly TrackAddRequest[]): string | null => {
     if (!inlineAddTrackTarget) return '目标动画未就绪';
-    const { slotIdx, trackIdx, itemIdx, animPath } = inlineAddTrackTarget;
+    const { inputIdx, trackIdx, itemIdx, animPath } = inlineAddTrackTarget;
     const entry = useEditorStore.getState().getDocumentEntry(animPath);
     const curDoc = entry?.kind === 'anim' ? (entry.document as AnimationClipData | null) : null;
     if (!curDoc) return '动画文档未加载';
@@ -918,7 +966,7 @@ export function TimelineSequencerPanel() {
       return '没有可添加的新轨道';
     }
 
-    const tr = doc?.slots?.[slotIdx]?.tracks?.[trackIdx];
+    const tr = doc?.inputs?.[inputIdx]?.tracks?.[trackIdx];
     const clip = tr?.kind === 'animation' ? tr.clips?.[itemIdx] : undefined;
     const tx = clip ? createInlineClipTimeTransform(clip) : null;
     const t0 = tx && Math.abs(tx.speedScale) > 1e-6
@@ -947,7 +995,7 @@ export function TimelineSequencerPanel() {
 
     useTimelineStore.getState().setSelection({
       kind: 'inlineAnimKeys',
-      slotIdx,
+      inputIdx,
       trackIdx,
       itemIdx,
       animPath,
@@ -1000,6 +1048,7 @@ export function TimelineSequencerPanel() {
     if (e.button !== 0) return;
     blurActiveEditable(e.target);
     e.preventDefault();
+    activeDragCleanupRef.current?.();
     tl.setPlaying(false);
     const apply = (cx: number, shiftKey: boolean) => {
       const raw = xToTime(cx - rectLeft);
@@ -1010,7 +1059,14 @@ export function TimelineSequencerPanel() {
       st.setCurrentTime(next);
     };
     apply(e.clientX, e.shiftKey);
-    bindDrag((ev) => apply(ev.clientX, ev.shiftKey));
+    let cleanup: () => void = () => {};
+    cleanup = bindDrag(
+      (ev) => apply(ev.clientX, ev.shiftKey),
+      () => {
+        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+      },
+    );
+    activeDragCleanupRef.current = cleanup;
   };
 
   const startDurationDrag = (e: React.PointerEvent) => {
@@ -1018,6 +1074,7 @@ export function TimelineSequencerPanel() {
     blurActiveEditable(e.target);
     e.stopPropagation();
     e.preventDefault();
+    activeDragCleanupRef.current?.();
     const rectLeft = rulerHostRef.current?.getBoundingClientRect().left ?? 0;
     const initialDur = explicitDuration;
     let latestDur = initialDur;
@@ -1025,7 +1082,8 @@ export function TimelineSequencerPanel() {
     window.document.body.style.userSelect = 'none';
     setDraftDuration(initialDur);
 
-    bindDrag(
+    let cleanup: () => void = () => {};
+    cleanup = bindDrag(
       (ev) => {
         const rawT = xToTime(ev.clientX - rectLeft);
         const snapFrames = ev.shiftKey ? 1 : (minorFrames > 0 ? minorFrames : 1);
@@ -1033,15 +1091,17 @@ export function TimelineSequencerPanel() {
         latestDur = roundTime(Math.max(TIMELINE_FRAME_SEC, snappedF / TIMELINE_FPS));
         setDraftDuration(latestDur);
       },
-      () => {
+      (ev) => {
+        if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
         window.document.body.style.cursor = '';
         window.document.body.style.userSelect = '';
-        setDraftDuration(null);
-        if (Math.abs(latestDur - initialDur) > 1e-5) {
+        if (isMountedRef.current) setDraftDuration(null);
+        if (ev !== null && Math.abs(latestDur - initialDur) > 1e-5) {
           updateTimelineDoc((prev) => ({ ...prev, duration: latestDur }), true);
         }
       },
     );
+    activeDragCleanupRef.current = cleanup;
   };
 
   const clientXToLaneTime = (clientX: number, laneEl: HTMLElement): number => {
@@ -1050,23 +1110,24 @@ export function TimelineSequencerPanel() {
     return tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
   };
 
-  const onTrackDoubleClick = (e: React.MouseEvent<HTMLDivElement>, slotIdx: number, trackIdx: number, track: TimelineTrackData) => {
+  const onTrackDoubleClick = (e: React.MouseEvent<HTMLDivElement>, scope: TrackScope, trackIdx: number, track: TimelineTrackData) => {
     const t = clientXToLaneTime(e.clientX, e.currentTarget);
-    addItemToTrack(slotIdx, trackIdx, track, t, firstAnimPath, 'sequencer');
+    addItemToTrack(scope, trackIdx, track, t, firstAnimPath, 'sequencer', { x: e.clientX, y: e.clientY });
   };
 
-  const resolvePreview = (kind: DragItemKind, slotIdx: number, trackIdx: number, itemIdx: number, start: number, end: number) => {
-    if (dragPreview && dragPreview.kind === kind && dragPreview.slotIdx === slotIdx && dragPreview.trackIdx === trackIdx && dragPreview.itemIdx === itemIdx) {
+  const resolvePreview = (kind: DragItemKind, scope: TrackScope, trackIdx: number, itemIdx: number, start: number, end: number) => {
+    if (dragPreview && dragPreview.kind === kind && dragPreview.scope === scope && dragPreview.trackIdx === trackIdx && dragPreview.itemIdx === itemIdx) {
       return { start: dragPreview.start, end: dragPreview.end, dragging: true };
     }
     return { start, end, dragging: false };
   };
 
-  const getExpandedInlineClipsForTrack = (slotIdx: number, trackIdx: number, track: TimelineTrackData): ExpandedInlineClipInfo[] => {
-    if (track.kind !== 'animation') return [];
+  const getExpandedInlineClipsForTrack = (scope: TrackScope, trackIdx: number, track: TimelineTrackData): ExpandedInlineClipInfo[] => {
+    if (scope === 'global' || track.kind !== 'animation') return [];
+    const inputIdx = scope;
     const out: ExpandedInlineClipInfo[] = [];
     (track.clips ?? []).forEach((clip, itemIdx) => {
-      const clipKey = makeInlineClipKey(slotIdx, trackIdx, itemIdx);
+      const clipKey = makeInlineClipKey(inputIdx, trackIdx, itemIdx);
       if (!tl.expandedInlineClips[clipKey]) return;
       const animPath = toCanonicalAssetPath(clip.clip ?? '');
       if (!animPath) return;
@@ -1077,7 +1138,7 @@ export function TimelineSequencerPanel() {
       const origStart = Math.max(0, clip.start || 0);
       const origDur = resolveInlineClipDuration(clip, fallbackDur);
       const origEnd = roundTime(origStart + Math.max(0.05, origDur));
-      const preview = resolvePreview('animationClip', slotIdx, trackIdx, itemIdx, origStart, origEnd);
+      const preview = resolvePreview('animationClip', inputIdx, trackIdx, itemIdx, origStart, origEnd);
       const liveClip: TimelineAnimationClipData = preview.dragging
         ? { ...clip, start: preview.start, duration: clip.duration > 0 ? Math.max(0.05, preview.end - preview.start) : clip.duration }
         : clip;
@@ -1085,7 +1146,7 @@ export function TimelineSequencerPanel() {
       const activeDur = Math.max(0.05, preview.end - preview.start);
       const activeEnd = roundTime(activeStart + activeDur);
       out.push({
-        slotIdx,
+        inputIdx,
         trackIdx,
         itemIdx,
         clipKey,
@@ -1164,7 +1225,7 @@ export function TimelineSequencerPanel() {
         recorded = true;
         st.setSelection({
           kind: 'inlineAnimKeys',
-          slotIdx: info.slotIdx,
+          inputIdx: info.inputIdx,
           trackIdx: info.trackIdx,
           itemIdx: info.itemIdx,
           animPath: info.animPath,
@@ -1208,7 +1269,7 @@ export function TimelineSequencerPanel() {
     if (insertedRef) {
       useTimelineStore.getState().setSelection({
         kind: 'inlineAnimKeys',
-        slotIdx: info.slotIdx,
+        inputIdx: info.inputIdx,
         trackIdx: info.trackIdx,
         itemIdx: info.itemIdx,
         animPath: info.animPath,
@@ -1233,153 +1294,649 @@ export function TimelineSequencerPanel() {
     return `刷新 Schema（${schemaSnap.status}：${schemaSnap.message ?? '请先构建主 Mod'}）`;
   })();
   const showSchemaBanner = Boolean(timelineSchema.error || (schemaSnap && (schemaSnap.status === 'not_built' || schemaSnap.status === 'error')));
-  const renderTargetFolderGroups = (groups: readonly FlattenedTargetCategoryGroup[], showBoundMark: boolean) => (
-    groups.map((group, gIdx) => (
-      <Fragment key={group.key}>
-        {gIdx > 0 && <Menu.Divider />}
-        <Menu.Label>{group.label}</Menu.Label>
-        {group.targets.map((t) => (
-          <Menu.Item
-            key={t.key}
-            onClick={() => handleAddSlot(t.key)}
-            rightSection={(
-              <Group gap={4} wrap="nowrap">
-                <Text size="xs" c="dimmed" style={{ fontSize: 10.5 }}>{t.typeName}</Text>
-                {showBoundMark && <Check size={11} color="var(--teal)" />}
-              </Group>
-            )}
-          >
-            <Text size="xs" ff="monospace" fw={500}>{t.key}</Text>
-          </Menu.Item>
-        ))}
-      </Fragment>
-    ))
-  );
 
-  const renderAddSlotMenu = (trigger: React.ReactNode) => (
-    <Menu position="bottom-start" offset={2} width={250} withinPortal zIndex={1350}>
-      <Menu.Target>{trigger}</Menu.Target>
-      <Menu.Dropdown>
-        {standardTargets.length === 0 ? (
-          <Menu.Item disabled>
-            <Text size="xs" c="dimmed">未加载编译期 Schema</Text>
-          </Menu.Item>
-        ) : !activeHost ? (
-          <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
-            {renderTargetFolderGroups(allTargetGroups, false)}
-          </div>
-        ) : (
-          <>
-            <Menu.Label>宿主提供目标 · {activeHost.typeName}</Menu.Label>
-            <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
-              {boundTargetGroups.length > 0 ? (
-                renderTargetFolderGroups(boundTargetGroups, true)
-              ) : (
-                <Menu.Item disabled>
-                  <Text size="xs" c="dimmed">当前宿主无匹配标准目标</Text>
-                </Menu.Item>
-              )}
-            </div>
-            {unboundTargetCount > 0 && (
-              <>
-                <Menu.Divider />
-                <Menu.Sub
-                  position="right-start"
-                  offset={4}
-                  closeDelay={120}
-                  middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
-                >
-                  <Menu.Sub.Target>
-                    <Menu.Sub.Item rightSection={<ChevronRight size={11} />}>
-                      未绑定目标 ({unboundTargetCount})
-                    </Menu.Sub.Item>
-                  </Menu.Sub.Target>
-                  <Menu.Sub.Dropdown
-                    style={{ minWidth: 236, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
-                  >
-                    {renderTargetFolderGroups(unboundTargetGroups, false)}
-                  </Menu.Sub.Dropdown>
-                </Menu.Sub>
-              </>
-            )}
-          </>
-        )}
-        <Menu.Divider />
-        <Menu.Item leftSection={<Plus size={11} />} onClick={() => handleAddSlot('')}>
-          自定义槽位
-        </Menu.Item>
-      </Menu.Dropdown>
-    </Menu>
-  );
+  const isTrackSelected = (scope: TrackScope, trackIdx: number): boolean => {
+    if ('scope' in sel && sel.scope === scope && 'trackIdx' in sel && sel.trackIdx === trackIdx) return true;
+    if ('inputIdx' in sel && typeof scope === 'number' && sel.inputIdx === scope && 'trackIdx' in sel && sel.trackIdx === trackIdx) return true;
+    return false;
+  };
 
-  const renderHostTreeNodes = (nodes: readonly TimelineHostTreeNode[], depth: number): React.ReactNode => (
-    nodes.map((node) => {
-      const { host, children } = node;
-      const hasChildren = children.length > 0;
-      const isExpanded = Boolean(hostQuery.trim()) || !collapsedHosts[host.fullTypeName];
-      const isSelected = activeHost?.fullTypeName === host.fullTypeName;
-      const slotPreview = host.slots.map((s) => s.slotId).join(', ');
-      const tooltipContent = (
-        <div className="tl-host-tooltip">
-          <div className="tl-host-tooltip-fqn">{host.fullTypeName}</div>
-          {host.summary && <div className="tl-host-tooltip-summary">{host.summary}</div>}
-          {slotPreview && <div className="tl-host-tooltip-slots">槽位: {slotPreview}</div>}
-        </div>
-      );
+  const renderTrackHeaderRows = (scope: TrackScope, tracks: readonly TimelineTrackData[], inputSchema: TimelineInputSchema | null) => (
+    tracks.map((track, trackIdx) => {
+      const meta = TRACK_META[track.kind];
+      const isTrSel = isTrackSelected(scope, trackIdx);
+      const isAlt = headerTrackOrdinal % 2 === 1;
+      headerTrackOrdinal++;
+      const label = track.name || meta.label;
+      const expandedClips = getExpandedInlineClipsForTrack(scope, trackIdx, track);
+      const targetIssue = getTrackTargetIssue(track, scope, inputSchema, Boolean(editorSchema));
 
       return (
-        <Fragment key={host.fullTypeName}>
-          <Tooltip
-            label={tooltipContent}
-            multiline
-            styles={{ tooltip: { maxWidth: 'calc(100vw - 24px)' } }}
-            position="left"
-            openDelay={350}
-            withinPortal
-            zIndex={1450}
+        <Fragment key={`${scope}-${track.kind}-${trackIdx}`}>
+          <div
+            className={`tl-hdr-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+            style={{ height: ROW_H }}
+            onClick={() => tl.setSelection({ kind: 'track', scope, trackIdx })}
+            title={`${meta.label}: ${label}${scope !== 'global' ? ` [target=${track.target ?? '<空>'}]` : ' [Global]'}`}
           >
-            <div
-              role="button"
-              tabIndex={0}
-              className={`tl-host-tree-row${isSelected ? ' active' : ''}`}
-              style={{ paddingLeft: depth * 14 + 4 }}
-              onClick={() => {
-                tl.setHostForFile(activeAssetPath, host.fullTypeName);
-                setHostPopoverOpen(false);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  tl.setHostForFile(activeAssetPath, host.fullTypeName);
-                  setHostPopoverOpen(false);
-                }
-              }}
-            >
-              {hasChildren ? (
-                <span
-                  className="tl-host-tree-chev"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (!hostQuery.trim()) {
-                      setCollapsedHosts((prev) => ({ ...prev, [host.fullTypeName]: !prev[host.fullTypeName] }));
+            <span className="tl-badge" style={{ background: `${meta.color}1F`, color: meta.color }}>
+              {meta.badge}
+            </span>
+            {scope !== 'global' && (
+              <Tooltip label={targetIssue ?? `目标成员：${track.target}`} disabled={!track.target && !targetIssue}>
+                <span className={`tl-target-pill${targetIssue ? ' invalid' : ''}`}>
+                  {track.target?.trim() || '?'}
+                </span>
+              </Tooltip>
+            )}
+            {renamingTrack?.scope === scope && renamingTrack.trackIdx === trackIdx ? (
+              <input
+                type="text"
+                autoFocus
+                value={renamingTrack.value}
+                placeholder={meta.label}
+                style={{
+                  flex: 1, minWidth: 0, height: 22, padding: '0 5px', fontSize: 11.5,
+                  border: '1px solid var(--accent)', borderRadius: 3, background: '#FFFFFF',
+                  color: 'var(--text)', fontFamily: 'inherit', outline: 'none',
+                }}
+                onFocus={(e) => e.currentTarget.select()}
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                onChange={(e) => setRenamingTrack({ scope, trackIdx, value: e.currentTarget.value })}
+                onBlur={commitRenameTrack}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitRenameTrack();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelRenameTrack();
+                  }
+                }}
+              />
+            ) : (
+              <span
+                className="tree-label"
+                title={`${meta.label}: ${label}（双击重命名）`}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  startRenameTrack(scope, trackIdx, track.name ?? '');
+                }}
+              >
+                {label}
+              </span>
+            )}
+            {targetIssue && (
+              <Tooltip label={targetIssue} multiline maw={260}>
+                <span style={{ display: 'inline-flex', alignItems: 'center', color: '#E6A100', flexShrink: 0 }}>
+                  <AlertTriangle size={11} />
+                </span>
+              </Tooltip>
+            )}
+            <Group gap={1} wrap="nowrap" style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+              <Tooltip label={track.muted ? '启用轨道' : '禁用轨道'}>
+                <ActionIcon
+                  variant={track.muted ? 'light' : 'subtle'}
+                  color={track.muted ? 'red' : 'gray'}
+                  w={20}
+                  h={20}
+                  onClick={() => mutateTrack(scope, trackIdx, (tr) => ({ ...tr, muted: !tr.muted }))}
+                  aria-label={track.muted ? '启用轨道' : '禁用轨道'}
+                >
+                  {track.muted ? <EyeOff size={11} /> : <Eye size={11} />}
+                </ActionIcon>
+              </Tooltip>
+              <Tooltip label="删除轨道">
+                <ActionIcon
+                  variant="subtle"
+                  color="red"
+                  w={20}
+                  h={20}
+                  className="tl-row-hover-btn"
+                  onClick={() => handleDeleteTrack(scope, trackIdx)}
+                  aria-label="删除轨道"
+                >
+                  <Trash2 size={11} />
+                </ActionIcon>
+              </Tooltip>
+            </Group>
+          </div>
+
+          {expandedClips.map((info) => {
+            const clipSelectedKeys = sel.kind === 'inlineAnimKeys'
+              && sel.inputIdx === info.inputIdx
+              && sel.trackIdx === info.trackIdx
+              && sel.itemIdx === info.itemIdx
+              ? sel.selectedKeys
+              : [];
+            const animTracks = info.animDoc?.tracks ?? [];
+
+            return (
+              <Fragment key={`inline-hdr-${info.clipKey}`}>
+                <div
+                  className="tl-hdr-inline-head"
+                  style={{ height: INLINE_HEADER_H }}
+                  onClick={() => tl.setSelection({ kind: 'animationClip', inputIdx: info.inputIdx, trackIdx: info.trackIdx, itemIdx: info.itemIdx })}
+                >
+                  <span
+                    className="tree-label input-mono"
+                    style={{ fontSize: 10.5, fontWeight: 600 }}
+                    title={info.animPath}
+                  >
+                    {basenameOf(info.animPath)}
+                  </span>
+                  {info.isDirty && (
+                    <Tooltip label="有未保存更改">
+                      <span className="tl-inline-dirty-dot" />
+                    </Tooltip>
+                  )}
+                  {info.isShared && (
+                    <Tooltip label="共享资产 · 当前时间轴多处引用此 .anim，修改将同步生效">
+                      <Badge size="xs" variant="light" color="orange" px={4} style={{ flexShrink: 0, height: 15, fontSize: 9 }}>
+                        共享
+                      </Badge>
+                    </Tooltip>
+                  )}
+                  <Group gap={1} wrap="nowrap" style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                    <Tooltip label="添加动画属性轨道">
+                      <ActionIcon
+                        variant="subtle"
+                        color="teal"
+                        w={18}
+                        h={18}
+                        disabled={!info.animDoc}
+                        onClick={() => setInlineAddTrackTarget({
+                          inputIdx: info.inputIdx, trackIdx: info.trackIdx, itemIdx: info.itemIdx, animPath: info.animPath,
+                        })}
+                        aria-label="添加动画属性轨道"
+                      >
+                        <Plus size={11} />
+                      </ActionIcon>
+                    </Tooltip>
+                    <Tooltip label={info.isDirty ? `保存 ${basenameOf(info.animPath)}` : '无未保存更改'}>
+                      <ActionIcon
+                        variant={info.isDirty ? 'filled' : 'subtle'}
+                        color={info.isDirty ? 'indigo' : 'gray'}
+                        w={18}
+                        h={18}
+                        disabled={!info.isDirty}
+                        onClick={() => void useEditorStore.getState().saveDocumentByPath(info.animPath)}
+                        aria-label="保存关联动画"
+                      >
+                        <Save size={10.5} />
+                      </ActionIcon>
+                    </Tooltip>
+                    <Tooltip label="在独立标签页打开">
+                      <ActionIcon
+                        variant="subtle"
+                        color="gray"
+                        w={18}
+                        h={18}
+                        onClick={() => void useEditorStore.getState().openAsset(info.animPath)}
+                        aria-label="在独立标签页打开"
+                      >
+                        <ExternalLink size={10.5} />
+                      </ActionIcon>
+                    </Tooltip>
+                    <Tooltip label="收起内联轨道">
+                      <ActionIcon
+                        variant="subtle"
+                        color="gray"
+                        w={18}
+                        h={18}
+                        onClick={() => tl.collapseInlineClip(info.clipKey)}
+                        aria-label="收起内联轨道"
+                      >
+                        <ChevronUp size={11} />
+                      </ActionIcon>
+                    </Tooltip>
+                  </Group>
+                </div>
+
+                {animTracks.map((animTrack, animTrackIdx) => {
+                  const curveKey = makeInlineCurveKey(info.clipKey, animTrack.property);
+                  const curveExpanded = Boolean(tl.expandedInlineCurves[curveKey]);
+                  const isInlineTrackSel = (
+                    sel.kind === 'inlineAnimTrack'
+                    && sel.inputIdx === info.inputIdx
+                    && sel.trackIdx === info.trackIdx
+                    && sel.itemIdx === info.itemIdx
+                    && sel.animTrackIdx === animTrackIdx
+                  ) || clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx);
+                  const activeCh = Number(tl.inlineActiveChannels[curveKey] ?? '0') || 0;
+
+                  return (
+                    <Fragment key={`inline-tr-hdr-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}>
+                      <div
+                        className={`tl-hdr-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+                        style={{ height: INLINE_ROW_H }}
+                        onClick={(e) => {
+                          blurActiveEditable(e.target);
+                          tl.setSelection({
+                            kind: 'inlineAnimTrack',
+                            inputIdx: info.inputIdx,
+                            trackIdx: info.trackIdx,
+                            itemIdx: info.itemIdx,
+                            animPath: info.animPath,
+                            animTrackIdx,
+                          });
+                        }}
+                        onDoubleClick={() => tl.toggleInlineCurveExpanded(curveKey)}
+                        title={`${animTrack.property} (${animTrack.type}) · ${animTrack.curve?.keys?.length ?? 0} 帧 · 双击展开曲线`}
+                      >
+                        <ActionIcon
+                          variant="subtle"
+                          color={curveExpanded ? 'indigo' : 'gray'}
+                          w={16}
+                          h={16}
+                          style={{ flexShrink: 0 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            tl.toggleInlineCurveExpanded(curveKey);
+                          }}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          aria-label={curveExpanded ? '收起曲线' : '展开曲线'}
+                        >
+                          {curveExpanded ? <ChevronDown size={10.5} /> : <ChevronRight size={10.5} />}
+                        </ActionIcon>
+                        <span style={{ width: 6, height: 6, borderRadius: '50%', background: trackColor(animTrack.type), flexShrink: 0 }} />
+                        <span className="tree-label input-mono" style={{ fontSize: 10.5 }}>
+                          {animTrack.property}
+                        </span>
+                        <Tooltip label="删除动画子轨">
+                          <ActionIcon
+                            variant="subtle"
+                            color="red"
+                            w={17}
+                            h={17}
+                            className="tl-row-hover-btn"
+                            style={{ flexShrink: 0 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteInlineAnimTrack(info.animPath, animTrackIdx);
+                            }}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            aria-label="删除动画子轨"
+                          >
+                            <Trash2 size={10.5} />
+                          </ActionIcon>
+                        </Tooltip>
+                      </div>
+
+                      {curveExpanded && (
+                        <InlineCurveHeader
+                          clipKey={info.clipKey}
+                          track={animTrack}
+                          trackIndex={animTrackIdx}
+                          currentTime={tl.currentTime}
+                          activeChannel={activeCh}
+                          selectedKeys={clipSelectedKeys}
+                          dimmed={Boolean(track.muted)}
+                          timeTransform={info.timeTransform}
+                          onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
+                          onSelectChannel={(ch) => {
+                            tl.setInlineActiveChannel(curveKey, String(ch));
+                            setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: null }));
+                          }}
+                          onFitY={() => setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: null }))}
+                        />
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </Fragment>
+            );
+          })}
+        </Fragment>
+      );
+    })
+  );
+
+  const renderTrackLaneRows = (scope: TrackScope, tracks: readonly TimelineTrackData[]) => (
+    tracks.map((track, trackIdx) => {
+      const isTrSel = isTrackSelected(scope, trackIdx);
+      const isAlt = laneTrackOrdinal % 2 === 1;
+      laneTrackOrdinal++;
+      const expandedClips = getExpandedInlineClipsForTrack(scope, trackIdx, track);
+
+      return (
+        <Fragment key={`${scope}-${track.kind}-${trackIdx}`}>
+          <div
+            className={`tl-lane-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+            style={{ height: ROW_H }}
+            onClick={() => tl.setSelection({ kind: 'track', scope, trackIdx })}
+            onDoubleClick={(e) => onTrackDoubleClick(e, scope, trackIdx, track)}
+            onPointerDown={(e) => {
+              if (e.button !== 2) return;
+              const clickTime = clientXToLaneTime(e.clientX, e.currentTarget);
+              startRightPanOrContextMenu(e, { kind: 'track', scope, trackIdx, clickTime });
+            }}
+          >
+            {scope !== 'global' && track.kind === 'animation' && (track.clips ?? []).map((clip: TimelineAnimationClipData, itemIdx) => {
+              const canonicalClip = toCanonicalAssetPath(clip.clip);
+              const clipKey = makeInlineClipKey(scope, trackIdx, itemIdx);
+              const isClipExpanded = Boolean(tl.expandedInlineClips[clipKey]);
+              const origStart = Math.max(0, clip.start || 0);
+              const visualDur = Math.max(0.05, clip.duration > 0 ? clip.duration : (tl.animDurations[canonicalClip] ?? 0.5));
+              const origEnd = roundTime(origStart + visualDur);
+              const { start, end, dragging } = resolvePreview('animationClip', scope, trackIdx, itemIdx, origStart, origEnd);
+              const dur = Math.max(0.05, end - start);
+              const selected = sel.kind === 'animationClip' && sel.inputIdx === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
+              const rawEnv = ensureEnvelope(clip.envelope);
+              const env: BlendEnvelopeData = (rawEnv.easeIn > 0 || rawEnv.easeOut > 0)
+                ? rawEnv
+                : { ...rawEnv, easeIn: track.fadeIn || 0, easeOut: track.fadeOut || 0 };
+              const label = canonicalClip ? basenameOf(canonicalClip) : '未选择 .anim';
+              const itemRef = { kind: 'animationClip' as const, scope, trackIdx, itemIdx, start: origStart, end: origEnd };
+
+              return (
+                <div
+                  key={itemIdx}
+                  className={`tl-clip-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
+                  style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => {
+                    if (e.button === 2) {
+                      startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'animationClip', scope, trackIdx, itemIdx, itemRef: clip });
+                      return;
                     }
+                    startItemDrag(e, itemRef, 'move');
                   }}
                 >
-                  {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                </span>
-              ) : (
-                <span style={{ width: 16, flexShrink: 0 }} />
-              )}
-              <span className={`tl-host-tree-name${host.isAbstract ? ' tl-host-tree-abstract' : ''}`}>
-                {host.typeName}
-              </span>
-              <Badge size="xs" variant="light" color={isSelected ? 'indigo' : 'gray'} style={{ flexShrink: 0 }}>
-                {host.slots.length}
-              </Badge>
-              {isSelected && <Check size={12} color="var(--accent)" style={{ flexShrink: 0 }} />}
-            </div>
-          </Tooltip>
-          {hasChildren && isExpanded && renderHostTreeNodes(children, depth + 1)}
+                  <div
+                    className={`tl-action-card tl-action-anim${selected ? ' selected' : ''}`}
+                    title={`${canonicalClip || '(空)'} | Layer ${track.layer} | w=${clip.weight}`}
+                  >
+                    <EnvelopeOverlay env={env} duration={dur} />
+                    {canonicalClip && (
+                      <button
+                        type="button"
+                        className={`tl-anim-expand-btn${isClipExpanded ? ' expanded' : ''}`}
+                        title={isClipExpanded ? '收起内联 .anim 轨道' : '展开内联编辑 .anim 轨道与曲线'}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleToggleInlineClip(scope, trackIdx, itemIdx, canonicalClip);
+                        }}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        {isClipExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                      </button>
+                    )}
+                    <span className="tl-action-title">{label}</span>
+                    <span className="tl-action-meta">
+                      L{track.layer}·w{clip.weight}{clip.duration === 0 ? '·auto' : ''}
+                    </span>
+                  </div>
+                  <div className="tl-clip-handle left" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-left')} />
+                  <div className="tl-clip-handle right" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-right')} />
+                </div>
+              );
+            })}
+
+            {track.kind === 'window' && (track.windows ?? []).map((win: TimelineWindowNodeData, itemIdx) => {
+              const origStart = Math.max(0, win.start || 0);
+              const origEnd = Math.max(origStart + 0.02, win.end || origStart + 0.02);
+              const { start, end, dragging } = resolvePreview('window', scope, trackIdx, itemIdx, origStart, origEnd);
+              const dur = Math.max(0.02, end - start);
+              const selected = sel.kind === 'window' && sel.scope === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
+              const label = String(win.$type ?? win.type ?? 'Window');
+              const itemRef = { kind: 'window' as const, scope, trackIdx, itemIdx, start: origStart, end: origEnd };
+
+              return (
+                <div
+                  key={itemIdx}
+                  className={`tl-clip-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
+                  style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => {
+                    if (e.button === 2) {
+                      startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'window', scope, trackIdx, itemIdx, itemRef: win });
+                      return;
+                    }
+                    startItemDrag(e, itemRef, 'move');
+                  }}
+                >
+                  <div
+                    className={`tl-action-win${selected ? ' selected' : ''}`}
+                    title={`${label} [${start.toFixed(2)}s - ${end.toFixed(2)}s]`}
+                  >
+                    <span className="tl-action-title">{label}</span>
+                  </div>
+                  <div className="tl-clip-handle left" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-left')} />
+                  <div className="tl-clip-handle right" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-right')} />
+                </div>
+              );
+            })}
+
+            {track.kind === 'event' && (track.events ?? []).map((ev: TimelineEventNodeData, itemIdx) => {
+              const origT = Math.max(0, ev.t || 0);
+              const { start: t, dragging } = resolvePreview('event', scope, trackIdx, itemIdx, origT, origT);
+              const selected = sel.kind === 'event' && sel.scope === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
+              const label = String(ev.$type ?? ev.type ?? 'Event');
+              const itemRef = { kind: 'event' as const, scope, trackIdx, itemIdx, start: origT, end: origT };
+
+              return (
+                <div
+                  key={itemIdx}
+                  className={`tl-event-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
+                  style={{ left: timeToX(t) }}
+                  title={`${label} @ ${t.toFixed(3)}s`}
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => {
+                    if (e.button === 2) {
+                      startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'event', scope, trackIdx, itemIdx, itemRef: ev });
+                      return;
+                    }
+                    startItemDrag(e, itemRef, 'move');
+                  }}
+                >
+                  <span className="tl-event-diamond" />
+                  <span className="tl-event-pill">{label}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          {expandedClips.map((info) => {
+            const clipSelectedKeys = sel.kind === 'inlineAnimKeys'
+              && sel.inputIdx === info.inputIdx
+              && sel.trackIdx === info.trackIdx
+              && sel.itemIdx === info.itemIdx
+              ? sel.selectedKeys
+              : [];
+            const animTracks = info.animDoc?.tracks ?? [];
+            const windowLeft = timeToX(info.activeStart);
+            const windowWidth = Math.max(4, info.activeDur * tl.pxPerSec);
+            const isZeroSpeed = Math.abs(info.timeTransform.speedScale) <= 1e-6;
+            const hasNonDefaultTiming = Math.abs(info.timeTransform.speedScale - 1) > 1e-4 || Math.abs(info.clip.clipIn || 0) > 1e-4;
+
+            return (
+              <Fragment key={`inline-lane-${info.clipKey}`}>
+                <div
+                  className="tl-lane-inline-head"
+                  style={{ height: INLINE_HEADER_H }}
+                  onClick={() => tl.setSelection({ kind: 'animationClip', inputIdx: info.inputIdx, trackIdx: info.trackIdx, itemIdx: info.itemIdx })}
+                >
+                  <div className="tl-inline-window-band" style={{ left: windowLeft, width: windowWidth }} />
+                  <Group gap={6} wrap="nowrap" style={{ position: 'relative', zIndex: 2, minWidth: 0 }}>
+                    {info.isShared && (
+                      <Badge size="xs" variant="light" color="orange" style={{ flexShrink: 0 }}>
+                        共享资产 · 修改同步生效
+                      </Badge>
+                    )}
+                    {hasNonDefaultTiming && (
+                      <Badge size="xs" variant="light" color={isZeroSpeed ? 'yellow' : 'teal'} ff="monospace" style={{ flexShrink: 0 }}>
+                        {isZeroSpeed
+                          ? 'speed=0 · 冻结'
+                          : `speed=${info.timeTransform.speedScale}x${info.clip.clipIn ? ` · in=${info.clip.clipIn}s` : ''}`}
+                      </Badge>
+                    )}
+                    {!info.entry && (
+                      <Text size="xs" c="dimmed" truncate>正在加载 {basenameOf(info.animPath)}...</Text>
+                    )}
+                    {info.loadError && (
+                      <Text size="xs" c="red.7" truncate>加载失败：{info.loadError}</Text>
+                    )}
+                    {info.animDoc && animTracks.length === 0 && (
+                      <Text size="xs" c="dimmed" truncate>暂无属性轨道，点击左侧 + 添加轨道</Text>
+                    )}
+                  </Group>
+                </div>
+
+                {animTracks.map((animTrack, animTrackIdx) => {
+                  const curveKey = makeInlineCurveKey(info.clipKey, animTrack.property);
+                  const curveExpanded = Boolean(tl.expandedInlineCurves[curveKey]);
+                  const isInlineTrackSel = (
+                    sel.kind === 'inlineAnimTrack'
+                    && sel.inputIdx === info.inputIdx
+                    && sel.trackIdx === info.trackIdx
+                    && sel.itemIdx === info.itemIdx
+                    && sel.animTrackIdx === animTrackIdx
+                  ) || clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx);
+                  const activeCh = Number(tl.inlineActiveChannels[curveKey] ?? '0') || 0;
+
+                  return (
+                    <Fragment key={`inline-tr-lane-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}>
+                      <div
+                        className={`tl-lane-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+                        style={{ height: INLINE_ROW_H }}
+                        onClick={(e) => {
+                          blurActiveEditable(e.target);
+                          tl.setSelection({
+                            kind: 'inlineAnimTrack',
+                            inputIdx: info.inputIdx,
+                            trackIdx: info.trackIdx,
+                            itemIdx: info.itemIdx,
+                            animPath: info.animPath,
+                            animTrackIdx,
+                          });
+                        }}
+                        onDoubleClick={(e) => insertInlineKeyOnRow(e, info, animTrack)}
+                      >
+                        <div className="tl-inline-window-band" style={{ left: windowLeft, width: windowWidth }} />
+                        {(animTrack.curve?.keys ?? []).map((k, ki) => {
+                          const displayT = info.timeTransform.toDisplayTime(k.t);
+                          if (!Number.isFinite(displayT)) return null;
+                          const inside = isDisplayTimeInsideClip(displayT, info.clip, info.effectiveAnimDur);
+                          const ref: KeyRef = { trackIndex: animTrackIdx, keyIndex: ki };
+                          const isKeySel = clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx && r.keyIndex === ki);
+                          return (
+                            <div
+                              key={ki}
+                              className={`anim-key-diamond${inside ? '' : ' tl-inline-key-outside'}`}
+                              data-dragging={isKeySel && draggingInlineKey ? 'true' : undefined}
+                              title={`${animTrack.property} @ ${k.t.toFixed(3)}s (时间轴 ${displayT.toFixed(3)}s · ${toUiInterpMode(k)})${inside ? '' : ' · 有效播放区间外'}`}
+                              onClick={isZeroSpeed ? undefined : (e) => e.stopPropagation()}
+                              onDoubleClick={isZeroSpeed ? undefined : (e) => e.stopPropagation()}
+                              onPointerDown={isZeroSpeed ? undefined : (e) => {
+                                if (e.button !== 0) return;
+                                e.stopPropagation();
+                                blurActiveEditable(e.target);
+                                const toggleMulti = e.ctrlKey || e.metaKey || e.shiftKey;
+                                const nextKeys = toggleMulti
+                                  ? (isKeySel
+                                    ? clipSelectedKeys.filter((r) => !(r.trackIndex === animTrackIdx && r.keyIndex === ki))
+                                    : [...clipSelectedKeys, ref])
+                                  : (isKeySel ? clipSelectedKeys : [ref]);
+                                if (nextKeys.length > 0) {
+                                  tl.setSelection({
+                                    kind: 'inlineAnimKeys',
+                                    inputIdx: info.inputIdx,
+                                    trackIdx: info.trackIdx,
+                                    itemIdx: info.itemIdx,
+                                    animPath: info.animPath,
+                                    selectedKeys: nextKeys,
+                                  });
+                                  startInlineKeyDrag(e, info, nextKeys, ref);
+                                } else {
+                                  tl.setSelection({
+                                    kind: 'inlineAnimTrack',
+                                    inputIdx: info.inputIdx,
+                                    trackIdx: info.trackIdx,
+                                    itemIdx: info.itemIdx,
+                                    animPath: info.animPath,
+                                    animTrackIdx,
+                                  });
+                                }
+                              }}
+                              style={{
+                                left: timeToX(displayT) - 4.5,
+                                top: INLINE_ROW_H / 2 - 4.5,
+                                pointerEvents: isZeroSpeed ? 'none' : undefined,
+                                opacity: isZeroSpeed ? 0.45 : undefined,
+                                cursor: isZeroSpeed ? 'default' : 'ew-resize',
+                                background: isKeySel ? '#3F51B5' : trackColor(animTrack.type),
+                                border: isKeySel ? '1.5px solid #1A237E' : '1px solid rgba(255, 255, 255, 0.92)',
+                                boxShadow: isKeySel ? '0 0 6px rgba(63, 81, 181, 0.55)' : '0 1px 2px rgba(0, 0, 0, 0.22)',
+                              }}
+                            />
+                          );
+                        })}
+                      </div>
+
+                      {curveExpanded && info.animDoc && (
+                        <InlineCurveCanvas
+                          clipKey={info.clipKey}
+                          doc={info.animDoc}
+                          track={animTrack}
+                          trackIndex={animTrackIdx}
+                          duration={info.effectiveAnimDur}
+                          currentTime={tl.currentTime}
+                          zoomPxPerSec={tl.pxPerSec}
+                          scrollX={tl.scrollX}
+                          width={lanesWidth}
+                          activeChannel={activeCh}
+                          customYRange={inlineCustomYRanges[curveKey] ?? null}
+                          selectedKeys={clipSelectedKeys}
+                          dimmed={Boolean(track.muted)}
+                          ownerTabKey={activeAssetPath ? canonicalDocKey(activeAssetPath) : undefined}
+                          timeTransform={info.timeTransform}
+                          onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
+                          onChangeCustomYRange={(range) => setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: range }))}
+                          onSelectTrack={(ti) => tl.setSelection({
+                            kind: 'inlineAnimTrack',
+                            inputIdx: info.inputIdx,
+                            trackIdx: info.trackIdx,
+                            itemIdx: info.itemIdx,
+                            animPath: info.animPath,
+                            animTrackIdx: ti,
+                          })}
+                          onSelectKeys={(keys) => {
+                            if (keys.length > 0) {
+                              tl.setSelection({
+                                kind: 'inlineAnimKeys',
+                                inputIdx: info.inputIdx,
+                                trackIdx: info.trackIdx,
+                                itemIdx: info.itemIdx,
+                                animPath: info.animPath,
+                                selectedKeys: keys,
+                              });
+                            } else {
+                              tl.setSelection({
+                                kind: 'inlineAnimTrack',
+                                inputIdx: info.inputIdx,
+                                trackIdx: info.trackIdx,
+                                itemIdx: info.itemIdx,
+                                animPath: info.animPath,
+                                animTrackIdx,
+                              });
+                            }
+                          }}
+                        />
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </Fragment>
+            );
+          })}
         </Fragment>
       );
     })
@@ -1521,112 +2078,6 @@ export function TimelineSequencerPanel() {
           </Badge>
         )}
 
-        <Popover
-          opened={hostPopoverOpen}
-          onChange={(open) => {
-            setHostPopoverOpen(open);
-            if (open) setHostQuery('');
-          }}
-          position="bottom-end"
-          offset={4}
-          width={300}
-          withinPortal
-          zIndex={1380}
-          shadow="md"
-          trapFocus
-          closeOnEscape
-          closeOnClickOutside
-        >
-          <Popover.Target>
-            <Tooltip
-              label={activeHost ? (
-                <div className="tl-host-tooltip">
-                  <div className="tl-host-tooltip-fqn">当前宿主：{activeHost.fullTypeName}</div>
-                  {activeHost.summary && <div className="tl-host-tooltip-summary">{activeHost.summary}</div>}
-                </div>
-              ) : '选择时间轴宿主上下文（仅本地编辑辅助，不写入 .timeline 文件）'}
-              multiline
-              styles={{ tooltip: { maxWidth: 'calc(100vw - 24px)' } }}
-              disabled={hostPopoverOpen}
-            >
-              <Button
-                variant={activeHost ? 'light' : 'default'}
-                color={activeHost ? 'indigo' : undefined}
-                px={6}
-                style={{ flexShrink: 0, maxWidth: 210 }}
-                leftSection={<Box size={11} />}
-                rightSection={<ChevronDown size={11} />}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setHostPopoverOpen((prev) => {
-                    const next = !prev;
-                    if (next) setHostQuery('');
-                    return next;
-                  });
-                }}
-              >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block', maxWidth: 152 }}>
-                  宿主: {activeHost ? activeHost.typeName : '不限'}
-                </span>
-              </Button>
-            </Tooltip>
-          </Popover.Target>
-          <Popover.Dropdown
-            p={8}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-            onContextMenu={(e) => e.preventDefault()}
-          >
-            <Stack gap={6}>
-              <TextInput
-                size="xs"
-                data-autofocus
-                placeholder="搜索宿主类名..."
-                value={hostQuery}
-                onChange={(e) => setHostQuery(e.currentTarget.value)}
-                leftSection={<Search size={12} color="var(--text-dim)" />}
-                leftSectionWidth={26}
-                rightSection={hostQuery ? (
-                  <ActionIcon variant="subtle" color="gray" w={18} h={18} onClick={() => setHostQuery('')} aria-label="清除宿主搜索">
-                    <X size={11} />
-                  </ActionIcon>
-                ) : null}
-                rightSectionWidth={22}
-              />
-
-              <ScrollArea.Autosize mah={280} type="auto" offsetScrollbars>
-                <Stack gap={2} pr={2}>
-                  <button
-                    type="button"
-                    className={`tl-host-tree-row${activeHost === null ? ' active' : ''}`}
-                    onClick={() => {
-                      tl.setHostForFile(activeAssetPath, null);
-                      setHostPopoverOpen(false);
-                    }}
-                  >
-                    <span className="tl-host-tree-name">不限宿主（全部目标）</span>
-                    {activeHost === null && <Check size={12} color="var(--accent)" style={{ flexShrink: 0 }} />}
-                  </button>
-
-                  <Divider my={2} />
-
-                  {allHosts.length === 0 ? (
-                    <Text size="xs" c="dimmed" ta="center" py={12}>
-                      暂无已标注 [TimelineProvidesSlot] 的宿主类
-                    </Text>
-                  ) : filteredHostTree.length === 0 ? (
-                    <Text size="xs" c="dimmed" ta="center" py={12}>
-                      无匹配「{hostQuery}」的宿主类
-                    </Text>
-                  ) : (
-                    renderHostTreeNodes(filteredHostTree, 0)
-                  )}
-                </Stack>
-              </ScrollArea.Autosize>
-            </Stack>
-          </Popover.Dropdown>
-        </Popover>
-
         <Tooltip label={schemaTooltip}>
           <Button
             variant={showSchemaBanner ? 'light' : 'default'}
@@ -1712,17 +2163,16 @@ export function TimelineSequencerPanel() {
               轨道列表
             </button>
           </Tooltip>
-          {renderAddSlotMenu(
-            <Button
-              variant="filled"
-              color="indigo"
-              h={22}
-              px={7}
-              leftSection={<Plus size={11} />}
-            >
-              槽位
-            </Button>,
-          )}
+          <Button
+            variant="filled"
+            color="indigo"
+            h={22}
+            px={7}
+            leftSection={<Plus size={11} />}
+            onClick={openAddInputPicker}
+          >
+            添加 Input
+          </Button>
         </div>
 
         <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', height: RULER_H }}>
@@ -1795,890 +2245,364 @@ export function TimelineSequencerPanel() {
 
       {/* Single Unified Vertical Scroll Area — guarantees 0px horizontal line alignment */}
       <div className="tl-scroll-body" onScroll={() => { if (ctxMenu) setCtxMenu(null); }}>
-        {slots.length === 0 ? (
-          <div className="panel-empty" style={{ minHeight: 140 }}>
-            <Text size="xs" c="dimmed">暂无对象槽位，新增槽位后即可添加动画 / 事件 / 窗口轨道</Text>
-            {renderAddSlotMenu(
-              <Button variant="filled" color="indigo" leftSection={<Plus size={12} />}>
-                新增槽位
-              </Button>,
-            )}
-          </div>
-        ) : (
-          <div className="tl-scroll-inner" onPointerDownCapture={(e) => blurActiveEditable(e.target)}>
-            {/* Left Column: Slot & Track Header Rows */}
+        <div className="tl-scroll-inner" onPointerDownCapture={(e) => blurActiveEditable(e.target)}>
+          {/* Left Column: Global + Inputs & Track Header Rows */}
+          <div
+            className="tl-left-col"
+            style={{ width: HEADER_W }}
+            onClick={(e) => { if (e.target === e.currentTarget) tl.setSelection({ kind: 'timeline' }); }}
+          >
+            {/* Global (TimelineContext) Group Header */}
             <div
-              className="tl-left-col"
-              style={{ width: HEADER_W }}
-              onClick={(e) => { if (e.target === e.currentTarget) tl.setSelection({ kind: 'timeline' }); }}
+              className={`tl-hdr-global${sel.kind === 'globalGroup' ? ' active' : ''}`}
+              style={{ height: ROW_H }}
+              onClick={() => tl.setSelection({ kind: 'globalGroup' })}
+              title="顶层全局轨道（目标：TimelineContext）"
             >
-              {slots.map((slot, slotIdx) => {
-                const collapsed = Boolean(tl.collapsedSlots[slot.slotId]);
-                const isSlotSel = sel.kind === 'slot' && sel.slotIdx === slotIdx;
-                const liveInfo = slotSchemas[slotIdx];
-                const hostBinding = getSlotHostBindingStatus(slot, activeHost);
-                const cleanTargetType = (slot.targetType ?? '').trim();
-                const matchedTargetFullType = cleanTargetType && editorSchema
-                  ? (
-                    editorSchema.targets.find((t) => t.key === cleanTargetType || t.fullTypeName === cleanTargetType || t.typeName === cleanTargetType)?.fullTypeName
-                    ?? editorSchema.properties.find((p) => p.fullTypeName === cleanTargetType || p.typeName === cleanTargetType)?.fullTypeName
-                    ?? null
-                  )
-                  : null;
-                const animationTrackBlocked = Boolean(matchedTargetFullType && matchedTargetFullType !== ANIMATION_RUNTIME_FULL_TYPE);
-
-                return (
-                  <Fragment key={`${slot.slotId}-${slotIdx}`}>
-                    <div
-                      className={`tl-hdr-slot${isSlotSel ? ' active' : ''}`}
-                      style={{ height: ROW_H }}
-                      onClick={() => tl.setSelection({ kind: 'slot', slotIdx })}
-                      onDoubleClick={() => setRenamingSlot({ idx: slotIdx, value: slot.slotId })}
-                    >
-                      <ActionIcon
-                        variant="subtle"
-                        color="gray"
-                        w={18}
-                        h={18}
-                        style={{ flexShrink: 0 }}
-                        onClick={(e) => { e.stopPropagation(); tl.toggleSlotCollapsed(slot.slotId); }}
-                        onDoubleClick={(e) => e.stopPropagation()}
-                        aria-label={collapsed ? '展开槽位' : '折叠槽位'}
-                      >
-                        {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                w={18}
+                h={18}
+                style={{ flexShrink: 0 }}
+                onClick={(e) => { e.stopPropagation(); tl.toggleGlobalCollapsed(); }}
+                aria-label={tl.globalCollapsed ? '展开全局轨' : '折叠全局轨'}
+              >
+                {tl.globalCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+              </ActionIcon>
+              <Globe size={12} color="var(--accent)" style={{ flexShrink: 0 }} />
+              <span className="tree-label">Global</span>
+              <span className="tl-input-type-tag" title="TimelineContext">
+                {globalTracks.length > 0 ? `${globalTracks.length} 轨` : 'Context'}
+              </span>
+              <Group gap={1} wrap="nowrap" style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
+                <Menu
+                  opened={addMenuScope === 'global'}
+                  onChange={(open) => setAddMenuScope(open ? 'global' : null)}
+                  position="bottom-end"
+                  offset={2}
+                  width={186}
+                  withinPortal
+                  zIndex={1350}
+                >
+                  <Menu.Target>
+                    <Tooltip label="添加全局轨道">
+                      <ActionIcon variant="subtle" color="indigo" w={20} h={20} aria-label="添加全局轨道">
+                        <Plus size={12} />
                       </ActionIcon>
-                      <Layers size={12} color="var(--cyan)" style={{ flexShrink: 0 }} />
+                    </Tooltip>
+                  </Menu.Target>
+                  <Menu.Dropdown>
+                    <Menu.Label>全局轨 (TimelineContext)</Menu.Label>
+                    <Menu.Item
+                      leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.event.color}1F`, color: TRACK_META.event.color }}>E</span>}
+                      onClick={() => handleAddGlobalTrack('event')}
+                    >
+                      事件轨 (Event)
+                    </Menu.Item>
+                    <Menu.Item
+                      leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.window.color}1F`, color: TRACK_META.window.color }}>W</span>}
+                      onClick={() => handleAddGlobalTrack('window')}
+                    >
+                      窗口轨 (Window)
+                    </Menu.Item>
+                  </Menu.Dropdown>
+                </Menu>
+              </Group>
+            </div>
 
-                      {renamingSlot?.idx === slotIdx ? (
-                        <Group
-                          gap={2}
-                          wrap="nowrap"
+            {!tl.globalCollapsed && renderTrackHeaderRows('global', globalTracks, null)}
+
+            {/* 2-Layer Inputs -> Tracks */}
+            {inputs.map((input, inputIdx) => {
+              const collapsed = Boolean(tl.collapsedInputs[input.id]);
+              const isInputSel = sel.kind === 'input' && sel.inputIdx === inputIdx;
+              const inputSchema = findInputSchema(editorSchema, input.type);
+              const inputIssue = getInputValidationIssue(input, inputIdx, inputs, editorSchema);
+              const liveTargetId = liveTargetsByInputIdx[inputIdx];
+
+              return (
+                <Fragment key={`${input.id}-${inputIdx}`}>
+                  <div
+                    className={`tl-hdr-slot${isInputSel ? ' active' : ''}`}
+                    style={{ height: ROW_H }}
+                    onClick={() => tl.setSelection({ kind: 'input', inputIdx })}
+                    onDoubleClick={() => startRenameInput(inputIdx, input.id)}
+                  >
+                    <ActionIcon
+                      variant="subtle"
+                      color="gray"
+                      w={18}
+                      h={18}
+                      style={{ flexShrink: 0 }}
+                      onClick={(e) => { e.stopPropagation(); tl.toggleInputCollapsed(input.id); }}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      aria-label={collapsed ? '展开输入' : '折叠输入'}
+                    >
+                      {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </ActionIcon>
+                    <Layers size={12} color="var(--cyan)" style={{ flexShrink: 0 }} />
+
+                    {renamingInput?.idx === inputIdx ? (
+                      <Group
+                        gap={2}
+                        wrap="nowrap"
+                        style={{ flex: 1, minWidth: 0 }}
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                      >
+                        <TextInput
                           style={{ flex: 1, minWidth: 0 }}
+                          styles={{ input: { height: 22, minHeight: 22, fontFamily: 'var(--font-mono)', paddingLeft: 5, paddingRight: 5 } }}
+                          autoFocus
+                          value={renamingInput.value}
+                          onChange={(e) => setRenamingInput({ idx: inputIdx, value: e.currentTarget.value })}
+                          onBlur={commitRenameInput}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitRenameInput();
+                            } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelRenameInput();
+                            }
+                          }}
+                        />
+                        <ActionIcon variant="subtle" color="indigo" w={19} h={19} onMouseDown={(e) => e.preventDefault()} onClick={commitRenameInput} aria-label="确认重命名">
+                          <Check size={12} />
+                        </ActionIcon>
+                        <ActionIcon variant="subtle" color="gray" w={19} h={19} onMouseDown={(e) => e.preventDefault()} onClick={cancelRenameInput} aria-label="取消重命名">
+                          <X size={12} />
+                        </ActionIcon>
+                      </Group>
+                    ) : (
+                      <>
+                        <span className="tree-label" title={`${input.id} (${input.type})（双击重命名）`}>
+                          {input.id || '<未命名>'}
+                        </span>
+                        <Tooltip
+                          label={inputSchema?.summary ? `${input.type} — ${inputSchema.summary}` : input.type}
+                          multiline
+                          maw={260}
+                        >
+                          <span className="tl-input-type-tag">{formatShortInputType(input.type)}</span>
+                        </Tooltip>
+                        {isLive && liveTargetId && (
+                          <Tooltip label={`Live Link: ${liveTargetId}`}>
+                            <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--teal)', flexShrink: 0 }} />
+                          </Tooltip>
+                        )}
+                        {inputIssue && (
+                          <Tooltip label={inputIssue} multiline maw={260}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', color: '#D32F2F', flexShrink: 0 }}>
+                              <AlertTriangle size={12} />
+                            </span>
+                          </Tooltip>
+                        )}
+                        <Group
+                          gap={1}
+                          wrap="nowrap"
+                          style={{ flexShrink: 0 }}
                           onClick={(e) => e.stopPropagation()}
                           onDoubleClick={(e) => e.stopPropagation()}
                         >
-                          <TextInput
-                            style={{ flex: 1, minWidth: 0 }}
-                            styles={{ input: { height: 22, minHeight: 22, fontFamily: 'var(--font-mono)', paddingLeft: 5, paddingRight: 5 } }}
-                            autoFocus
-                            value={renamingSlot.value}
-                            onChange={(e) => setRenamingSlot({ idx: slotIdx, value: e.currentTarget.value })}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') commitRenameSlot();
-                              if (e.key === 'Escape') setRenamingSlot(null);
-                            }}
-                          />
-                          <ActionIcon variant="subtle" color="indigo" w={19} h={19} onClick={commitRenameSlot} aria-label="确认重命名">
-                            <Check size={12} />
-                          </ActionIcon>
-                          <ActionIcon variant="subtle" color="gray" w={19} h={19} onClick={() => setRenamingSlot(null)} aria-label="取消重命名">
-                            <X size={12} />
-                          </ActionIcon>
-                        </Group>
-                      ) : (
-                        <>
-                          <span className="tree-label" title={`${slot.slotId}（双击重命名）`}>
-                            {slot.slotId}
-                          </span>
-                          {isLive && liveInfo?.targetId && (
-                            <Tooltip label={`Live Link: ${liveInfo.targetId}`}>
-                              <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--teal)', flexShrink: 0 }} />
-                            </Tooltip>
-                          )}
-                          {activeHost && (hostBinding.kind === 'unbound' || hostBinding.kind === 'slot-id-mismatch') && (
-                            <Tooltip
-                              label={
-                                hostBinding.kind === 'slot-id-mismatch'
-                                  ? `槽位 ID "${slot.slotId}" 与宿主 ${activeHost.typeName} 声明不一致（期望：${hostBinding.expectedSlotIds.join(', ')}）`
-                                  : (cleanTargetType
-                                    ? `宿主 ${activeHost.typeName} 未绑定目标类型 "${cleanTargetType}"`
-                                    : `宿主 ${activeHost.typeName} 未绑定当前未指定 targetType 的槽位`)
-                              }
-                              multiline
-                              maw={260}
-                            >
-                              <span style={{ display: 'inline-flex', alignItems: 'center', color: '#E6A100', flexShrink: 0 }}>
-                                <AlertTriangle size={12} />
-                              </span>
-                            </Tooltip>
-                          )}
-                          {/*
-                           * Group stops click/dblclick bubbling to the slot row while keeping ActionIcon free of
-                           * an own onClick prop so Mantine Tooltip does not overwrite Menu.Target's toggleDropdown.
-                           */}
-                          <Group
-                            gap={1}
-                            wrap="nowrap"
-                            style={{ flexShrink: 0 }}
-                            onClick={(e) => e.stopPropagation()}
-                            onDoubleClick={(e) => e.stopPropagation()}
+                          <Menu
+                            opened={addMenuScope === inputIdx}
+                            onChange={(open) => setAddMenuScope(open ? inputIdx : null)}
+                            position="bottom-end"
+                            offset={2}
+                            width={244}
+                            withinPortal
+                            zIndex={1350}
                           >
-                            <Menu
-                              opened={addMenuSlotIdx === slotIdx}
-                              onChange={(open) => setAddMenuSlotIdx(open ? slotIdx : null)}
-                              position="bottom-end"
-                              offset={2}
-                              width={206}
-                              withinPortal
-                              zIndex={1350}
-                            >
-                              <Menu.Target>
-                                <Tooltip label="新增轨道">
-                                  <ActionIcon variant="subtle" color="indigo" w={20} h={20} aria-label="新增轨道">
-                                    <Plus size={12} />
-                                  </ActionIcon>
-                                </Tooltip>
-                              </Menu.Target>
-                              <Menu.Dropdown>
-                                <Menu.Label>向 {slot.slotId} 新增轨道</Menu.Label>
-                                <Tooltip
-                                  label="仅 AnimationRuntime 槽位（如 player_anim / item_anim / 后处理）支持动画轨"
-                                  disabled={!animationTrackBlocked}
-                                  position="right"
-                                  withArrow
-                                >
-                                  <div>
+                            <Menu.Target>
+                              <Tooltip label="按目标成员新增轨道">
+                                <ActionIcon variant="subtle" color="indigo" w={20} h={20} aria-label="新增轨道">
+                                  <Plus size={12} />
+                                </ActionIcon>
+                              </Tooltip>
+                            </Menu.Target>
+                            <Menu.Dropdown>
+                              <Menu.Label>向 {input.id} 新增轨道（选目标成员）</Menu.Label>
+                              {!inputSchema ? (
+                                <Menu.Item disabled>
+                                  <Text size="xs" c="dimmed">输入类型「{input.type}」未在 Schema 中注册</Text>
+                                </Menu.Item>
+                              ) : inputSchema.members.length === 0 ? (
+                                <Menu.Item disabled>
+                                  <Text size="xs" c="dimmed">该输入未暴露任何成员</Text>
+                                </Menu.Item>
+                              ) : (
+                                inputSchema.members.map((member) => (
+                                  member.isAnimationRuntime ? (
                                     <Menu.Item
-                                      disabled={animationTrackBlocked}
+                                      key={member.key}
+                                      title={member.summary ?? `${member.key} (${member.leafTypeName})`}
                                       leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.animation.color}1F`, color: TRACK_META.animation.color }}>A</span>}
-                                      onClick={() => { if (!animationTrackBlocked) handleAddSingleTrack(slotIdx, 'animation'); }}
+                                      rightSection={<Text size="xs" c="dimmed" ff="monospace" style={{ fontSize: 10 }}>Anim</Text>}
+                                      onClick={() => handleAddInputTrack(inputIdx, member.key, 'animation')}
                                     >
-                                      动画片段轨 (Animation)
+                                      <Text size="xs" ff="monospace" fw={500}>{member.key}</Text>
                                     </Menu.Item>
-                                  </div>
-                                </Tooltip>
-                                <Menu.Item
-                                  leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.event.color}1F`, color: TRACK_META.event.color }}>E</span>}
-                                  onClick={() => handleAddSingleTrack(slotIdx, 'event')}
-                                >
-                                  事件轨 (Event)
-                                </Menu.Item>
-                                <Menu.Item
-                                  leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.window.color}1F`, color: TRACK_META.window.color }}>W</span>}
-                                  onClick={() => handleAddSingleTrack(slotIdx, 'window')}
-                                >
-                                  窗口轨 (Window)
-                                </Menu.Item>
-                              </Menu.Dropdown>
-                            </Menu>
-
-                            <Tooltip label="重命名槽位">
-                              <ActionIcon
-                                variant="subtle"
-                                color="gray"
-                                w={20}
-                                h={20}
-                                className="tl-row-hover-btn"
-                                onClick={() => setRenamingSlot({ idx: slotIdx, value: slot.slotId })}
-                                aria-label="重命名槽位"
-                              >
-                                <Pencil size={11} />
-                              </ActionIcon>
-                            </Tooltip>
-                            <Tooltip label="删除槽位">
-                              <ActionIcon
-                                variant="subtle"
-                                color="red"
-                                w={20}
-                                h={20}
-                                className="tl-row-hover-btn"
-                                onClick={() => handleDeleteSlot(slotIdx)}
-                                aria-label="删除槽位"
-                              >
-                                <Trash2 size={11} />
-                              </ActionIcon>
-                            </Tooltip>
-                          </Group>
-                        </>
-                      )}
-                    </div>
-
-                    {!collapsed && (slot.tracks ?? []).map((track, trackIdx) => {
-                      const meta = TRACK_META[track.kind];
-                      const isTrSel = 'slotIdx' in sel && sel.slotIdx === slotIdx && 'trackIdx' in sel && sel.trackIdx === trackIdx;
-                      const isAlt = headerTrackOrdinal % 2 === 1;
-                      headerTrackOrdinal++;
-                      const label = track.name || meta.label;
-                      const expandedClips = getExpandedInlineClipsForTrack(slotIdx, trackIdx, track);
-
-                      return (
-                        <Fragment key={`${track.kind}-${trackIdx}`}>
-                          <div
-                            className={`tl-hdr-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
-                            style={{ height: ROW_H }}
-                            onClick={() => tl.setSelection({ kind: 'track', slotIdx, trackIdx })}
-                            title={`${meta.label}: ${label}`}
-                          >
-                            <span className="tl-badge" style={{ background: `${meta.color}1F`, color: meta.color }}>
-                              {meta.badge}
-                            </span>
-                            {renamingTrack?.slotIdx === slotIdx && renamingTrack.trackIdx === trackIdx ? (
-                              <input
-                                type="text"
-                                autoFocus
-                                value={renamingTrack.value}
-                                placeholder={meta.label}
-                                style={{
-                                  flex: 1, minWidth: 0, height: 22, padding: '0 5px', fontSize: 11.5,
-                                  border: '1px solid var(--accent)', borderRadius: 3, background: '#FFFFFF',
-                                  color: 'var(--text)', fontFamily: 'inherit', outline: 'none',
-                                }}
-                                onFocus={(e) => e.currentTarget.select()}
-                                onClick={(e) => e.stopPropagation()}
-                                onDoubleClick={(e) => e.stopPropagation()}
-                                onChange={(e) => setRenamingTrack({ slotIdx, trackIdx, value: e.currentTarget.value })}
-                                onBlur={commitRenameTrack}
-                                onKeyDown={(e) => {
-                                  e.stopPropagation();
-                                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                  if (e.key === 'Enter') {
-                                    e.preventDefault();
-                                    commitRenameTrack();
-                                  } else if (e.key === 'Escape') {
-                                    e.preventDefault();
-                                    cancelRenameTrack();
-                                  }
-                                }}
-                              />
-                            ) : (
-                              <span
-                                className="tree-label"
-                                title={`${meta.label}: ${label}（双击重命名）`}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  startRenameTrack(slotIdx, trackIdx, track.name ?? '');
-                                }}
-                              >
-                                {label}
-                              </span>
-                            )}
-                            <Group gap={1} wrap="nowrap" style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-                              <Tooltip label={track.muted ? '启用轨道' : '禁用轨道'}>
-                                <ActionIcon
-                                  variant={track.muted ? 'light' : 'subtle'}
-                                  color={track.muted ? 'red' : 'gray'}
-                                  w={20}
-                                  h={20}
-                                  onClick={() => mutateTrack(slotIdx, trackIdx, (tr) => ({ ...tr, muted: !tr.muted }))}
-                                  aria-label={track.muted ? '启用轨道' : '禁用轨道'}
-                                >
-                                  {track.muted ? <EyeOff size={11} /> : <Eye size={11} />}
-                                </ActionIcon>
-                              </Tooltip>
-                              <Tooltip label="删除轨道">
-                                <ActionIcon
-                                  variant="subtle"
-                                  color="red"
-                                  w={20}
-                                  h={20}
-                                  className="tl-row-hover-btn"
-                                  onClick={() => handleDeleteTrack(slotIdx, trackIdx)}
-                                  aria-label="删除轨道"
-                                >
-                                  <Trash2 size={11} />
-                                </ActionIcon>
-                              </Tooltip>
-                            </Group>
-                          </div>
-
-                          {expandedClips.map((info) => {
-                            const clipSelectedKeys = sel.kind === 'inlineAnimKeys'
-                              && sel.slotIdx === info.slotIdx
-                              && sel.trackIdx === info.trackIdx
-                              && sel.itemIdx === info.itemIdx
-                              ? sel.selectedKeys
-                              : [];
-                            const animTracks = info.animDoc?.tracks ?? [];
-
-                            return (
-                              <Fragment key={`inline-hdr-${info.clipKey}`}>
-                                <div
-                                  className="tl-hdr-inline-head"
-                                  style={{ height: INLINE_HEADER_H }}
-                                  onClick={() => tl.setSelection({ kind: 'animationClip', slotIdx: info.slotIdx, trackIdx: info.trackIdx, itemIdx: info.itemIdx })}
-                                >
-                                  <span
-                                    className="tree-label input-mono"
-                                    style={{ fontSize: 10.5, fontWeight: 600 }}
-                                    title={info.animPath}
-                                  >
-                                    {basenameOf(info.animPath)}
-                                  </span>
-                                  {info.isDirty && (
-                                    <Tooltip label="有未保存更改">
-                                      <span className="tl-inline-dirty-dot" />
-                                    </Tooltip>
-                                  )}
-                                  {info.isShared && (
-                                    <Tooltip label="共享资产 · 当前时间轴多处引用此 .anim，修改将同步生效">
-                                      <Badge size="xs" variant="light" color="orange" px={4} style={{ flexShrink: 0, height: 15, fontSize: 9 }}>
-                                        共享
-                                      </Badge>
-                                    </Tooltip>
-                                  )}
-                                  <Group gap={1} wrap="nowrap" style={{ flexShrink: 0 }} onClick={(e) => e.stopPropagation()}>
-                                    <Tooltip label="添加动画属性轨道">
-                                      <ActionIcon
-                                        variant="subtle"
-                                        color="teal"
-                                        w={18}
-                                        h={18}
-                                        disabled={!info.animDoc}
-                                        onClick={() => setInlineAddTrackTarget({
-                                          slotIdx: info.slotIdx, trackIdx: info.trackIdx, itemIdx: info.itemIdx, animPath: info.animPath,
-                                        })}
-                                        aria-label="添加动画属性轨道"
-                                      >
-                                        <Plus size={11} />
-                                      </ActionIcon>
-                                    </Tooltip>
-                                    <Tooltip label={info.isDirty ? `保存 ${basenameOf(info.animPath)}` : '无未保存更改'}>
-                                      <ActionIcon
-                                        variant={info.isDirty ? 'filled' : 'subtle'}
-                                        color={info.isDirty ? 'indigo' : 'gray'}
-                                        w={18}
-                                        h={18}
-                                        disabled={!info.isDirty}
-                                        onClick={() => void useEditorStore.getState().saveDocumentByPath(info.animPath)}
-                                        aria-label="保存关联动画"
-                                      >
-                                        <Save size={10.5} />
-                                      </ActionIcon>
-                                    </Tooltip>
-                                    <Tooltip label="在独立标签页打开">
-                                      <ActionIcon
-                                        variant="subtle"
-                                        color="gray"
-                                        w={18}
-                                        h={18}
-                                        onClick={() => void useEditorStore.getState().openAsset(info.animPath)}
-                                        aria-label="在独立标签页打开"
-                                      >
-                                        <ExternalLink size={10.5} />
-                                      </ActionIcon>
-                                    </Tooltip>
-                                    <Tooltip label="收起内联轨道">
-                                      <ActionIcon
-                                        variant="subtle"
-                                        color="gray"
-                                        w={18}
-                                        h={18}
-                                        onClick={() => tl.collapseInlineClip(info.clipKey)}
-                                        aria-label="收起内联轨道"
-                                      >
-                                        <ChevronUp size={11} />
-                                      </ActionIcon>
-                                    </Tooltip>
-                                  </Group>
-                                </div>
-
-                                {animTracks.map((animTrack, animTrackIdx) => {
-                                  const curveKey = makeInlineCurveKey(info.clipKey, animTrack.property);
-                                  const curveExpanded = Boolean(tl.expandedInlineCurves[curveKey]);
-                                  const isInlineTrackSel = (
-                                    sel.kind === 'inlineAnimTrack'
-                                    && sel.slotIdx === info.slotIdx
-                                    && sel.trackIdx === info.trackIdx
-                                    && sel.itemIdx === info.itemIdx
-                                    && sel.animTrackIdx === animTrackIdx
-                                  ) || clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx);
-                                  const activeCh = Number(tl.inlineActiveChannels[curveKey] ?? '0') || 0;
-
-                                  return (
-                                    <Fragment key={`inline-tr-hdr-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}>
-                                      <div
-                                        className={`tl-hdr-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
-                                        style={{ height: INLINE_ROW_H }}
-                                        onClick={(e) => {
-                                          blurActiveEditable(e.target);
-                                          tl.setSelection({
-                                            kind: 'inlineAnimTrack',
-                                            slotIdx: info.slotIdx,
-                                            trackIdx: info.trackIdx,
-                                            itemIdx: info.itemIdx,
-                                            animPath: info.animPath,
-                                            animTrackIdx,
-                                          });
-                                        }}
-                                        onDoubleClick={() => tl.toggleInlineCurveExpanded(curveKey)}
-                                        title={`${animTrack.property} (${animTrack.type}) · ${animTrack.curve?.keys?.length ?? 0} 帧 · 双击展开曲线`}
-                                      >
-                                        <ActionIcon
-                                          variant="subtle"
-                                          color={curveExpanded ? 'indigo' : 'gray'}
-                                          w={16}
-                                          h={16}
-                                          style={{ flexShrink: 0 }}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            tl.toggleInlineCurveExpanded(curveKey);
-                                          }}
-                                          onDoubleClick={(e) => e.stopPropagation()}
-                                          aria-label={curveExpanded ? '收起曲线' : '展开曲线'}
+                                  ) : (
+                                    <Menu.Sub
+                                      key={member.key}
+                                      position="right-start"
+                                      offset={4}
+                                      closeDelay={120}
+                                      middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+                                    >
+                                      <Menu.Sub.Target>
+                                        <Menu.Sub.Item
+                                          title={member.summary ?? `${member.key} (${member.leafTypeName})`}
+                                          rightSection={(
+                                            <Group gap={4} wrap="nowrap">
+                                              <Text size="xs" c="dimmed" style={{ fontSize: 10 }}>{member.leafTypeName}</Text>
+                                              <ChevronRight size={11} />
+                                            </Group>
+                                          )}
                                         >
-                                          {curveExpanded ? <ChevronDown size={10.5} /> : <ChevronRight size={10.5} />}
-                                        </ActionIcon>
-                                        <span style={{ width: 6, height: 6, borderRadius: '50%', background: trackColor(animTrack.type), flexShrink: 0 }} />
-                                        <span className="tree-label input-mono" style={{ fontSize: 10.5 }}>
-                                          {animTrack.property}
-                                        </span>
-                                        <Tooltip label="删除动画子轨">
-                                          <ActionIcon
-                                            variant="subtle"
-                                            color="red"
-                                            w={17}
-                                            h={17}
-                                            className="tl-row-hover-btn"
-                                            style={{ flexShrink: 0 }}
-                                            onClick={(e) => {
-                                              e.stopPropagation();
-                                              deleteInlineAnimTrack(info.animPath, animTrackIdx);
-                                            }}
-                                            onDoubleClick={(e) => e.stopPropagation()}
-                                            aria-label="删除动画子轨"
-                                          >
-                                            <Trash2 size={10.5} />
-                                          </ActionIcon>
-                                        </Tooltip>
-                                      </div>
+                                          <Text size="xs" ff="monospace" fw={500}>{member.key}</Text>
+                                        </Menu.Sub.Item>
+                                      </Menu.Sub.Target>
+                                      <Menu.Sub.Dropdown style={{ minWidth: 168 }}>
+                                        <Menu.Label>{input.id}.{member.key}</Menu.Label>
+                                        <Menu.Item
+                                          leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.event.color}1F`, color: TRACK_META.event.color }}>E</span>}
+                                          onClick={() => handleAddInputTrack(inputIdx, member.key, 'event')}
+                                        >
+                                          事件轨 (Event)
+                                        </Menu.Item>
+                                        <Menu.Item
+                                          leftSection={<span className="tl-badge" style={{ background: `${TRACK_META.window.color}1F`, color: TRACK_META.window.color }}>W</span>}
+                                          onClick={() => handleAddInputTrack(inputIdx, member.key, 'window')}
+                                        >
+                                          窗口轨 (Window)
+                                        </Menu.Item>
+                                      </Menu.Sub.Dropdown>
+                                    </Menu.Sub>
+                                  )
+                                ))
+                              )}
+                            </Menu.Dropdown>
+                          </Menu>
 
-                                      {curveExpanded && (
-                                        <InlineCurveHeader
-                                          clipKey={info.clipKey}
-                                          track={animTrack}
-                                          trackIndex={animTrackIdx}
-                                          currentTime={tl.currentTime}
-                                          activeChannel={activeCh}
-                                          selectedKeys={clipSelectedKeys}
-                                          dimmed={Boolean(track.muted)}
-                                          timeTransform={info.timeTransform}
-                                          onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
-                                          onSelectChannel={(ch) => {
-                                            tl.setInlineActiveChannel(curveKey, String(ch));
-                                            setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: null }));
-                                          }}
-                                          onFitY={() => setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: null }))}
-                                        />
-                                      )}
-                                    </Fragment>
-                                  );
-                                })}
-                              </Fragment>
-                            );
-                          })}
-                        </Fragment>
-                      );
-                    })}
-                  </Fragment>
-                );
-              })}
-            </div>
+                          <Tooltip label="重命名输入 ID">
+                            <ActionIcon
+                              variant="subtle"
+                              color="gray"
+                              w={20}
+                              h={20}
+                              className="tl-row-hover-btn"
+                              onClick={() => startRenameInput(inputIdx, input.id)}
+                              aria-label="重命名输入"
+                            >
+                              <Pencil size={11} />
+                            </ActionIcon>
+                          </Tooltip>
+                          <Tooltip label="删除输入">
+                            <ActionIcon
+                              variant="subtle"
+                              color="red"
+                              w={20}
+                              h={20}
+                              className="tl-row-hover-btn"
+                              onClick={() => handleDeleteInput(inputIdx)}
+                              aria-label="删除输入"
+                            >
+                              <Trash2 size={11} />
+                            </ActionIcon>
+                          </Tooltip>
+                        </Group>
+                      </>
+                    )}
+                  </div>
 
-            {/* Right Column: Shared 60fps Grid + Slot/Track Lanes */}
-            <div
-              ref={lanesHostRef}
-              className="tl-right-col"
-              style={{ cursor: isPanning ? 'grabbing' : undefined }}
-              onContextMenu={(e) => e.preventDefault()}
-              onPointerDown={(e) => {
-                if (e.button === 1) startHorizontalPan(e);
-                else if (e.button === 2) startRightPanOrContextMenu(e, null);
-              }}
-            >
-              {/* Shared Vertical 60fps Frame Gridlines */}
-              {majorTicks.map((f) => (
-                <div
-                  key={f}
-                  style={{
-                    position: 'absolute', left: timeToX(f / TIMELINE_FPS), top: 0, bottom: 0, width: 1,
-                    background: 'rgba(15, 23, 42, 0.055)', pointerEvents: 'none', zIndex: 0,
-                  }}
-                />
-              ))}
+                  {!collapsed && renderTrackHeaderRows(inputIdx, input.tracks ?? [], inputSchema)}
+                </Fragment>
+              );
+            })}
 
-              {/* Shared Timeline Duration Dashed Line */}
+            {inputs.length === 0 && (
+              <div style={{ padding: '14px 10px', textAlign: 'center', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6 }}>
+                <Text size="xs" c="dimmed">暂无输入集合，添加 Input 后可创建动画 / 事件 / 窗口轨</Text>
+                <Button size="compact-xs" variant="light" color="indigo" leftSection={<Plus size={11} />} onClick={openAddInputPicker}>
+                  添加 Input
+                </Button>
+              </div>
+            )}
+          </div>
+
+          {/* Right Column: Shared 60fps Grid + Global / Input / Track Lanes */}
+          <div
+            ref={lanesHostRef}
+            className="tl-right-col"
+            style={{ cursor: isPanning ? 'grabbing' : undefined }}
+            onContextMenu={(e) => e.preventDefault()}
+            onPointerDown={(e) => {
+              if (e.button === 1) startHorizontalPan(e);
+              else if (e.button === 2) startRightPanOrContextMenu(e, null);
+            }}
+          >
+            {/* Shared Vertical 60fps Frame Gridlines */}
+            {majorTicks.map((f) => (
               <div
-                className="tl-duration-line"
-                style={{ left: timeToX(effectiveDuration) }}
-                title={`总时长 ${effectiveDuration.toFixed(2)}s`}
-              />
-
-              {/* Live Magnet Snap Guide Line */}
-              {snapGuide !== null && (
-                <div className="tl-snap-guide" style={{ left: timeToX(snapGuide) }} />
-              )}
-
-              {/* Rows matching left column 1-to-1 */}
-              {slots.map((slot, slotIdx) => {
-                const collapsed = Boolean(tl.collapsedSlots[slot.slotId]);
-                const isSlotSel = sel.kind === 'slot' && sel.slotIdx === slotIdx;
-
-                return (
-                  <Fragment key={`${slot.slotId}-${slotIdx}`}>
-                    <div
-                      className={`tl-lane-slot${isSlotSel ? ' active' : ''}`}
-                      style={{ height: ROW_H }}
-                      onClick={() => tl.setSelection({ kind: 'slot', slotIdx })}
-                    />
-
-                    {!collapsed && (slot.tracks ?? []).map((track, trackIdx) => {
-                      const isTrSel = 'slotIdx' in sel && sel.slotIdx === slotIdx && 'trackIdx' in sel && sel.trackIdx === trackIdx;
-                      const isAlt = laneTrackOrdinal % 2 === 1;
-                      laneTrackOrdinal++;
-                      const expandedClips = getExpandedInlineClipsForTrack(slotIdx, trackIdx, track);
-
-                      return (
-                        <Fragment key={`${track.kind}-${trackIdx}`}>
-                          <div
-                            className={`tl-lane-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
-                            style={{ height: ROW_H }}
-                            onClick={() => tl.setSelection({ kind: 'track', slotIdx, trackIdx })}
-                            onDoubleClick={(e) => onTrackDoubleClick(e, slotIdx, trackIdx, track)}
-                            onPointerDown={(e) => {
-                              if (e.button !== 2) return;
-                              const clickTime = clientXToLaneTime(e.clientX, e.currentTarget);
-                              startRightPanOrContextMenu(e, { kind: 'track', slotIdx, trackIdx, clickTime });
-                            }}
-                          >
-                            {track.kind === 'animation' && (track.clips ?? []).map((clip: TimelineAnimationClipData, itemIdx) => {
-                              const canonicalClip = toCanonicalAssetPath(clip.clip);
-                              const clipKey = makeInlineClipKey(slotIdx, trackIdx, itemIdx);
-                              const isClipExpanded = Boolean(tl.expandedInlineClips[clipKey]);
-                              const origStart = Math.max(0, clip.start || 0);
-                              const visualDur = Math.max(0.05, clip.duration > 0 ? clip.duration : (tl.animDurations[canonicalClip] ?? 0.5));
-                              const origEnd = roundTime(origStart + visualDur);
-                              const { start, end, dragging } = resolvePreview('animationClip', slotIdx, trackIdx, itemIdx, origStart, origEnd);
-                              const dur = Math.max(0.05, end - start);
-                              const selected = sel.kind === 'animationClip' && sel.slotIdx === slotIdx && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
-                              const rawEnv = ensureEnvelope(clip.envelope);
-                              const env: BlendEnvelopeData = (rawEnv.easeIn > 0 || rawEnv.easeOut > 0)
-                                ? rawEnv
-                                : { ...rawEnv, easeIn: track.fadeIn || 0, easeOut: track.fadeOut || 0 };
-                              const label = canonicalClip ? basenameOf(canonicalClip) : '未选择 .anim';
-                              const itemRef = { kind: 'animationClip' as const, slotIdx, trackIdx, itemIdx, start: origStart, end: origEnd };
-
-                              return (
-                                <div
-                                  key={itemIdx}
-                                  className={`tl-clip-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
-                                  style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onDoubleClick={(e) => e.stopPropagation()}
-                                  onPointerDown={(e) => {
-                                    if (e.button === 2) {
-                                      startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'animationClip', slotIdx, trackIdx, itemIdx, itemRef: clip });
-                                      return;
-                                    }
-                                    startItemDrag(e, itemRef, 'move');
-                                  }}
-                                >
-                                  <div
-                                    className={`tl-action-card tl-action-anim${selected ? ' selected' : ''}`}
-                                    title={`${canonicalClip || '(空)'} | Layer ${track.layer} | w=${clip.weight}`}
-                                  >
-                                    <EnvelopeOverlay env={env} duration={dur} />
-                                    {canonicalClip && (
-                                      <button
-                                        type="button"
-                                        className={`tl-anim-expand-btn${isClipExpanded ? ' expanded' : ''}`}
-                                        title={isClipExpanded ? '收起内联 .anim 轨道' : '展开内联编辑 .anim 轨道与曲线'}
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          handleToggleInlineClip(slotIdx, trackIdx, itemIdx, canonicalClip);
-                                        }}
-                                        onDoubleClick={(e) => e.stopPropagation()}
-                                      >
-                                        {isClipExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-                                      </button>
-                                    )}
-                                    <span className="tl-action-title">{label}</span>
-                                    <span className="tl-action-meta">
-                                      L{track.layer}·w{clip.weight}{clip.duration === 0 ? '·auto' : ''}
-                                    </span>
-                                  </div>
-                                  <div className="tl-clip-handle left" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-left')} />
-                                  <div className="tl-clip-handle right" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-right')} />
-                                </div>
-                              );
-                            })}
-
-                            {track.kind === 'window' && (track.windows ?? []).map((win: TimelineWindowNodeData, itemIdx) => {
-                              const origStart = Math.max(0, win.start || 0);
-                              const origEnd = Math.max(origStart + 0.02, win.end || origStart + 0.02);
-                              const { start, end, dragging } = resolvePreview('window', slotIdx, trackIdx, itemIdx, origStart, origEnd);
-                              const dur = Math.max(0.02, end - start);
-                              const selected = sel.kind === 'window' && sel.slotIdx === slotIdx && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
-                              const label = String(win.$type ?? win.type ?? 'Window');
-                              const itemRef = { kind: 'window' as const, slotIdx, trackIdx, itemIdx, start: origStart, end: origEnd };
-
-                              return (
-                                <div
-                                  key={itemIdx}
-                                  className={`tl-clip-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
-                                  style={{ left: timeToX(start), width: Math.max(8, dur * tl.pxPerSec) }}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onDoubleClick={(e) => e.stopPropagation()}
-                                  onPointerDown={(e) => {
-                                    if (e.button === 2) {
-                                      startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'window', slotIdx, trackIdx, itemIdx, itemRef: win });
-                                      return;
-                                    }
-                                    startItemDrag(e, itemRef, 'move');
-                                  }}
-                                >
-                                  <div
-                                    className={`tl-action-win${selected ? ' selected' : ''}`}
-                                    title={`${label} [${start.toFixed(2)}s - ${end.toFixed(2)}s]`}
-                                  >
-                                    <span className="tl-action-title">{label}</span>
-                                  </div>
-                                  <div className="tl-clip-handle left" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-left')} />
-                                  <div className="tl-clip-handle right" onPointerDown={(e) => startItemDrag(e, itemRef, 'resize-right')} />
-                                </div>
-                              );
-                            })}
-
-                            {track.kind === 'event' && (track.events ?? []).map((ev: TimelineEventNodeData, itemIdx) => {
-                              const origT = Math.max(0, ev.t || 0);
-                              const { start: t, dragging } = resolvePreview('event', slotIdx, trackIdx, itemIdx, origT, origT);
-                              const selected = sel.kind === 'event' && sel.slotIdx === slotIdx && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
-                              const label = String(ev.$type ?? ev.type ?? 'Event');
-                              const itemRef = { kind: 'event' as const, slotIdx, trackIdx, itemIdx, start: origT, end: origT };
-
-                              return (
-                                <div
-                                  key={itemIdx}
-                                  className={`tl-event-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
-                                  style={{ left: timeToX(t) }}
-                                  title={`${label} @ ${t.toFixed(3)}s`}
-                                  onClick={(e) => e.stopPropagation()}
-                                  onDoubleClick={(e) => e.stopPropagation()}
-                                  onPointerDown={(e) => {
-                                    if (e.button === 2) {
-                                      startRightPanOrContextMenu(e, { kind: 'item', itemKind: 'event', slotIdx, trackIdx, itemIdx, itemRef: ev });
-                                      return;
-                                    }
-                                    startItemDrag(e, itemRef, 'move');
-                                  }}
-                                >
-                                  <span className="tl-event-diamond" />
-                                  <span className="tl-event-pill">{label}</span>
-                                </div>
-                              );
-                            })}
-                          </div>
-
-                          {expandedClips.map((info) => {
-                            const clipSelectedKeys = sel.kind === 'inlineAnimKeys'
-                              && sel.slotIdx === info.slotIdx
-                              && sel.trackIdx === info.trackIdx
-                              && sel.itemIdx === info.itemIdx
-                              ? sel.selectedKeys
-                              : [];
-                            const animTracks = info.animDoc?.tracks ?? [];
-                            const windowLeft = timeToX(info.activeStart);
-                            const windowWidth = Math.max(4, info.activeDur * tl.pxPerSec);
-                            const isZeroSpeed = Math.abs(info.timeTransform.speedScale) <= 1e-6;
-                            const hasNonDefaultTiming = Math.abs(info.timeTransform.speedScale - 1) > 1e-4 || Math.abs(info.clip.clipIn || 0) > 1e-4;
-
-                            return (
-                              <Fragment key={`inline-lane-${info.clipKey}`}>
-                                <div
-                                  className="tl-lane-inline-head"
-                                  style={{ height: INLINE_HEADER_H }}
-                                  onClick={() => tl.setSelection({ kind: 'animationClip', slotIdx: info.slotIdx, trackIdx: info.trackIdx, itemIdx: info.itemIdx })}
-                                >
-                                  <div className="tl-inline-window-band" style={{ left: windowLeft, width: windowWidth }} />
-                                  <Group gap={6} wrap="nowrap" style={{ position: 'relative', zIndex: 2, minWidth: 0 }}>
-                                    {info.isShared && (
-                                      <Badge size="xs" variant="light" color="orange" style={{ flexShrink: 0 }}>
-                                        共享资产 · 修改同步生效
-                                      </Badge>
-                                    )}
-                                    {hasNonDefaultTiming && (
-                                      <Badge size="xs" variant="light" color={isZeroSpeed ? 'yellow' : 'teal'} ff="monospace" style={{ flexShrink: 0 }}>
-                                        {isZeroSpeed
-                                          ? 'speed=0 · 冻结'
-                                          : `speed=${info.timeTransform.speedScale}x${info.clip.clipIn ? ` · in=${info.clip.clipIn}s` : ''}`}
-                                      </Badge>
-                                    )}
-                                    {!info.entry && (
-                                      <Text size="xs" c="dimmed" truncate>正在加载 {basenameOf(info.animPath)}...</Text>
-                                    )}
-                                    {info.loadError && (
-                                      <Text size="xs" c="red.7" truncate>加载失败：{info.loadError}</Text>
-                                    )}
-                                    {info.animDoc && animTracks.length === 0 && (
-                                      <Text size="xs" c="dimmed" truncate>暂无属性轨道，点击左侧 + 添加轨道</Text>
-                                    )}
-                                  </Group>
-                                </div>
-
-                                {animTracks.map((animTrack, animTrackIdx) => {
-                                  const curveKey = makeInlineCurveKey(info.clipKey, animTrack.property);
-                                  const curveExpanded = Boolean(tl.expandedInlineCurves[curveKey]);
-                                  const isInlineTrackSel = (
-                                    sel.kind === 'inlineAnimTrack'
-                                    && sel.slotIdx === info.slotIdx
-                                    && sel.trackIdx === info.trackIdx
-                                    && sel.itemIdx === info.itemIdx
-                                    && sel.animTrackIdx === animTrackIdx
-                                  ) || clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx);
-                                  const activeCh = Number(tl.inlineActiveChannels[curveKey] ?? '0') || 0;
-
-                                  return (
-                                    <Fragment key={`inline-tr-lane-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}>
-                                      <div
-                                        className={`tl-lane-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
-                                        style={{ height: INLINE_ROW_H }}
-                                        onClick={(e) => {
-                                          blurActiveEditable(e.target);
-                                          tl.setSelection({
-                                            kind: 'inlineAnimTrack',
-                                            slotIdx: info.slotIdx,
-                                            trackIdx: info.trackIdx,
-                                            itemIdx: info.itemIdx,
-                                            animPath: info.animPath,
-                                            animTrackIdx,
-                                          });
-                                        }}
-                                        onDoubleClick={(e) => insertInlineKeyOnRow(e, info, animTrack)}
-                                      >
-                                        <div className="tl-inline-window-band" style={{ left: windowLeft, width: windowWidth }} />
-                                        {(animTrack.curve?.keys ?? []).map((k, ki) => {
-                                          const displayT = info.timeTransform.toDisplayTime(k.t);
-                                          if (!Number.isFinite(displayT)) return null;
-                                          const inside = isDisplayTimeInsideClip(displayT, info.clip, info.effectiveAnimDur);
-                                          const ref: KeyRef = { trackIndex: animTrackIdx, keyIndex: ki };
-                                          const isKeySel = clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx && r.keyIndex === ki);
-                                          return (
-                                            <div
-                                              key={ki}
-                                              className={`anim-key-diamond${inside ? '' : ' tl-inline-key-outside'}`}
-                                              data-dragging={isKeySel && draggingInlineKey ? 'true' : undefined}
-                                              title={`${animTrack.property} @ ${k.t.toFixed(3)}s (时间轴 ${displayT.toFixed(3)}s · ${toUiInterpMode(k)})${inside ? '' : ' · 有效播放区间外'}`}
-                                              onClick={isZeroSpeed ? undefined : (e) => e.stopPropagation()}
-                                              onDoubleClick={isZeroSpeed ? undefined : (e) => e.stopPropagation()}
-                                              onPointerDown={isZeroSpeed ? undefined : (e) => {
-                                                if (e.button !== 0) return;
-                                                e.stopPropagation();
-                                                blurActiveEditable(e.target);
-                                                const toggleMulti = e.ctrlKey || e.metaKey || e.shiftKey;
-                                                const nextKeys = toggleMulti
-                                                  ? (isKeySel
-                                                    ? clipSelectedKeys.filter((r) => !(r.trackIndex === animTrackIdx && r.keyIndex === ki))
-                                                    : [...clipSelectedKeys, ref])
-                                                  : (isKeySel ? clipSelectedKeys : [ref]);
-                                                if (nextKeys.length > 0) {
-                                                  tl.setSelection({
-                                                    kind: 'inlineAnimKeys',
-                                                    slotIdx: info.slotIdx,
-                                                    trackIdx: info.trackIdx,
-                                                    itemIdx: info.itemIdx,
-                                                    animPath: info.animPath,
-                                                    selectedKeys: nextKeys,
-                                                  });
-                                                  startInlineKeyDrag(e, info, nextKeys, ref);
-                                                } else {
-                                                  tl.setSelection({
-                                                    kind: 'inlineAnimTrack',
-                                                    slotIdx: info.slotIdx,
-                                                    trackIdx: info.trackIdx,
-                                                    itemIdx: info.itemIdx,
-                                                    animPath: info.animPath,
-                                                    animTrackIdx,
-                                                  });
-                                                }
-                                              }}
-                                              style={{
-                                                left: timeToX(displayT) - 4.5,
-                                                top: INLINE_ROW_H / 2 - 4.5,
-                                                pointerEvents: isZeroSpeed ? 'none' : undefined,
-                                                opacity: isZeroSpeed ? 0.45 : undefined,
-                                                cursor: isZeroSpeed ? 'default' : 'ew-resize',
-                                                background: isKeySel ? '#3F51B5' : trackColor(animTrack.type),
-                                                border: isKeySel ? '1.5px solid #1A237E' : '1px solid rgba(255, 255, 255, 0.92)',
-                                                boxShadow: isKeySel ? '0 0 6px rgba(63, 81, 181, 0.55)' : '0 1px 2px rgba(0, 0, 0, 0.22)',
-                                              }}
-                                            />
-                                          );
-                                        })}
-                                      </div>
-
-                                      {curveExpanded && info.animDoc && (
-                                        <InlineCurveCanvas
-                                          clipKey={info.clipKey}
-                                          doc={info.animDoc}
-                                          track={animTrack}
-                                          trackIndex={animTrackIdx}
-                                          duration={info.effectiveAnimDur}
-                                          currentTime={tl.currentTime}
-                                          zoomPxPerSec={tl.pxPerSec}
-                                          scrollX={tl.scrollX}
-                                          width={lanesWidth}
-                                          activeChannel={activeCh}
-                                          customYRange={inlineCustomYRanges[curveKey] ?? null}
-                                          selectedKeys={clipSelectedKeys}
-                                          dimmed={Boolean(track.muted)}
-                                          ownerTabKey={activeAssetPath ? canonicalDocKey(activeAssetPath) : undefined}
-                                          timeTransform={info.timeTransform}
-                                          onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
-                                          onChangeCustomYRange={(range) => setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: range }))}
-                                          onSelectTrack={(ti) => tl.setSelection({
-                                            kind: 'inlineAnimTrack',
-                                            slotIdx: info.slotIdx,
-                                            trackIdx: info.trackIdx,
-                                            itemIdx: info.itemIdx,
-                                            animPath: info.animPath,
-                                            animTrackIdx: ti,
-                                          })}
-                                          onSelectKeys={(keys) => {
-                                            if (keys.length > 0) {
-                                              tl.setSelection({
-                                                kind: 'inlineAnimKeys',
-                                                slotIdx: info.slotIdx,
-                                                trackIdx: info.trackIdx,
-                                                itemIdx: info.itemIdx,
-                                                animPath: info.animPath,
-                                                selectedKeys: keys,
-                                              });
-                                            } else {
-                                              tl.setSelection({
-                                                kind: 'inlineAnimTrack',
-                                                slotIdx: info.slotIdx,
-                                                trackIdx: info.trackIdx,
-                                                itemIdx: info.itemIdx,
-                                                animPath: info.animPath,
-                                                animTrackIdx,
-                                              });
-                                            }
-                                          }}
-                                        />
-                                      )}
-                                    </Fragment>
-                                  );
-                                })}
-                              </Fragment>
-                            );
-                          })}
-                        </Fragment>
-                      );
-                    })}
-                  </Fragment>
-                );
-              })}
-
-              {/* Shared Red Playhead Line */}
-              <div
+                key={f}
                 style={{
-                  position: 'absolute', left: timeToX(tl.currentTime), top: 0, bottom: 0, width: 1.5,
-                  background: '#D32F2F', pointerEvents: 'none', zIndex: 8,
+                  position: 'absolute', left: timeToX(f / TIMELINE_FPS), top: 0, bottom: 0, width: 1,
+                  background: 'rgba(15, 23, 42, 0.055)', pointerEvents: 'none', zIndex: 0,
                 }}
               />
-            </div>
+            ))}
+
+            {/* Shared Timeline Duration Dashed Line */}
+            <div
+              className="tl-duration-line"
+              style={{ left: timeToX(effectiveDuration) }}
+              title={`总时长 ${effectiveDuration.toFixed(2)}s`}
+            />
+
+            {/* Live Magnet Snap Guide Line */}
+            {snapGuide !== null && (
+              <div className="tl-snap-guide" style={{ left: timeToX(snapGuide) }} />
+            )}
+
+            {/* Global group lane row */}
+            <div
+              className={`tl-lane-global${sel.kind === 'globalGroup' ? ' active' : ''}`}
+              style={{ height: ROW_H }}
+              onClick={() => tl.setSelection({ kind: 'globalGroup' })}
+            />
+            {!tl.globalCollapsed && renderTrackLaneRows('global', globalTracks)}
+
+            {/* Inputs & Track lane rows matching left column 1-to-1 */}
+            {inputs.map((input, inputIdx) => {
+              const collapsed = Boolean(tl.collapsedInputs[input.id]);
+              const isInputSel = sel.kind === 'input' && sel.inputIdx === inputIdx;
+
+              return (
+                <Fragment key={`${input.id}-${inputIdx}`}>
+                  <div
+                    className={`tl-lane-slot${isInputSel ? ' active' : ''}`}
+                    style={{ height: ROW_H }}
+                    onClick={() => tl.setSelection({ kind: 'input', inputIdx })}
+                  />
+                  {!collapsed && renderTrackLaneRows(inputIdx, input.tracks ?? [])}
+                </Fragment>
+              );
+            })}
+
+            {/* Shared Red Playhead Line */}
+            <div
+              style={{
+                position: 'absolute', left: timeToX(tl.currentTime), top: 0, bottom: 0, width: 1.5,
+                background: '#D32F2F', pointerEvents: 'none', zIndex: 8,
+              }}
+            />
           </div>
-        )}
+        </div>
       </div>
 
       {/* Mount context menu in body Portal so Dockview's contain: layout does not offset fixed anchor coordinates. */}
@@ -2697,202 +2621,134 @@ export function TimelineSequencerPanel() {
             <div style={{ position: 'fixed', left: ctxMenu?.x ?? -9999, top: ctxMenu?.y ?? -9999, width: 0, height: 0, pointerEvents: 'none' }} />
           </Menu.Target>
           <Menu.Dropdown style={{ minWidth: 204 }} onContextMenu={(e) => e.preventDefault()}>
-          {ctxMenu && (() => {
-            const target = ctxMenu.target;
-            if (target.kind === 'item') {
-              const animClipPath = target.itemKind === 'animationClip'
-                ? toCanonicalAssetPath((target.itemRef as TimelineAnimationClipData).clip ?? '')
-                : '';
-              const animClipKey = target.itemKind === 'animationClip'
-                ? makeInlineClipKey(target.slotIdx, target.trackIdx, target.itemIdx)
-                : '';
-              const isExpanded = animClipKey ? Boolean(tl.expandedInlineClips[animClipKey]) : false;
+            {ctxMenu && (() => {
+              const target = ctxMenu.target;
+              if (target.kind === 'item') {
+                const animClipPath = target.itemKind === 'animationClip'
+                  ? toCanonicalAssetPath((target.itemRef as TimelineAnimationClipData).clip ?? '')
+                  : '';
+                const animClipKey = target.itemKind === 'animationClip' && target.scope !== 'global'
+                  ? makeInlineClipKey(target.scope, target.trackIdx, target.itemIdx)
+                  : '';
+                const isExpanded = animClipKey ? Boolean(tl.expandedInlineClips[animClipKey]) : false;
 
+                return (
+                  <>
+                    {animClipPath && target.scope !== 'global' && (
+                      <>
+                        <Menu.Item
+                          leftSection={isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                          onClick={() => {
+                            if (target.scope !== 'global') {
+                              handleToggleInlineClip(target.scope, target.trackIdx, target.itemIdx, animClipPath);
+                            }
+                            setCtxMenu(null);
+                          }}
+                        >
+                          {isExpanded ? '收起内联 .anim 轨道' : '展开内联 .anim 轨道'}
+                        </Menu.Item>
+                        <Menu.Item
+                          leftSection={<ExternalLink size={12} />}
+                          onClick={() => {
+                            void useEditorStore.getState().openAsset(animClipPath);
+                            setCtxMenu(null);
+                          }}
+                        >
+                          在独立标签页打开
+                        </Menu.Item>
+                        <Menu.Divider />
+                      </>
+                    )}
+                    <Menu.Item
+                      color="red"
+                      leftSection={<Trash2 size={12} />}
+                      onClick={() => {
+                        deleteTrackItem(target.itemKind, target.scope, target.trackIdx, target.itemIdx, target.itemRef);
+                        setCtxMenu(null);
+                      }}
+                    >
+                      删除
+                    </Menu.Item>
+                  </>
+                );
+              }
+
+              const track = getTrackAtScope(doc, target.scope, target.trackIdx);
+              if (!track) return null;
+
+              const timeLabel = `${target.clickTime.toFixed(2)}s`;
+
+              if (track.kind === 'animation' && target.scope !== 'global') {
+                const inputIdx = target.scope;
+                return (
+                  <>
+                    <Menu.Label>动画轨 · {timeLabel}</Menu.Label>
+                    <Menu.Item
+                      leftSection={<Plus size={12} />}
+                      onClick={() => {
+                        addAnimationClip(inputIdx, target.trackIdx, target.clickTime, '');
+                        setCtxMenu(null);
+                      }}
+                    >
+                      添加空白动画片段
+                    </Menu.Item>
+                    {animNodes.length > 0 && (
+                      <Menu.Sub
+                        position="right-start"
+                        offset={4}
+                        closeDelay={120}
+                        middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
+                      >
+                        <Menu.Sub.Target>
+                          <Menu.Sub.Item leftSection={<Plus size={12} />} rightSection={<ChevronRight size={11} />}>
+                            添加动画片段
+                          </Menu.Sub.Item>
+                        </Menu.Sub.Target>
+                        <Menu.Sub.Dropdown
+                          style={{ minWidth: 220, maxWidth: 340, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
+                          onContextMenu={(e) => e.preventDefault()}
+                        >
+                          {animNodes.map((anim) => (
+                            <Menu.Item
+                              key={anim.path}
+                              title={anim.path}
+                              onClick={() => {
+                                addAnimationClip(inputIdx, target.trackIdx, target.clickTime, anim.path);
+                                setCtxMenu(null);
+                              }}
+                            >
+                              <div className="tl-ctx-item-stack">
+                                <span className="tl-ctx-item-title">{basenameOf(anim.path)}</span>
+                                <span className="tl-ctx-item-sub">{anim.path}</span>
+                              </div>
+                            </Menu.Item>
+                          ))}
+                        </Menu.Sub.Dropdown>
+                      </Menu.Sub>
+                    )}
+                  </>
+                );
+              }
+
+              if (track.kind === 'animation') return null;
+
+              const isEvent = track.kind === 'event';
               return (
                 <>
-                  {animClipPath && (
-                    <>
-                      <Menu.Item
-                        leftSection={isExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-                        onClick={() => {
-                          handleToggleInlineClip(target.slotIdx, target.trackIdx, target.itemIdx, animClipPath);
-                          setCtxMenu(null);
-                        }}
-                      >
-                        {isExpanded ? '收起内联 .anim 轨道' : '展开内联 .anim 轨道'}
-                      </Menu.Item>
-                      <Menu.Item
-                        leftSection={<ExternalLink size={12} />}
-                        onClick={() => {
-                          void useEditorStore.getState().openAsset(animClipPath);
-                          setCtxMenu(null);
-                        }}
-                      >
-                        在独立标签页打开
-                      </Menu.Item>
-                      <Menu.Divider />
-                    </>
-                  )}
-                  <Menu.Item
-                    color="red"
-                    leftSection={<Trash2 size={12} />}
-                    onClick={() => {
-                      deleteTrackItem(target.itemKind, target.slotIdx, target.trackIdx, target.itemIdx, target.itemRef);
-                      setCtxMenu(null);
-                    }}
-                  >
-                    删除
-                  </Menu.Item>
-                </>
-              );
-            }
-
-            const slot = slots[target.slotIdx];
-            const track = slot?.tracks?.[target.trackIdx];
-            if (!slot || !track) return null;
-
-            const timeLabel = `${target.clickTime.toFixed(2)}s`;
-
-            if (track.kind === 'animation') {
-              return (
-                <>
-                  <Menu.Label>动画轨 · {timeLabel}</Menu.Label>
+                  <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
                   <Menu.Item
                     leftSection={<Plus size={12} />}
                     onClick={() => {
-                      addAnimationClip(target.slotIdx, target.trackIdx, target.clickTime, '');
+                      const anchor = { x: ctxMenu.x, y: ctxMenu.y };
                       setCtxMenu(null);
+                      addItemToTrack(target.scope, target.trackIdx, track, target.clickTime, firstAnimPath, 'sequencer', anchor);
                     }}
                   >
-                    添加空白动画片段
-                  </Menu.Item>
-                  {animNodes.length > 0 && (
-                    <Menu.Sub
-                      position="right-start"
-                      offset={4}
-                      closeDelay={120}
-                      middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
-                    >
-                      <Menu.Sub.Target>
-                        <Menu.Sub.Item leftSection={<Plus size={12} />} rightSection={<ChevronRight size={11} />}>
-                          添加动画片段
-                        </Menu.Sub.Item>
-                      </Menu.Sub.Target>
-                      <Menu.Sub.Dropdown
-                        style={{ minWidth: 220, maxWidth: 340, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
-                        onContextMenu={(e) => e.preventDefault()}
-                      >
-                        {animNodes.map((anim) => (
-                          <Menu.Item
-                            key={anim.path}
-                            title={anim.path}
-                            onClick={() => {
-                              addAnimationClip(target.slotIdx, target.trackIdx, target.clickTime, anim.path);
-                              setCtxMenu(null);
-                            }}
-                          >
-                            <div className="tl-ctx-item-stack">
-                              <span className="tl-ctx-item-title">{basenameOf(anim.path)}</span>
-                              <span className="tl-ctx-item-sub">{anim.path}</span>
-                            </div>
-                          </Menu.Item>
-                        ))}
-                      </Menu.Sub.Dropdown>
-                    </Menu.Sub>
-                  )}
-                </>
-              );
-            }
-
-            const isEvent = track.kind === 'event';
-            if (!editorSchema) {
-              return (
-                <>
-                  <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
-                  <Menu.Item disabled>
-                    未检测到编译期 Schema，请先构建主 Mod
+                    {isEvent ? '新建事件...' : '新建窗口...'}
                   </Menu.Item>
                 </>
               );
-            }
-
-            const defs = isEvent ? editorSchema.events : editorSchema.windows;
-            if (defs.length === 0) {
-              return (
-                <>
-                  <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
-                  <Menu.Item disabled>
-                    {isEvent ? 'Schema 已就绪，当前无已注册事件' : 'Schema 已就绪，当前无已注册窗口'}
-                  </Menu.Item>
-                </>
-              );
-            }
-
-            const renderNodeMenuItem = (def: TimelinePolymorphicNodeSchema) => (
-              <Menu.Item
-                key={def.typeId}
-                title={def.summary ? `${def.typeName} (${def.typeId}) — ${def.summary}` : `${def.typeName} (${def.typeId})`}
-                onClick={() => {
-                  insertPolymorphicNode(track.kind, target.slotIdx, target.trackIdx, target.clickTime, def);
-                  setCtxMenu(null);
-                }}
-              >
-                <div className="tl-ctx-item-stack">
-                  <span className="tl-ctx-item-title">{def.typeName}</span>
-                  <span className="tl-ctx-item-sub">{def.typeId}</span>
-                </div>
-              </Menu.Item>
-            );
-
-            const renderCategorizedNodeMenuItems = (items: readonly TimelinePolymorphicNodeSchema[]) => {
-              const groups = groupNodesByCategory(items);
-              if (groups.length <= 1) return items.map(renderNodeMenuItem);
-              return groups.map((g, gIdx) => (
-                <Fragment key={g.category}>
-                  {gIdx > 0 && <Menu.Divider />}
-                  <Menu.Label>{g.category}</Menu.Label>
-                  {g.items.map(renderNodeMenuItem)}
-                </Fragment>
-              ));
-            };
-
-            const { compatible, others } = partitionCompatibleNodes(defs, slot.targetType);
-            return (
-              <>
-                <Menu.Label>{isEvent ? '事件轨' : '窗口轨'} · {timeLabel}</Menu.Label>
-                {compatible.length > 0 ? (
-                  <div style={{ maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}>
-                    {renderCategorizedNodeMenuItems(compatible)}
-                  </div>
-                ) : (
-                  <Menu.Item disabled>
-                    {isEvent ? '当前槽位无兼容事件' : '当前槽位无兼容窗口'}
-                  </Menu.Item>
-                )}
-                {others.length > 0 && <Menu.Divider />}
-                {others.length > 0 && (
-                  <Menu.Sub
-                    position="right-start"
-                    offset={4}
-                    closeDelay={120}
-                    middlewares={{ flip: true, shift: { crossAxis: true, padding: 8 } }}
-                  >
-                    <Menu.Sub.Target>
-                      <Menu.Sub.Item rightSection={<ChevronRight size={11} />}>
-                        {isEvent ? '其他事件' : '其他窗口'}
-                      </Menu.Sub.Item>
-                    </Menu.Sub.Target>
-                    <Menu.Sub.Dropdown
-                      style={{ minWidth: 210, maxWidth: 320, maxHeight: CTX_MENU_LIST_MAX_HEIGHT, overflowY: 'auto' }}
-                      onContextMenu={(e) => e.preventDefault()}
-                    >
-                      {renderCategorizedNodeMenuItems(others)}
-                    </Menu.Sub.Dropdown>
-                  </Menu.Sub>
-                )}
-              </>
-            );
-          })()}
+            })()}
           </Menu.Dropdown>
         </Menu>
       </Portal>
@@ -2903,6 +2759,14 @@ export function TimelineSequencerPanel() {
         skelData={null}
         onClose={() => setInlineAddTrackTarget(null)}
         onAddTracks={handleAddInlineAnimTracks}
+      />
+
+      <TimelineAddInputModal
+        opened={addInputPopup !== null}
+        anchor={addInputPopup?.anchor}
+        inputs={editorSchema?.inputs ?? []}
+        onClose={() => setAddInputPopup(null)}
+        onSelect={handleAddInput}
       />
 
       <TimelineAddNodeModal owner="sequencer" />
