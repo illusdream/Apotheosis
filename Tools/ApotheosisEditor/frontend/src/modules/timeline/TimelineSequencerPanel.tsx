@@ -4,8 +4,8 @@ import {
   ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Portal, Select, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
-  AlertTriangle, Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Eye, EyeOff, Globe, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
-  Save, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
+  AlertTriangle, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Eye, EyeOff, Globe, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
+  Save, SkipBack, StepBack, StepForward, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { canonicalDocKey, useEditorStore, type SharedDocumentEntry } from '../../store/editorStore';
 import type {
@@ -32,10 +32,10 @@ import {
 import {
   basenameOf, clampTime, collectAnimNodes, computeTimelineDuration,
   createInlineClipTimeTransform, createInput, createTrack, ensureEnvelope, findInputSchema,
-  getInputValidationIssue, getTrackAtScope, getTrackTargetIssue, isDisplayTimeInsideClip,
-  makeInlineClipKey, makeInlineCurveKey, normalizeWrapMode,
+  getInputValidationIssue, getNodeTypeId, getTrackAtScope, getTrackHashColor, getTrackTargetIssue,
+  getWindowHashColor, isDisplayTimeInsideClip, makeInlineClipKey, makeInlineCurveKey, normalizeWrapMode,
   PLAYBACK_SPEEDS, resolveInlineClipDuration, roundTime, snapTime, toCanonicalAssetPath,
-  TRACK_META, type TrackKind, type TrackScope,
+  TRACK_META, type TimelineHashColor, type TrackKind, type TrackScope,
 } from './timelineTypes';
 import { resolveInputLiveTargetId, useTimelineLiveLink } from './useTimelineLiveLink';
 
@@ -46,16 +46,35 @@ const INLINE_HEADER_H = 28;
 const INLINE_ROW_H = 26;
 const START_LEFT = 12;
 
+type TimelineCssVars = React.CSSProperties & {
+  '--tl-track-color'?: string;
+  '--tl-track-border'?: string;
+  '--tl-track-soft'?: string;
+  '--tl-track-text'?: string;
+  '--tl-win-color'?: string;
+  '--tl-win-border'?: string;
+};
+
+function makeTrackColorVars(color: TimelineHashColor, height: number): TimelineCssVars {
+  return {
+    height,
+    '--tl-track-color': color.solid,
+    '--tl-track-border': color.border,
+    '--tl-track-soft': color.softBg,
+    '--tl-track-text': color.text,
+  };
+}
+
+function makeWindowColorVars(color: TimelineHashColor): TimelineCssVars {
+  return {
+    '--tl-win-color': color.solid,
+    '--tl-win-border': color.border,
+  };
+}
+
 function initialInlineAnimTrackValue(property: string, type: KnownValueType): unknown {
   if (type === 'vec3' && property.endsWith('.Scale')) return [1, 1, 1];
   return animDefaultValueForType(type);
-}
-
-function formatShortInputType(typeId: string): string {
-  const trimmed = (typeId ?? '').trim();
-  if (!trimmed) return '?';
-  const stripped = trimmed.replace(/TimelineInput$/, '');
-  return stripped || trimmed;
 }
 
 interface ExpandedInlineClipInfo {
@@ -1301,9 +1320,13 @@ export function TimelineSequencerPanel() {
     return false;
   };
 
-  const renderTrackHeaderRows = (scope: TrackScope, tracks: readonly TimelineTrackData[], inputSchema: TimelineInputSchema | null) => (
-    tracks.map((track, trackIdx) => {
+  const getScopeKey = (scope: TrackScope): string => (scope === 'global' ? 'global' : (inputs[scope]?.id ?? ''));
+
+  const renderTrackHeaderRows = (scope: TrackScope, tracks: readonly TimelineTrackData[], inputSchema: TimelineInputSchema | null) => {
+    const scopeKey = getScopeKey(scope);
+    return tracks.map((track, trackIdx) => {
       const meta = TRACK_META[track.kind];
+      const trackHashColor = getTrackHashColor(scopeKey, track);
       const isTrSel = isTrackSelected(scope, trackIdx);
       const isAlt = headerTrackOrdinal % 2 === 1;
       headerTrackOrdinal++;
@@ -1315,11 +1338,11 @@ export function TimelineSequencerPanel() {
         <Fragment key={`${scope}-${track.kind}-${trackIdx}`}>
           <div
             className={`tl-hdr-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
-            style={{ height: ROW_H }}
+            style={makeTrackColorVars(trackHashColor, ROW_H)}
             onClick={() => tl.setSelection({ kind: 'track', scope, trackIdx })}
             title={`${meta.label}: ${label}${scope !== 'global' ? ` [target=${track.target ?? '<空>'}]` : ' [Global]'}`}
           >
-            <span className="tl-badge" style={{ background: `${meta.color}1F`, color: meta.color }}>
+            <span className="tl-badge">
               {meta.badge}
             </span>
             {scope !== 'global' && (
@@ -1592,11 +1615,13 @@ export function TimelineSequencerPanel() {
           })}
         </Fragment>
       );
-    })
-  );
+    });
+  };
 
-  const renderTrackLaneRows = (scope: TrackScope, tracks: readonly TimelineTrackData[]) => (
-    tracks.map((track, trackIdx) => {
+  const renderTrackLaneRows = (scope: TrackScope, tracks: readonly TimelineTrackData[]) => {
+    const scopeKey = getScopeKey(scope);
+    return tracks.map((track, trackIdx) => {
+      const trackHashColor = getTrackHashColor(scopeKey, track);
       const isTrSel = isTrackSelected(scope, trackIdx);
       const isAlt = laneTrackOrdinal % 2 === 1;
       laneTrackOrdinal++;
@@ -1606,7 +1631,7 @@ export function TimelineSequencerPanel() {
         <Fragment key={`${scope}-${track.kind}-${trackIdx}`}>
           <div
             className={`tl-lane-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
-            style={{ height: ROW_H }}
+            style={makeTrackColorVars(trackHashColor, ROW_H)}
             onClick={() => tl.setSelection({ kind: 'track', scope, trackIdx })}
             onDoubleClick={(e) => onTrackDoubleClick(e, scope, trackIdx, track)}
             onPointerDown={(e) => {
@@ -1684,7 +1709,9 @@ export function TimelineSequencerPanel() {
               const { start, end, dragging } = resolvePreview('window', scope, trackIdx, itemIdx, origStart, origEnd);
               const dur = Math.max(0.02, end - start);
               const selected = sel.kind === 'window' && sel.scope === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
-              const label = String(win.$type ?? win.type ?? 'Window');
+              const winType = getNodeTypeId(win) || 'Window';
+              const winColor = getWindowHashColor(winType);
+              const label = winType;
               const itemRef = { kind: 'window' as const, scope, trackIdx, itemIdx, start: origStart, end: origEnd };
 
               return (
@@ -1704,6 +1731,7 @@ export function TimelineSequencerPanel() {
                 >
                   <div
                     className={`tl-action-win${selected ? ' selected' : ''}`}
+                    style={makeWindowColorVars(winColor)}
                     title={`${label} [${start.toFixed(2)}s - ${end.toFixed(2)}s]`}
                   >
                     <span className="tl-action-title">{label}</span>
@@ -1939,8 +1967,8 @@ export function TimelineSequencerPanel() {
           })}
         </Fragment>
       );
-    })
-  );
+    });
+  };
 
   return (
     <div className="tl-seq">
@@ -2344,51 +2372,38 @@ export function TimelineSequencerPanel() {
                     <Layers size={12} color="var(--cyan)" style={{ flexShrink: 0 }} />
 
                     {renamingInput?.idx === inputIdx ? (
-                      <Group
-                        gap={2}
-                        wrap="nowrap"
+                      <TextInput
                         style={{ flex: 1, minWidth: 0 }}
+                        styles={{ input: { height: 22, minHeight: 22, fontFamily: 'var(--font-mono)', paddingLeft: 5, paddingRight: 5 } }}
+                        autoFocus
+                        value={renamingInput.value}
+                        onFocus={(e) => e.currentTarget.select()}
                         onClick={(e) => e.stopPropagation()}
                         onDoubleClick={(e) => e.stopPropagation()}
-                      >
-                        <TextInput
-                          style={{ flex: 1, minWidth: 0 }}
-                          styles={{ input: { height: 22, minHeight: 22, fontFamily: 'var(--font-mono)', paddingLeft: 5, paddingRight: 5 } }}
-                          autoFocus
-                          value={renamingInput.value}
-                          onChange={(e) => setRenamingInput({ idx: inputIdx, value: e.currentTarget.value })}
-                          onBlur={commitRenameInput}
-                          onKeyDown={(e) => {
-                            e.stopPropagation();
-                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              commitRenameInput();
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              cancelRenameInput();
-                            }
-                          }}
-                        />
-                        <ActionIcon variant="subtle" color="indigo" w={19} h={19} onMouseDown={(e) => e.preventDefault()} onClick={commitRenameInput} aria-label="确认重命名">
-                          <Check size={12} />
-                        </ActionIcon>
-                        <ActionIcon variant="subtle" color="gray" w={19} h={19} onMouseDown={(e) => e.preventDefault()} onClick={cancelRenameInput} aria-label="取消重命名">
-                          <X size={12} />
-                        </ActionIcon>
-                      </Group>
+                        onChange={(e) => setRenamingInput({ idx: inputIdx, value: e.currentTarget.value })}
+                        onBlur={commitRenameInput}
+                        onKeyDown={(e) => {
+                          e.stopPropagation();
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            commitRenameInput();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            cancelRenameInput();
+                          }
+                        }}
+                      />
                     ) : (
                       <>
-                        <span className="tree-label" title={`${input.id} (${input.type})（双击重命名）`}>
+                        <span
+                          className="tree-label"
+                          title={inputSchema?.summary
+                            ? `${input.id} (${input.type}) — ${inputSchema.summary}（双击重命名）`
+                            : `${input.id} (${input.type})（双击重命名）`}
+                        >
                           {input.id || '<未命名>'}
                         </span>
-                        <Tooltip
-                          label={inputSchema?.summary ? `${input.type} — ${inputSchema.summary}` : input.type}
-                          multiline
-                          maw={260}
-                        >
-                          <span className="tl-input-type-tag">{formatShortInputType(input.type)}</span>
-                        </Tooltip>
                         {isLive && liveTargetId && (
                           <Tooltip label={`Live Link: ${liveTargetId}`}>
                             <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--teal)', flexShrink: 0 }} />

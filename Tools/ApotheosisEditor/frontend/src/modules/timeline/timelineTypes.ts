@@ -34,6 +34,57 @@ export const TRACK_META: Record<TrackKind, { label: string; badge: string; color
   window: { label: '窗口轨', badge: 'W', color: '#7E57C2' },
 };
 
+export interface TimelineHashColor {
+  readonly solid: string;
+  readonly border: string;
+  readonly softBg: string;
+  readonly text: string;
+}
+
+// 18 curated high-contrast light-theme swatches (all solid backgrounds >= 4.5:1 for white text; text/softBg >= 7.9:1).
+export const TIMELINE_HASH_PALETTE: readonly TimelineHashColor[] = [
+  { solid: '#1976D2', border: '#12569B', softBg: '#EAF3FC', text: '#0F467F' }, // Cobalt Blue
+  { solid: '#0277BD', border: '#01558A', softBg: '#E8F5FC', text: '#014673' }, // Ocean Blue
+  { solid: '#00838F', border: '#005F68', softBg: '#E7F6F8', text: '#004E56' }, // Deep Cyan
+  { solid: '#00796B', border: '#00574D', softBg: '#E7F5F3', text: '#004940' }, // Teal
+  { solid: '#1E824C', border: '#156138', softBg: '#E9F6EF', text: '#11502E' }, // Emerald
+  { solid: '#2E7D32', border: '#1F5B23', softBg: '#ECF6ED', text: '#1A4D1E' }, // Forest Green
+  { solid: '#5D7A1E', border: '#445A15', softBg: '#F2F6E7', text: '#394C11' }, // Olive
+  { solid: '#A66300', border: '#7D4A00', softBg: '#FDF4E6', text: '#6B3E00' }, // Warm Amber
+  { solid: '#BF5212', border: '#913C0B', softBg: '#FDF0E8', text: '#7A3209' }, // Burnt Orange
+  { solid: '#D13B32', border: '#A32A22', softBg: '#FDECEB', text: '#89221C' }, // Coral Red
+  { solid: '#C62845', border: '#991B33', softBg: '#FCEBEF', text: '#81162B' }, // Crimson
+  { solid: '#AD1457', border: '#820D40', softBg: '#FAE9F1', text: '#6D0A35' }, // Rose Berry
+  { solid: '#9C27B0', border: '#741B84', softBg: '#F6EBF8', text: '#61166F' }, // Magenta
+  { solid: '#6A42C2', border: '#4F2E98', softBg: '#F1ECFA', text: '#41257E' }, // Violet
+  { solid: '#3949AB', border: '#283582', softBg: '#ECEEF9', text: '#202B6B' }, // Indigo
+  { solid: '#3B6288', border: '#2A4866', softBg: '#EDF2F7', text: '#223B54' }, // Slate Blue
+  { solid: '#9E4F2F', border: '#773A21', softBg: '#F8EFEA', text: '#64301B' }, // Terracotta
+  { solid: '#873A72', border: '#642854', softBg: '#F6ECF3', text: '#542046' }, // Plum
+];
+
+/** Compute an unsigned 32-bit FNV-1a hash for deterministic timeline coloring. */
+export function fnv1a32(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/** Resolve a stable palette color for a polymorphic Window node by its `$type`. */
+export function getWindowHashColor(windowType: string): TimelineHashColor {
+  const seed = `win:${windowType ?? ''}`;
+  return TIMELINE_HASH_PALETTE[fnv1a32(seed) % TIMELINE_HASH_PALETTE.length];
+}
+
+/** Resolve a stable palette color for a track by scope (`'global'` or `input.id`), target, kind, and name. */
+export function getTrackHashColor(scopeKey: string, track: TimelineTrackData): TimelineHashColor {
+  const seed = `track:${scopeKey}|${track.target ?? ''}|${track.kind}|${track.name ?? ''}`;
+  return TIMELINE_HASH_PALETTE[fnv1a32(seed) % TIMELINE_HASH_PALETTE.length];
+}
+
 const ASSETS_PREFIX = 'Assets/';
 
 export const normalizeWrapMode = (wrap?: WrapMode | string): SafeWrapMode => (wrap === 'Loop' || wrap === 'PingPong' ? 'Loop' : 'Clamp');
