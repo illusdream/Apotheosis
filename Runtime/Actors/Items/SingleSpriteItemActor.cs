@@ -63,6 +63,9 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <summary>当前帧精灵是否可见。</summary>
         protected virtual bool IsSpriteVisible => true;
 
+        /// <inheritdoc/>
+        protected override ItemTimelineInput CreateTimelineInput() => new SingleSpriteItemTimelineInput(this);
+
         /// <summary>临时覆写精灵绑定的物品骨架挂点名，返回用于精准撤销的非零令牌；目标挂点无效时返回 <c>0</c> 且不修改原覆写状态。</summary>
         public int SetSpriteSocketOverride(string socketName)
         {

@@ -692,8 +692,10 @@ namespace Apotheosis.DebugTool.LiveLink
         {
             if (Preview.IsDrivingTarget(targetId))
                 return true;
+            if (LiveLinkTargets.TryGetPostProcessAnimTargetId(targetId, out string? animTargetId) && Preview.IsDrivingTarget(animTargetId))
+                return true;
 
-            return LiveLinkTargets.TryGetPostProcessAnimTargetId(targetId, out string? animTargetId) && Preview.IsDrivingTarget(animTargetId);
+            return LiveLinkTargets.TryGetTimelineInputTargetId(targetId, out string? inputTargetId) && Preview.IsDrivingTarget(inputTargetId);
         }
 
         private byte[] BuildPreviewStateResponse(string? idRawJson)

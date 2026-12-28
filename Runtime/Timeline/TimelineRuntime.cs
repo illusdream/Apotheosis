@@ -1,21 +1,25 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Curves;
 
 namespace Apotheosis.Runtime.Timeline
 {
-    /// <summary>管理已组装蓝图的对象绑定、播放进度和轨道运行态。</summary>
-    public sealed class TimelineRuntime(TimelineAsset asset)
+    /// <summary>管理已组装蓝图的输入绑定、播放进度和轨道运行态。</summary>
+    public sealed class TimelineRuntime
     {
-        // 蓝图组装完成后再创建实例。目标和运行态轨道组共用槽位索引，换绑时只替换一组。
-        private readonly object?[] _targets = new object?[asset.Slots.Count];
-        private readonly ITimelineTrackRuntime[]?[] _bySlot = new ITimelineTrackRuntime[asset.Slots.Count][];
+        private readonly TimelineContext _context = new();
+        // 蓝图组装完成后再创建实例。输入与槽位运行态分组管理，换绑时仅替换该输入下属叶槽位。
+        private readonly TimelineInput?[] _inputs;
+        private readonly uint[] _inputVersions;
+        private readonly ITimelineTrackRuntime[]?[] _bySlot;
         // 绑定变化时按槽位顺序拍平，逐帧采样无需查找槽位或跳过空组。
         private readonly List<ITimelineSampledRuntime> _sampledTracks = new();
         private readonly List<ITimelineEventRuntime> _eventTracks = new();
         private readonly List<ITimelineWindowRuntime> _windowTracks = new();
-        private readonly float _duration = asset.Duration;
+        private List<AnimationRuntime>? _evalScratch;
+        private readonly float _duration;
         // 用双精度连续累时，避免反复累加折叠后的单精度时间产生漂移或丢失往返方向。
         private double _cursor;
         private bool _includeStart;
@@ -24,8 +28,34 @@ namespace Apotheosis.Runtime.Timeline
         private int _exitDepth;
         internal uint PlaybackVersion { get; private set; }
 
+        /// <summary>使用指定时间轴蓝图创建播放实例，并自动绑定顶层全局上下文轨道。</summary>
+        public TimelineRuntime(TimelineAsset asset)
+        {
+            Asset = asset ?? throw new ArgumentNullException(nameof(asset));
+            _inputs = new TimelineInput?[asset.Inputs.Count];
+            _inputVersions = new uint[asset.Inputs.Count];
+            _bySlot = new ITimelineTrackRuntime[asset.Slots.Count][];
+            _duration = asset.Duration;
+            WrapMode = asset.WrapMode;
+
+            if (asset.GlobalSlot is { Tracks.Count: > 0 } globalSlot)
+            {
+                TimelineContext context = _context;
+                TimelineTargetGetter<TimelineContext> getter = (out TimelineContext target) =>
+                {
+                    target = context;
+                    return true;
+                };
+                ITimelineTrackRuntime[] group = new ITimelineTrackRuntime[globalSlot.Tracks.Count];
+                for (int i = 0; i < group.Length; i++)
+                    group[i] = ((TimelineTrack<TimelineContext>)globalSlot.Tracks[i]).CreateRuntime(getter, this);
+                _bySlot[globalSlot.SlotIndex] = group;
+                RebuildBuckets();
+            }
+        }
+
         /// <summary>当前实例使用的时间轴蓝图。</summary>
-        public TimelineAsset Asset { get; } = asset;
+        public TimelineAsset Asset { get; }
         /// <summary>当前播放状态。</summary>
         public TimelinePlayState State { get; private set; }
         /// <summary>当前在时间轴上的采样位置。</summary>
@@ -33,123 +63,146 @@ namespace Apotheosis.Runtime.Timeline
         /// <summary>播放倍率，负值表示倒放。</summary>
         public float Speed { get; set; } = 1f;
         /// <summary>当前实例的时间包裹模式。</summary>
-        public WrapMode WrapMode { get; set; } = asset.WrapMode;
-        /// <summary>自然播放完成时是否还原轨道初值。</summary>
+        public WrapMode WrapMode { get; set; }
+        /// <summary>自然播放完成时是否还原全部采样轨道初值。</summary>
         public bool RestoreOnComplete { get; set; }
         /// <summary>自然播放完成后触发的回调。</summary>
         public Action<TimelineRuntime>? OnCompleted { get; set; }
-        /// <summary>当前实例对应的全部对象槽位。</summary>
-        public IReadOnlyList<ObjectTrack> Slots => Asset.Slots;
+        /// <summary>当前实例对应的全部输入声明元数据。</summary>
+        public IReadOnlyList<TimelineInputBindingInfo> Inputs => Asset.Inputs;
 
-        /// <summary>按强类型槽位绑定目标，传入 null 解除绑定。</summary>
-        public void Bind<TTarget>(ObjectTrack<TTarget> track, TTarget? target) where TTarget : class
+        /// <summary>按输入标识绑定或解绑输入集合，返回强类型绑定结果。</summary>
+        public TimelineBindResult BindInput(string inputId, TimelineInput? input)
         {
-            if (track.Asset != Asset)
-                throw new ArgumentException("Track belongs to another timeline.", nameof(track));
-            BindSlot(track.SlotIndex, target);
-        }
+            if (string.IsNullOrEmpty(inputId) || !Asset.TryGetInput(inputId, out TimelineInputBindingInfo? info))
+                return TimelineBindResult.NotFound;
 
-        /// <summary>按槽位索引绑定目标，传入 null 解除绑定。</summary>
-        public void BindSlot(int slotIndex, object? target)
-        {
-            if (BindCore(Slots[slotIndex], target) is string reason)
-                throw new ArgumentException(reason);
-        }
+            if (input is not null && !info.Descriptor.RootType.IsInstanceOfType(input))
+                return TimelineBindResult.TypeMismatch;
 
-        /// <summary>按槽位标识尝试绑定或解绑，失败时返回原因。</summary>
-        public bool TryBind(string slotId, object? target, out string? reason)
-        {
-            reason = Asset.TryGetSlot(slotId, out ObjectTrack? slot) ? BindCore(slot, target) : $"Unknown slot: {slotId}.";
-            return reason is null;
-        }
+            int inputIndex = info.InputIndex;
+            TimelineInput? previousInput = _inputs[inputIndex];
+            if (ReferenceEquals(previousInput, input))
+                return TimelineBindResult.Ok;
 
-        private string? BindCore(ObjectTrack slot, object? target)
-        {
-            if (target is not null && !slot.TargetType.IsInstanceOfType(target))
-                return $"Slot {slot.SlotId} requires {slot.TargetType}.";
-
-            int index = slot.SlotIndex;
-            object? previousTarget = _targets[index];
-            if (ReferenceEquals(previousTarget, target))
-                return null;
-
-            // 退出回调仍应看到旧目标的动画属性，再还原初值并替换绑定。
+            // 退出回调仍应看到旧输入下的动画属性，再还原初值并替换运行态。
             PlaybackVersion++;
-            if (_bySlot[index] is { } previous)
+            uint expectedVersion = _inputVersions[inputIndex];
+            TimelineInputSlotBinding[] slotBindings = info.SlotBindingsArray;
+            if (previousInput is not null && slotBindings.Length > 0)
             {
                 _exitDepth++;
                 try
                 {
-                    foreach (ITimelineTrackRuntime old in previous)
+                    for (int i = 0; i < slotBindings.Length; i++)
                     {
-                        if (old is ITimelineWindowRuntime window)
-                            window.ExitAll(Time, _duration);
+                        if (_bySlot[slotBindings[i].SlotIndex] is not { } previousGroup)
+                            continue;
+                        for (int j = 0; j < previousGroup.Length; j++)
+                        {
+                            if (previousGroup[j] is ITimelineWindowRuntime window)
+                                window.ExitAll(Time, _duration);
+                            if (_inputVersions[inputIndex] != expectedVersion)
+                                return TimelineBindResult.Ok;
+                        }
                     }
                 }
                 finally
                 {
                     _exitDepth--;
                 }
-                if (!ReferenceEquals(_targets[index], previousTarget) || !ReferenceEquals(_bySlot[index], previous))
-                    return null;
-                foreach (ITimelineTrackRuntime old in previous)
+
+                for (int i = 0; i < slotBindings.Length; i++)
                 {
-                    if (old is ITimelineSampledRuntime sampled)
-                        sampled.Reset();
+                    if (_bySlot[slotBindings[i].SlotIndex] is not { } previousGroup)
+                        continue;
+                    for (int j = 0; j < previousGroup.Length; j++)
+                    {
+                        if (previousGroup[j] is ITimelineSampledRuntime sampled)
+                            sampled.Reset();
+                    }
                 }
             }
 
-            _targets[index] = target;
-            _bySlot[index] = null;
-            if (target is not null)
-            {
-                ITimelineTrackRuntime[] group = new ITimelineTrackRuntime[slot.Tracks.Count];
-                for (int i = 0; i < group.Length; i++)
-                    group[i] = slot.Tracks[i].CreateRuntime(target, this);
-                _bySlot[index] = group;
-            }
+            _inputVersions[inputIndex] = expectedVersion + 1;
+            _inputs[inputIndex] = input;
 
-            _sampledTracks.Clear();
-            _eventTracks.Clear();
-            _windowTracks.Clear();
-            foreach (ITimelineTrackRuntime[]? group in _bySlot)
+            IReadOnlyList<ObjectTrack> slots = Asset.Slots;
+            for (int i = 0; i < slotBindings.Length; i++)
             {
-                if (group is null)
+                int slotIndex = slotBindings[i].SlotIndex;
+                _bySlot[slotIndex] = null;
+                if (input is null)
                     continue;
-                foreach (ITimelineTrackRuntime track in group)
-                {
-                    if (track is ITimelineSampledRuntime sampled)
-                        _sampledTracks.Add(sampled);
-                    else if (track is ITimelineEventRuntime events)
-                        _eventTracks.Add(events);
-                    else if (track is ITimelineWindowRuntime windows)
-                        _windowTracks.Add(windows);
-                }
+
+                ObjectTrack slot = slots[slotIndex];
+                ITimelineTrackRuntime[] group = new ITimelineTrackRuntime[slot.Tracks.Count];
+                for (int j = 0; j < group.Length; j++)
+                    group[j] = slotBindings[i].Member.CreateTrackRuntime(slot.Tracks[j], input, this);
+                _bySlot[slotIndex] = group;
             }
-            return null;
+
+            RebuildBuckets();
+            return TimelineBindResult.Ok;
         }
 
-        /// <summary>检查指定槽位是否属于本蓝图且已绑定。</summary>
-        public bool IsBound(ObjectTrack track) => track.Asset == Asset && _targets[track.SlotIndex] is not null;
+        /// <summary>尝试按输入标识绑定或解绑输入集合。</summary>
+        public bool TryBindInput(string inputId, TimelineInput? input) => BindInput(inputId, input) == TimelineBindResult.Ok;
 
-        /// <summary>按标识检查槽位是否已绑定。</summary>
-        public bool IsBound(string slotId) => Asset.TryGetSlot(slotId, out ObjectTrack? slot) && IsBound(slot);
+        /// <summary>检查指定标识的输入是否已绑定非空实例。</summary>
+        public bool IsInputBound(string inputId)
+            => !string.IsNullOrEmpty(inputId) && Asset.TryGetInput(inputId, out TimelineInputBindingInfo? info) && _inputs[info.InputIndex] is not null;
 
-        /// <summary>检查全部槽位是否已绑定，失败时指出首个缺失的槽位。</summary>
-        public bool TryValidateBindings(out string? reason)
+        /// <summary>收集当前活跃采样轨道对应的动画运行时，去重后刷新混合器并求值写回。</summary>
+        public void EvaluateBoundAnimations()
         {
-            // 按索引检查目标，避免通过只读列表接口枚举时分配枚举器。
-            IReadOnlyList<ObjectTrack> slots = Slots;
-            for (int i = 0; i < slots.Count; i++)
+            int count = _sampledTracks.Count;
+            if (count == 0)
+                return;
+
+            // 单目标走零分配快速路径，仅多目标时复用实例缓存列表去重。
+            AnimationRuntime? first = null;
+            List<AnimationRuntime>? scratch = null;
+            try
             {
-                if (_targets[i] is null)
+                for (int i = 0; i < count; i++)
                 {
-                    reason = $"Unbound slot: {slots[i].SlotId}.";
-                    return false;
+                    AnimationRuntime? anim = _sampledTracks[i].CurrentAnimationTarget;
+                    if (anim is null)
+                        continue;
+
+                    if (first is null)
+                    {
+                        first = anim;
+                    }
+                    else if (ReferenceEquals(anim, first))
+                    {
+                        continue;
+                    }
+                    else
+                    {
+                        if (scratch is null)
+                        {
+                            scratch = _evalScratch ??= new List<AnimationRuntime>(4);
+                            scratch.Clear();
+                            scratch.Add(first);
+                        }
+                        else if (scratch.Contains(anim))
+                        {
+                            continue;
+                        }
+
+                        scratch.Add(anim);
+                    }
+
+                    anim.Mixer.Update(0f);
+                    anim.Evaluate();
                 }
             }
-            reason = null;
-            return true;
+            finally
+            {
+                scratch?.Clear();
+            }
         }
 
         /// <summary>开始播放并立即采样，默认正放从头开始、倒放从尾帧开始。</summary>
@@ -193,15 +246,6 @@ namespace Apotheosis.Runtime.Timeline
             Time = 0f;
         }
 
-        private void ResetSampledTracks(bool restoreInitial)
-        {
-            if (!restoreInitial)
-                return;
-
-            foreach (ITimelineSampledRuntime track in _sampledTracks)
-                track.Reset();
-        }
-
         /// <summary>按时间增量推进播放、采样轨道并处理自然完成。</summary>
         public void Tick(float deltaTime = 1f / 60f)
         {
@@ -220,16 +264,35 @@ namespace Apotheosis.Runtime.Timeline
             if ((_eventTracks.Count != 0 || _windowTracks.Count != 0) && !AdvanceStep(previous, from, includeStart))
                 return;
 
-            // 尾帧仍在窗口内时，先闭合窗口再还原属性和通知完成。
+            // 尾帧仍在窗口内时，先闭合窗口再按策略复位采样轨道并通知完成。
             if (_duration <= 0f || (WrapMode == WrapMode.Clamp && ((step > 0d && _cursor >= _duration) || (step < 0d && _cursor <= 0d))))
             {
                 if (!ExitWindows(Time, _lifecycleVersion))
                     return;
                 if (RestoreOnComplete)
                     ResetSampledTracks(restoreInitial: true);
+                else
+                    ResetInputsWithResetOnComplete();
                 State = TimelinePlayState.Completed;
                 OnCompleted?.Invoke(this);
             }
+        }
+
+        /// <summary>定位并采样时间轴，可选触发经过的事件与窗口。</summary>
+        public void EvaluateAt(float time, bool fireEvents = false)
+        {
+            PlaybackVersion++;
+            double previous = _cursor;
+            float from = Time;
+            bool includeStart = _includeStart;
+            // 手动定位允许采样尾帧，保留连续游标以识别跨圈和折返。
+            Time = AnimationCurve<float>.WrapTime(time, 0f, _duration, WrapMode, WrapMode);
+            _cursor = WrapMode != WrapMode.Clamp && float.IsFinite(time) ? time : Time;
+            if (fireEvents || _cursor != previous)
+                _includeStart = false;
+            SampleTracks();
+            if (fireEvents && _exitDepth == 0 && (_eventTracks.Count != 0 || _windowTracks.Count != 0))
+                AdvanceStep(previous, from, includeStart);
         }
 
         private bool AdvanceStep(double previous, float from, bool includeStart)
@@ -299,7 +362,7 @@ namespace Apotheosis.Runtime.Timeline
 
         private bool ExitWindows(float time, uint lifecycle)
         {
-            // 退出回调可能换绑其它槽位并重建拍平列表，按槽位读取当前轨道组。
+            // 退出回调可能换绑其它输入并重建拍平列表，按槽位读取当前轨道组。
             _exitDepth++;
             try
             {
@@ -344,27 +407,63 @@ namespace Apotheosis.Runtime.Timeline
             return (float)Math.Clamp(_cursor, 0d, _duration);
         }
 
-        /// <summary>定位并采样时间轴，可选触发经过的事件与窗口。</summary>
-        public void EvaluateAt(float time, bool fireEvents = false)
-        {
-            PlaybackVersion++;
-            double previous = _cursor;
-            float from = Time;
-            bool includeStart = _includeStart;
-            // 手动定位允许采样尾帧，保留连续游标以识别跨圈和折返。
-            Time = AnimationCurve<float>.WrapTime(time, 0f, _duration, WrapMode, WrapMode);
-            _cursor = WrapMode != WrapMode.Clamp && float.IsFinite(time) ? time : Time;
-            if (fireEvents || _cursor != previous)
-                _includeStart = false;
-            SampleTracks();
-            if (fireEvents && _exitDepth == 0 && (_eventTracks.Count != 0 || _windowTracks.Count != 0))
-                AdvanceStep(previous, from, includeStart);
-        }
-
         private void SampleTracks()
         {
-            foreach (ITimelineSampledRuntime track in _sampledTracks)
-                track.Evaluate(Time);
+            for (int i = 0; i < _sampledTracks.Count; i++)
+                _sampledTracks[i].Evaluate(Time);
+        }
+
+        private void RebuildBuckets()
+        {
+            _sampledTracks.Clear();
+            _eventTracks.Clear();
+            _windowTracks.Clear();
+            for (int i = 0; i < _bySlot.Length; i++)
+            {
+                if (_bySlot[i] is not { } group)
+                    continue;
+                for (int j = 0; j < group.Length; j++)
+                {
+                    ITimelineTrackRuntime track = group[j];
+                    if (track is ITimelineSampledRuntime sampled)
+                        _sampledTracks.Add(sampled);
+                    else if (track is ITimelineEventRuntime events)
+                        _eventTracks.Add(events);
+                    else if (track is ITimelineWindowRuntime windows)
+                        _windowTracks.Add(windows);
+                }
+            }
+        }
+
+        private void ResetSampledTracks(bool restoreInitial)
+        {
+            if (!restoreInitial)
+                return;
+
+            for (int i = 0; i < _sampledTracks.Count; i++)
+                _sampledTracks[i].Reset();
+        }
+
+        private void ResetInputsWithResetOnComplete()
+        {
+            IReadOnlyList<TimelineInputBindingInfo> inputs = Asset.Inputs;
+            for (int i = 0; i < inputs.Count; i++)
+            {
+                if (_inputs[i] is null || !inputs[i].Descriptor.ResetOnComplete)
+                    continue;
+
+                TimelineInputSlotBinding[] bindings = inputs[i].SlotBindingsArray;
+                for (int j = 0; j < bindings.Length; j++)
+                {
+                    if (_bySlot[bindings[j].SlotIndex] is not { } group)
+                        continue;
+                    for (int k = 0; k < group.Length; k++)
+                    {
+                        if (group[k] is ITimelineSampledRuntime sampled)
+                            sampled.Reset();
+                    }
+                }
+            }
         }
     }
 }

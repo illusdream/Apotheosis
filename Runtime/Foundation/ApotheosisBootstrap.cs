@@ -1,6 +1,7 @@
 #nullable enable
 
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Timeline;
 
 namespace Apotheosis.Runtime.Foundation
 {
@@ -9,7 +10,7 @@ namespace Apotheosis.Runtime.Foundation
     {
         private static bool _initialized;
 
-        /// <summary>幂等初始化多态序列化、属性绑定与原版骨架编解码器等核心注册表。</summary>
+        /// <summary>幂等初始化多态序列化、属性绑定、原版骨架编解码器与时间轴输入注册表。</summary>
         public static void EnsureCoreRegistriesInitialized()
         {
             if (_initialized)
@@ -19,6 +20,7 @@ namespace Apotheosis.Runtime.Foundation
             InitPolymorphicSerialization();
             InitBindings();
             VanillaPlayerRig.EnsureCodecsRegistered();
+            TimelineInputRegistry.RegisterAssembly(typeof(ApotheosisBootstrap).Assembly);
             _initialized = true;
         }
 

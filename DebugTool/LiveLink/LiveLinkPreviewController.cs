@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Blending;
@@ -44,7 +45,6 @@ namespace Apotheosis.DebugTool.LiveLink
         private double _animRawTime;
 
         private TimelineRuntime? _timelineRuntime;
-        private List<AnimationRuntime>? _timelineAnimRuntimes;
         private readonly HashSet<string> _timelineTargetIds = new(StringComparer.Ordinal);
         private float _timelineDuration;
         private double _timelineLoopTime;
@@ -186,36 +186,54 @@ namespace Apotheosis.DebugTool.LiveLink
 
             TimelineData data = JsonSerialization.FromJson<TimelineData>(timelineJson);
             TimelineCompiler compiler = new();
-            Dictionary<string, LiveLinkTargetResolution> resolvedBySlot = new(StringComparer.Ordinal);
-            HashSet<string> boundTargetIds = new(StringComparer.Ordinal);
-
-            if (data.Slots is not null)
-            {
-                for (int i = 0; i < data.Slots.Count; i++)
-                {
-                    TimelineSlotData? slotData = data.Slots[i];
-                    if (slotData is null || string.IsNullOrWhiteSpace(slotData.SlotId))
-                        continue;
-
-                    string targetId = slotData.SlotId;
-                    if (slotTargetMap is not null && slotTargetMap.TryGetValue(slotData.SlotId, out string? mapped) && !string.IsNullOrWhiteSpace(mapped))
-                        targetId = mapped;
-
-                    LiveLinkTargetResolution? resolved = targetResolver(targetId);
-                    if (resolved is null)
-                        throw new InvalidDataException($"Cannot resolve target '{targetId}' for timeline slot '{slotData.SlotId}'.");
-
-                    resolved.BindSlotToCompiler(compiler, slotData.SlotId);
-                    resolvedBySlot[slotData.SlotId] = resolved;
-                    boundTargetIds.Add(targetId);
-                }
-            }
-
             Dictionary<string, AnimationClip> inlineClipCache = new(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, string>? normalizedInlineLookup = BuildNormalizedInlineLookup(inlineAnimJsons);
 
             compiler.SetAssetResolver<AnimationClip>(path => ResolvePreviewClip(path, normalizedInlineLookup, inlineClipCache));
             TimelineAsset asset = compiler.Compile(data);
+
+            List<(string InputId, TimelineInput Input)> resolvedInputs = new(asset.Inputs.Count);
+            HashSet<string> boundTargetIds = new(StringComparer.Ordinal);
+            for (int i = 0; i < asset.Inputs.Count; i++)
+            {
+                TimelineInputBindingInfo inputInfo = asset.Inputs[i];
+                string? mappedTargetId = null;
+                bool hasExplicitMap = slotTargetMap is not null
+                    && slotTargetMap.TryGetValue(inputInfo.Id, out mappedTargetId)
+                    && !string.IsNullOrWhiteSpace(mappedTargetId);
+
+                if (hasExplicitMap)
+                {
+                    string resolvedTargetId = mappedTargetId!;
+                    LiveLinkTargetResolution? resolved = targetResolver(resolvedTargetId);
+                    if (resolved is null)
+                        throw new InvalidDataException($"Cannot resolve target '{resolvedTargetId}' for timeline input '{inputInfo.Id}'.");
+                    if (resolved.Target is not TimelineInput timelineInput)
+                        throw new InvalidDataException($"Target '{resolvedTargetId}' for timeline input '{inputInfo.Id}' is not a TimelineInput.");
+                    if (!inputInfo.Descriptor.RootType.IsInstanceOfType(timelineInput))
+                    {
+                        throw new InvalidDataException(
+                            $"Target '{resolvedTargetId}' ({timelineInput.GetType().Name}) is incompatible with timeline input '{inputInfo.Id}' ({inputInfo.Descriptor.TypeId}).");
+                    }
+
+                    resolvedInputs.Add((inputInfo.Id, timelineInput));
+                    boundTargetIds.Add(resolvedTargetId);
+                    continue;
+                }
+
+                // 隐式发现：先按 input.Id 尝试，未命中或类型不兼容时继续回退 DefaultId；仍不兼容则留空跳过，避免手持不兼容武器中断预览。
+                if (TryResolveCompatibleInput(targetResolver, inputInfo.Id, inputInfo.Descriptor.RootType, out TimelineInput? implicitInput))
+                {
+                    resolvedInputs.Add((inputInfo.Id, implicitInput));
+                    boundTargetIds.Add(inputInfo.Id);
+                }
+                else if (!string.Equals(inputInfo.Id, inputInfo.Descriptor.DefaultId, StringComparison.Ordinal)
+                    && TryResolveCompatibleInput(targetResolver, inputInfo.Descriptor.DefaultId, inputInfo.Descriptor.RootType, out implicitInput))
+                {
+                    resolvedInputs.Add((inputInfo.Id, implicitInput));
+                    boundTargetIds.Add(inputInfo.Descriptor.DefaultId);
+                }
+            }
 
             // 必须在绑定并捕获新时间轴初值之前停掉旧预览，确保初值快照干净。
             StopPreview();
@@ -225,20 +243,12 @@ namespace Apotheosis.DebugTool.LiveLink
             {
                 TimelineRuntime runtime = new(asset);
                 _timelineRuntime = runtime;
-                List<AnimationRuntime>? animRuntimes = null;
 
-                foreach (KeyValuePair<string, LiveLinkTargetResolution> pair in resolvedBySlot)
+                for (int i = 0; i < resolvedInputs.Count; i++)
                 {
-                    if (!runtime.TryBind(pair.Key, pair.Value.Target, out string? reason))
-                        throw new InvalidDataException(reason ?? $"Failed to bind timeline slot '{pair.Key}'.");
-
-                    if (pair.Value.Target is AnimationRuntime animRuntime)
-                    {
-                        animRuntimes ??= new List<AnimationRuntime>();
-                        if (!animRuntimes.Contains(animRuntime))
-                            animRuntimes.Add(animRuntime);
-                        _timelineAnimRuntimes = animRuntimes;
-                    }
+                    (string inputId, TimelineInput input) = resolvedInputs[i];
+                    if (!runtime.TryBindInput(inputId, input))
+                        throw new InvalidDataException($"Failed to bind timeline input '{inputId}'.");
                 }
 
                 _timelineTargetIds.Clear();
@@ -252,7 +262,7 @@ namespace Apotheosis.DebugTool.LiveLink
                 _loopEnd = validLoopEnd;
 
                 ActiveMode = ModeTimeline;
-                ActiveTargetId = !string.IsNullOrWhiteSpace(data.Name) ? data.Name : string.Join(", ", resolvedBySlot.Keys);
+                ActiveTargetId = !string.IsNullOrWhiteSpace(data.Name) ? data.Name : string.Join(", ", boundTargetIds);
                 IsPlaying = (hasLoopRange || _timelineDuration > 0f) && playing;
 
                 ApplyTimelineState(runtime, time);
@@ -403,7 +413,8 @@ namespace Apotheosis.DebugTool.LiveLink
                             IsPlaying = false;
                     }
 
-                    EvaluateTimelineAnimRuntimes();
+                    if (ReferenceEquals(_timelineRuntime, runtime))
+                        runtime.EvaluateBoundAnimations();
                 }
             }
             catch (Exception ex)
@@ -470,20 +481,11 @@ namespace Apotheosis.DebugTool.LiveLink
                 if (_timelineRuntime is not null)
                 {
                     TimelineRuntime timeline = _timelineRuntime;
-                    List<AnimationRuntime>? animRuntimes = _timelineAnimRuntimes;
                     _timelineRuntime = null;
-                    _timelineAnimRuntimes = null;
                     _timelineTargetIds.Clear();
 
                     timeline.Stop(restoreInitial: true);
-                    if (animRuntimes is not null)
-                    {
-                        for (int i = 0; i < animRuntimes.Count; i++)
-                        {
-                            animRuntimes[i].Mixer.Update(0f);
-                            animRuntimes[i].Evaluate();
-                        }
-                    }
+                    timeline.EvaluateBoundAnimations();
                 }
             }
             finally
@@ -508,13 +510,18 @@ namespace Apotheosis.DebugTool.LiveLink
             catch { /* 忽略错误撤回期间的二次异常，确保状态归零 */ }
         }
 
-        private void EvaluateTimelineAnimRuntimes()
+        private static bool TryResolveCompatibleInput(Func<string, LiveLinkTargetResolution?> targetResolver, string targetId, Type expectedRootType,
+            [NotNullWhen(true)] out TimelineInput? input)
         {
-            if (_timelineAnimRuntimes is null)
-                return;
+            LiveLinkTargetResolution? resolved = targetResolver(targetId);
+            if (resolved?.Target is TimelineInput candidate && expectedRootType.IsInstanceOfType(candidate))
+            {
+                input = candidate;
+                return true;
+            }
 
-            for (int i = 0; i < _timelineAnimRuntimes.Count; i++)
-                _timelineAnimRuntimes[i].Evaluate();
+            input = null;
+            return false;
         }
 
         private static void ValidateSpeed(float speed)
@@ -604,7 +611,7 @@ namespace Apotheosis.DebugTool.LiveLink
                 _timelineLoopTime = displayTime;
             }
 
-            EvaluateTimelineAnimRuntimes();
+            runtime.EvaluateBoundAnimations();
         }
 
         private bool IsTimelinePlaying(TimelineRuntime runtime)

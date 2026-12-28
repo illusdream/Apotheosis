@@ -174,7 +174,7 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>在 <see cref="AnimationRuntime"/> 指定混合层上按时间轴调度动画片段的轨道。</summary>
-    public sealed class TimelineAnimationTrack(string name = "Animation") : TimelineTrack(name)
+    public sealed class TimelineAnimationTrack(string name = "Animation") : TimelineTrack<AnimationRuntime>(name)
     {
         private readonly List<TimelineAnimationClip> _clips = new();
 
@@ -203,9 +203,6 @@ namespace Apotheosis.Runtime.Timeline
             return this;
         }
 
-        /// <inheritdoc/>
-        public override bool IsCompatibleWith(Type targetType) => typeof(AnimationRuntime).IsAssignableFrom(targetType);
-
         internal override float ComputeDuration()
         {
             float end = 0f;
@@ -214,19 +211,42 @@ namespace Apotheosis.Runtime.Timeline
             return end;
         }
 
-        internal override ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback) => new Runtime(this, (AnimationRuntime)target);
+        internal override ITimelineTrackRuntime CreateRuntime(TimelineTargetGetter<AnimationRuntime> getTarget, TimelineRuntime owner) => new Runtime(this, getTarget);
 
-        private sealed class Runtime(TimelineAnimationTrack track, AnimationRuntime target) : ITimelineSampledRuntime
+        private sealed class Runtime(TimelineAnimationTrack track, TimelineTargetGetter<AnimationRuntime> getTarget) : ITimelineSampledRuntime
         {
             private readonly TimelineAnimationInput _input = new(track._clips);
+            private AnimationRuntime? _boundTarget;
             private AnimationState? _state;
             private bool _active;
             private AnimationLayer? _savedLayer;
             private ClipBlendMode _savedBlendMode;
             private AnimationMask? _savedMask;
 
+            public AnimationRuntime? CurrentAnimationTarget
+            {
+                get
+                {
+                    if (_boundTarget is not null)
+                        return _boundTarget;
+                    return getTarget(out AnimationRuntime? current) ? current : null;
+                }
+            }
+
             public void Evaluate(float time)
             {
+                AnimationRuntime? current = getTarget(out AnimationRuntime? resolved) ? resolved : null;
+                if (!ReferenceEquals(current, _boundTarget))
+                {
+                    // 叶引用被替换或失效时，先在旧动画运行时上释放层状态，再切换至新目标。
+                    _active = false;
+                    ReleaseState(stop: true);
+                    _boundTarget = current;
+                }
+
+                if (_boundTarget is null)
+                    return;
+
                 if (track.Muted || !_input.HasActiveClipAt(time))
                 {
                     _active = false;
@@ -253,7 +273,7 @@ namespace Apotheosis.Runtime.Timeline
                     return;
 
                 // 仅在进入有效片段边沿触发一次 Play，区间内不再与外部或同层其他轨道抢占。
-                AnimationLayer layer = target.Mixer.GetLayer(track.LayerIndex);
+                AnimationLayer layer = _boundTarget.Mixer.GetLayer(track.LayerIndex);
                 if (_savedLayer is not null && !ReferenceEquals(_savedLayer, layer))
                     ReleaseState(stop: true);
                 if (_savedLayer is null)
@@ -274,6 +294,7 @@ namespace Apotheosis.Runtime.Timeline
             {
                 _active = false;
                 ReleaseState(stop: true);
+                _boundTarget = null;
             }
 
             private void ReleaseState(bool stop)

@@ -29,7 +29,7 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>逆变时间轴瞬时事件契约。</summary>
-    public interface ITimelineEvent<in TTarget> where TTarget : class
+    public interface ITimelineEvent<in TTarget>
     {
         /// <summary>事件触发时间戳。</summary>
         float Time { get; }
@@ -38,7 +38,7 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>可复用的时间轴事件节点。</summary>
-    public abstract class TimelineEvent<TTarget>(float time) : TimelineEvent(time), ITimelineEvent<TTarget> where TTarget : class
+    public abstract class TimelineEvent<TTarget>(float time) : TimelineEvent(time), ITimelineEvent<TTarget>
     {
         public abstract void Execute(TTarget target, in TimelineEventContext context);
 
@@ -46,7 +46,7 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>按播放方向触发经过的瞬时事件。</summary>
-    public sealed class EventTrack<TTarget>(string name = "Events") : TimelineTrack(name) where TTarget : class
+    public sealed class EventTrack<TTarget>(string name = "Events") : TimelineTrack<TTarget>(name)
     {
         private readonly List<ITimelineEvent<TTarget>> _events = new();
 
@@ -67,28 +67,28 @@ namespace Apotheosis.Runtime.Timeline
             return this;
         }
 
-        /// <inheritdoc/>
-        public override bool IsCompatibleWith(Type targetType) => typeof(TTarget).IsAssignableFrom(targetType);
-
         internal override float ComputeDuration() => Count == 0 ? 0f : _events[^1].Time;
-        internal override ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback) => new Runtime(this, (TTarget)target, playback);
+        internal override ITimelineTrackRuntime CreateRuntime(TimelineTargetGetter<TTarget> getTarget, TimelineRuntime owner) => new Runtime(this, getTarget, owner);
 
-        private sealed class Runtime(EventTrack<TTarget> track, TTarget target, TimelineRuntime playback) : ITimelineEventRuntime
+        private sealed class Runtime(EventTrack<TTarget> track, TimelineTargetGetter<TTarget> getTarget, TimelineRuntime owner) : ITimelineEventRuntime
         {
             public void Advance(in TimelineSegment segment)
             {
                 if (track.Muted)
                     return;
 
-                uint version = playback.PlaybackVersion;
+                uint version = owner.PlaybackVersion;
                 for (int i = 0; i < track.Count; i++)
                 {
                     ITimelineEvent<TTarget> timelineEvent = track._events[segment.Reverse ? track.Count - 1 - i : i];
                     if (!segment.Contains(timelineEvent.Time))
                         continue;
+                    // 仅在事件命中本段时按需解析叶目标，失效或为空时静默跳过。
+                    if (!getTarget(out TTarget target))
+                        continue;
                     TimelineEventContext context = new(timelineEvent.Time, segment.Duration);
                     timelineEvent.Invoke(target, in context);
-                    if (track.Muted || version != playback.PlaybackVersion)
+                    if (track.Muted || version != owner.PlaybackVersion)
                         return;
                 }
             }

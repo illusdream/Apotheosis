@@ -44,7 +44,7 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>单个 <see cref="TimelineRuntime"/> 播放实例对应的窗口运行态，可安全持有每播放私有状态。</summary>
-    public interface ITimelineWindowInstance<in TTarget> where TTarget : class
+    public interface ITimelineWindowInstance<in TTarget>
     {
         /// <summary>进入窗口时触发。</summary>
         void OnEnter(TTarget target, in TimelineWindowContext context);
@@ -55,7 +55,7 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>逆变时间轴持续窗口配置契约。</summary>
-    public interface ITimelineWindow<in TTarget> where TTarget : class
+    public interface ITimelineWindow<in TTarget>
     {
         /// <summary>窗口起始时间戳。</summary>
         float StartTime { get; }
@@ -66,14 +66,14 @@ namespace Apotheosis.Runtime.Timeline
     }
 
     /// <summary>可复用的时间轴窗口配置蓝图，由 <see cref="TimelineAsset"/> 跨播放实例共享，严禁在子类字段存储可变运行态。</summary>
-    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) : TimelineWindow(startTime, endTime), ITimelineWindow<TTarget> where TTarget : class
+    public abstract class TimelineWindow<TTarget>(float startTime, float endTime) : TimelineWindow(startTime, endTime), ITimelineWindow<TTarget>
     {
         /// <summary>为单个 <see cref="TimelineRuntime"/> 播放实例创建对应的窗口运行态。</summary>
         public abstract ITimelineWindowInstance<TTarget> CreateInstance();
     }
 
     /// <summary>在指定时间区间内触发进入、更新和退出回调。</summary>
-    public sealed class WindowTrack<TTarget>(string name = "Windows") : TimelineTrack(name) where TTarget : class
+    public sealed class WindowTrack<TTarget>(string name = "Windows") : TimelineTrack<TTarget>(name)
     {
         private readonly List<ITimelineWindow<TTarget>> _windows = new();
 
@@ -90,9 +90,6 @@ namespace Apotheosis.Runtime.Timeline
             return this;
         }
 
-        /// <inheritdoc/>
-        public override bool IsCompatibleWith(Type targetType) => typeof(TTarget).IsAssignableFrom(targetType);
-
         internal override float ComputeDuration()
         {
             float end = 0f;
@@ -101,22 +98,22 @@ namespace Apotheosis.Runtime.Timeline
             return end;
         }
 
-        internal override ITimelineTrackRuntime CreateRuntime(object target, TimelineRuntime playback) => new Runtime(this, (TTarget)target, playback);
+        internal override ITimelineTrackRuntime CreateRuntime(TimelineTargetGetter<TTarget> getTarget, TimelineRuntime owner) => new Runtime(this, getTarget, owner);
 
         private sealed class Runtime : ITimelineWindowRuntime
         {
             private readonly WindowTrack<TTarget> _track;
-            private readonly TTarget _target;
-            private readonly TimelineRuntime _playback;
+            private readonly TimelineTargetGetter<TTarget> _getTarget;
+            private readonly TimelineRuntime _owner;
             // 激活状态与窗口运行态均只属于本次绑定，回调前先更新激活标记，避免重入时重复退出。
             private readonly bool[] _active;
             private readonly ITimelineWindowInstance<TTarget>[] _instances;
 
-            public Runtime(WindowTrack<TTarget> track, TTarget target, TimelineRuntime playback)
+            public Runtime(WindowTrack<TTarget> track, TimelineTargetGetter<TTarget> getTarget, TimelineRuntime owner)
             {
                 _track = track;
-                _target = target;
-                _playback = playback;
+                _getTarget = getTarget;
+                _owner = owner;
                 int count = track.Count;
                 if (count == 0)
                 {
@@ -137,8 +134,8 @@ namespace Apotheosis.Runtime.Timeline
 
             public void Advance(in TimelineSegment segment)
             {
-                uint version = _playback.PlaybackVersion;
-                for (int i = 0; i < _active.Length && !_track.Muted && version == _playback.PlaybackVersion; i++)
+                uint version = _owner.PlaybackVersion;
+                for (int i = 0; i < _active.Length && !_track.Muted && version == _owner.PlaybackVersion; i++)
                 {
                     ITimelineWindow<TTarget> window = _track._windows[i];
                     ITimelineWindowInstance<TTarget> instance = _instances[i];
@@ -153,13 +150,15 @@ namespace Apotheosis.Runtime.Timeline
                         bool fromInside = segment.IncludeStart && startsInside;
                         if (!inside && !crossed && !fromInside)
                             continue;
+                        if (!_getTarget(out TTarget enterTarget))
+                            continue;
                         _active[i] = true;
                         float enterTime = crossed ? boundary : segment.To;
                         if (fromInside)
                             enterTime = segment.From;
                         TimelineWindowContext enter = new(enterTime, window.StartTime, window.EndTime, segment.Duration);
-                        instance.OnEnter(_target, in enter);
-                        if (_track.Muted || version != _playback.PlaybackVersion)
+                        instance.OnEnter(enterTarget, in enter);
+                        if (_track.Muted || version != _owner.PlaybackVersion)
                             break;
                     }
 
@@ -172,8 +171,12 @@ namespace Apotheosis.Runtime.Timeline
                         Exit(i, exitTime, segment.Duration);
                         continue;
                     }
-                    TimelineWindowContext tick = new(segment.To, window.StartTime, window.EndTime, segment.Duration);
-                    instance.OnTick(_target, in tick);
+
+                    if (_getTarget(out TTarget tickTarget))
+                    {
+                        TimelineWindowContext tick = new(segment.To, window.StartTime, window.EndTime, segment.Duration);
+                        instance.OnTick(tickTarget, in tick);
+                    }
                 }
                 if (_track.Muted)
                     ExitAll(segment.To, segment.Duration);
@@ -181,10 +184,13 @@ namespace Apotheosis.Runtime.Timeline
 
             private void Exit(int index, float time, float duration)
             {
+                // 无论目标是否仍有效，均先清零活跃标记，防止失效叶目标导致窗口永久卡在活跃态。
                 _active[index] = false;
+                if (!_getTarget(out TTarget target))
+                    return;
                 ITimelineWindow<TTarget> window = _track._windows[index];
                 TimelineWindowContext context = new(time, window.StartTime, window.EndTime, duration);
-                _instances[index].OnExit(_target, in context);
+                _instances[index].OnExit(target, in context);
             }
 
             public void ExitAll(float time, float duration)

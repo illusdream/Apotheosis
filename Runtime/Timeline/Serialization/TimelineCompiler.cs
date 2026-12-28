@@ -4,7 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using Apotheosis.Runtime.Timeline;
+using Apotheosis.Runtime.Foundation;
 
 namespace Apotheosis.Runtime.Timeline.Serialization
 {
@@ -43,44 +43,21 @@ namespace Apotheosis.Runtime.Timeline.Serialization
     /// <summary>将反序列化后的 <see cref="TimelineData"/> 零反射编译为强类型 <see cref="TimelineAsset"/>。</summary>
     public sealed class TimelineCompiler
     {
-        private readonly Dictionary<string, ISlotBinder> _binders;
         private readonly Dictionary<Type, Delegate> _assetResolvers;
 
         /// <summary>初始化时间轴编译器实例。</summary>
         public TimelineCompiler()
         {
-            _binders = new Dictionary<string, ISlotBinder>(StringComparer.Ordinal);
             _assetResolvers = new Dictionary<Type, Delegate>();
         }
 
-        private TimelineCompiler(Dictionary<string, ISlotBinder> binders, Dictionary<Type, Delegate> assetResolvers)
+        private TimelineCompiler(Dictionary<Type, Delegate> assetResolvers)
         {
-            _binders = binders;
             _assetResolvers = assetResolvers;
         }
 
-        /// <summary>克隆当前编译器的槽位绑定与外部资产解析器配置。</summary>
-        public TimelineCompiler Clone()
-        {
-            // 仅浅拷贝字典外壳，ISlotBinder 与解析器委托实例均不可变且可安全共享。
-            return new TimelineCompiler(
-                new Dictionary<string, ISlotBinder>(_binders, StringComparer.Ordinal),
-                new Dictionary<Type, Delegate>(_assetResolvers));
-        }
-
-        /// <summary>检查指定槽位标识是否已注册绑定。</summary>
-        public bool HasSlot(string slotId) => !string.IsNullOrEmpty(slotId) && _binders.ContainsKey(slotId);
-
-        /// <summary>注册指定槽位的目标类型。</summary>
-        public TimelineCompiler BindSlot<TTarget>(string slotId) where TTarget : class
-        {
-            ArgumentException.ThrowIfNullOrWhiteSpace(slotId);
-            if (_binders.ContainsKey(slotId))
-                throw new ArgumentException($"Slot '{slotId}' is already bound.", nameof(slotId));
-
-            _binders.Add(slotId, SlotBinder<TTarget>.Instance);
-            return this;
-        }
+        /// <summary>克隆当前编译器的外部资产解析器配置。</summary>
+        public TimelineCompiler Clone() => new(new Dictionary<Type, Delegate>(_assetResolvers));
 
         /// <summary>注册或覆盖指定资产类型的路径解析器，供轨道编译阶段按路径解析外部资产。</summary>
         public TimelineCompiler SetAssetResolver<TAsset>(Func<string, TAsset?> resolver) where TAsset : class
@@ -90,31 +67,80 @@ namespace Apotheosis.Runtime.Timeline.Serialization
             return this;
         }
 
-        /// <summary>校验槽位与轨道契约并编译生成时间轴蓝图；返回的 <see cref="TimelineAsset"/> 直接引用 <paramref name="data"/> 中的曲线与节点实例。</summary>
+        /// <summary>校验输入声明与轨道契约并编译生成时间轴蓝图；返回的 <see cref="TimelineAsset"/> 直接引用 <paramref name="data"/> 中的节点实例。</summary>
         public TimelineAsset Compile(TimelineData data)
         {
             ArgumentNullException.ThrowIfNull(data);
             if (!float.IsFinite(data.Duration) || data.Duration < 0f)
                 throw new InvalidDataException($"Invalid timeline duration: {data.Duration}.");
-            if (data.Slots is null)
-                throw new InvalidDataException($"Timeline '{data.Name}' has null Slots collection.");
+            if (data.Tracks is null)
+                throw new InvalidDataException($"Timeline '{data.Name}' has null Tracks collection.");
+            if (data.Inputs is null)
+                throw new InvalidDataException($"Timeline '{data.Name}' has null Inputs collection.");
+
+            ApotheosisBootstrap.EnsureCoreRegistriesInitialized();
 
             TimelineAsset asset = new(data.Name ?? string.Empty);
-            HashSet<string> seenSlotIds = new(StringComparer.Ordinal);
 
-            for (int i = 0; i < data.Slots.Count; i++)
+            if (data.Tracks.Count > 0)
             {
-                TimelineSlotData? slotData = data.Slots[i];
-                if (slotData is null)
-                    throw new InvalidDataException($"Timeline '{data.Name}' contains a null slot at index {i}.");
-                if (string.IsNullOrWhiteSpace(slotData.SlotId))
-                    throw new InvalidDataException($"Timeline '{data.Name}' contains an empty SlotId at index {i}.");
-                if (!seenSlotIds.Add(slotData.SlotId))
-                    throw new InvalidDataException($"Timeline '{data.Name}' contains duplicate SlotId '{slotData.SlotId}'.");
-                if (!_binders.TryGetValue(slotData.SlotId, out ISlotBinder? binder))
-                    throw new InvalidDataException($"Timeline '{data.Name}' references unbound slot '{slotData.SlotId}'.");
+                ObjectTrack<TimelineContext> globalSlot = asset.GetOrCreateGlobalSlot();
+                TimelineCompileContext globalContext = new(TimelineAsset.GlobalSlotId, _assetResolvers);
+                for (int i = 0; i < data.Tracks.Count; i++)
+                {
+                    TimelineTrackData? trackData = data.Tracks[i];
+                    if (trackData is null)
+                        throw new InvalidDataException($"Timeline '{data.Name}' contains a null global track at index {i}.");
 
-                binder.BuildSlot(asset, slotData, _assetResolvers);
+                    trackData.CompileInto(globalSlot, in globalContext);
+                }
+            }
+
+            HashSet<string> seenInputIds = new(StringComparer.Ordinal);
+            for (int i = 0; i < data.Inputs.Count; i++)
+            {
+                TimelineInputData? inputData = data.Inputs[i];
+                if (inputData is null)
+                    throw new InvalidDataException($"Timeline '{data.Name}' contains a null input at index {i}.");
+                if (string.IsNullOrWhiteSpace(inputData.Id))
+                    throw new InvalidDataException($"Timeline '{data.Name}' contains an empty input id at index {i}.");
+                if (!seenInputIds.Add(inputData.Id))
+                    throw new InvalidDataException($"Timeline '{data.Name}' contains duplicate input id '{inputData.Id}'.");
+                if (string.IsNullOrWhiteSpace(inputData.Type))
+                    throw new InvalidDataException($"Timeline '{data.Name}' input '{inputData.Id}' has an empty type.");
+                if (inputData.Tracks is null)
+                    throw new InvalidDataException($"Timeline '{data.Name}' input '{inputData.Id}' has null Tracks collection.");
+                if (!TimelineInputRegistry.TryGet(inputData.Type, out TimelineInputDescriptor? descriptor))
+                    throw new InvalidDataException($"Timeline '{data.Name}' input '{inputData.Id}' references unknown input type '{inputData.Type}'.");
+
+                Dictionary<string, ObjectTrack> memberSlots = new(StringComparer.Ordinal);
+                List<TimelineInputSlotBinding> slotBindings = new();
+
+                for (int j = 0; j < inputData.Tracks.Count; j++)
+                {
+                    TimelineTrackData? trackData = inputData.Tracks[j];
+                    if (trackData is null)
+                        throw new InvalidDataException($"Timeline '{data.Name}' input '{inputData.Id}' contains a null track at index {j}.");
+                    if (string.IsNullOrWhiteSpace(trackData.Target))
+                        throw new InvalidDataException($"Track '{trackData.Name}' in input '{inputData.Id}' must specify a target.");
+                    if (!descriptor.TryGetMember(trackData.Target, out TimelineMemberDescriptor? member))
+                        throw new InvalidDataException($"Timeline '{data.Name}' input '{inputData.Id}' ({descriptor.TypeId}) has no member '{trackData.Target}'.");
+
+                    string displaySlotId = $"{inputData.Id}.{member.Key}";
+                    if (!memberSlots.TryGetValue(member.Key, out ObjectTrack? slot))
+                    {
+                        string internalSlotId = asset.TryGetSlot(displaySlotId, out _) ? $"#{i}:{displaySlotId}" : displaySlotId;
+                        slot = member.CreateTrack(internalSlotId);
+                        asset.RegisterSlot(slot);
+                        memberSlots.Add(member.Key, slot);
+                        slotBindings.Add(new TimelineInputSlotBinding(slot.SlotIndex, member));
+                    }
+
+                    TimelineCompileContext context = new(displaySlotId, _assetResolvers);
+                    member.CompileTrackData(trackData, slot, in context);
+                }
+
+                asset.RegisterInput(inputData.Id, descriptor, slotBindings.Count == 0 ? Array.Empty<TimelineInputSlotBinding>() : slotBindings.ToArray());
             }
 
             asset.WrapMode = data.WrapMode;
@@ -122,33 +148,6 @@ namespace Apotheosis.Runtime.Timeline.Serialization
             if (data.Duration > 0f)
                 asset.Duration = data.Duration;
             return asset;
-        }
-
-        private interface ISlotBinder
-        {
-            void BuildSlot(TimelineAsset asset, TimelineSlotData slotData, Dictionary<Type, Delegate> assetResolvers);
-        }
-
-        private sealed class SlotBinder<TTarget> : ISlotBinder where TTarget : class
-        {
-            public static readonly SlotBinder<TTarget> Instance = new();
-
-            public void BuildSlot(TimelineAsset asset, TimelineSlotData slotData, Dictionary<Type, Delegate> assetResolvers)
-            {
-                if (slotData.Tracks is null)
-                    throw new InvalidDataException($"Slot '{slotData.SlotId}' has null Tracks collection.");
-
-                ObjectTrack<TTarget> objectTrack = asset.AddObjectTrack<TTarget>(slotData.SlotId);
-                TimelineCompileContext context = new(slotData.SlotId, assetResolvers);
-                for (int i = 0; i < slotData.Tracks.Count; i++)
-                {
-                    TimelineTrackData? trackData = slotData.Tracks[i];
-                    if (trackData is null)
-                        throw new InvalidDataException($"Slot '{slotData.SlotId}' contains a null track at index {i}.");
-
-                    trackData.CompileInto(objectTrack, context);
-                }
-            }
         }
     }
 }

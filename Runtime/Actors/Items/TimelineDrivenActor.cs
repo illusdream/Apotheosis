@@ -6,14 +6,13 @@ using System.Diagnostics.CodeAnalysis;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Entities;
 #if DEBUG
 using Apotheosis.Runtime.Foundation.Serialization.Hosting;
 using Terraria.ModLoader;
 #endif
 using Apotheosis.Runtime.Foundation.Transform;
-using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Timeline;
-using Apotheosis.Runtime.Timeline.Hosting;
 using Apotheosis.Runtime.Utils;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -21,29 +20,21 @@ using Terraria;
 namespace Apotheosis.Runtime.Actors.Items
 {
     /// <summary>由时间轴驱动人物动画、使用锁、原版发射与物品变换的手持 Actor 基类。</summary>
-    [TimelineProvidesSlot(TimelineTargets.Player)]
-    [TimelineProvidesSlot(TimelineTargets.PlayerAnim)]
-    [TimelineProvidesSlot(TimelineTargets.PlayerRig)]
-    [TimelineProvidesSlot(TimelineTargets.Item)]
-    [TimelineProvidesSlot(TimelineTargets.ItemAnim)]
-    [TimelineProvidesSlot(TimelineTargets.Bloom)]
-    [TimelineProvidesSlot(TimelineTargets.Distortion)]
-    [TimelineProvidesSlot(TimelineTargets.ColorAdjustments)]
-    [TimelineProvidesSlot(TimelineTargets.SplitToning)]
     public class TimelineDrivenActor : HeldItemActor
     {
         private struct CachedTimelineEntry
         {
             public TimelineAsset Asset;
             public TimelineRuntime Runtime;
-            public AnimationRuntime? BoundPlayerAnim;
-            public VanillaPlayerRig? BoundPlayerRig;
         }
 
         private readonly List<CachedTimelineEntry> _cachedTimelines = new(4);
 #if DEBUG
         private int _cacheEpoch = JsonAssetManager.ReloadEpoch;
 #endif
+
+        private ItemTimelineInput? _timelineInput;
+        private PlayerTimelineInput? _playerTimelineInput;
 
         private int _lockDepth;
         private int _playVersion;
@@ -89,8 +80,14 @@ namespace Apotheosis.Runtime.Actors.Items
             }
         }
 
-        /// <summary>供子类在首次构建时间轴运行时绑定自定义槽位。</summary>
-        protected virtual void BindTimelineSlots(TimelineRuntime runtime) { }
+        /// <summary>创建当前 Actor 暴露给时间轴的输入集合实例，子类可覆写以返回派生输入类型。</summary>
+        protected virtual ItemTimelineInput CreateTimelineInput() => new(this);
+
+        /// <summary>获取或懒初始化当前 Actor 的时间轴输入集合。</summary>
+        public ItemTimelineInput GetOrCreateTimelineInput() => _timelineInput ??= CreateTimelineInput();
+
+        /// <summary>供子类在首次构建时间轴运行时绑定自定义输入集合。</summary>
+        protected virtual void BindTimelineInputs(TimelineRuntime runtime) { }
 
         /// <summary>按资产引用缓存并播放指定时间轴。</summary>
         public bool PlayTimeline(TimelineAsset asset, float speed = 1f, bool restoreOnComplete = false)
@@ -251,6 +248,7 @@ namespace Apotheosis.Runtime.Actors.Items
             _attachSocketOverrideName = null;
             Transform?.Node?.SetParent(null, worldPositionStays: false);
             _cachedTimelines.Clear();
+            _playerTimelineInput = null;
 #if DEBUG
             _cacheEpoch = JsonAssetManager.ReloadEpoch;
 #endif
@@ -437,54 +435,41 @@ namespace Apotheosis.Runtime.Actors.Items
                 _cacheEpoch = JsonAssetManager.ReloadEpoch;
             }
 #endif
-            PlayerAnimationModPlayer animPlayer = Player.GetAnimationPlayer();
-            AnimationRuntime playerAnim = animPlayer.GetOrCreateRuntime();
-            VanillaPlayerRig playerRig = animPlayer.GetOrCreateRig();
+            PlayerTimelineInput? playerInput = GetOrCreatePlayerTimelineInput();
             for (int i = 0; i < _cachedTimelines.Count; i++)
             {
                 CachedTimelineEntry entry = _cachedTimelines[i];
                 if (!ReferenceEquals(entry.Asset, asset))
                     continue;
 
-                bool updated = false;
-                if (!ReferenceEquals(entry.BoundPlayerAnim, playerAnim))
-                {
-                    entry.Runtime.TryBindPlayerAnim(playerAnim);
-                    entry.BoundPlayerAnim = playerAnim;
-                    updated = true;
-                }
-
-                if (!ReferenceEquals(entry.BoundPlayerRig, playerRig))
-                {
-                    entry.Runtime.TryBindPlayerRig(playerRig);
-                    entry.BoundPlayerRig = playerRig;
-                    updated = true;
-                }
-
-                if (updated)
-                    _cachedTimelines[i] = entry;
-
+                // 依托 BindInput 同引用短路，且玩家宿主变空时同步解绑旧输入。
+                entry.Runtime.TryBindInput(PlayerTimelineInput.DefaultId, playerInput);
                 return entry.Runtime;
             }
 
             TimelineRuntime runtime = new(asset);
-            runtime.TryBindPlayer(Player);
-            runtime.TryBindPlayerAnim(playerAnim);
-            runtime.TryBindPlayerRig(playerRig);
-            runtime.TryBindItem(this);
-            runtime.TryBindItemAnim(ItemAnimation);
-            if (!Main.dedServ && PlayerIndex == Main.myPlayer)
-            {
-                // 后处理为本地屏幕全局单例，仅对本地玩家绑定，防止联机远端玩家污染本机画面。
-                runtime.TryBindBloom(RenderManager.PostProcess.BloomAnimation);
-                runtime.TryBindDistortion(RenderManager.PostProcess.DistortionAnimation);
-                runtime.TryBindColorAdjustments(RenderManager.PostProcess.ColorAdjustmentsAnimation);
-                runtime.TryBindSplitToning(RenderManager.PostProcess.SplitToningAnimation);
-            }
-            BindTimelineSlots(runtime);
+            runtime.TryBindInput(ItemTimelineInput.DefaultId, GetOrCreateTimelineInput());
+            if (playerInput is not null)
+                runtime.TryBindInput(PlayerTimelineInput.DefaultId, playerInput);
+            BindTimelineInputs(runtime);
 
-            _cachedTimelines.Add(new CachedTimelineEntry { Asset = asset, Runtime = runtime, BoundPlayerAnim = playerAnim, BoundPlayerRig = playerRig });
+            _cachedTimelines.Add(new CachedTimelineEntry { Asset = asset, Runtime = runtime });
             return runtime;
+        }
+
+        private PlayerTimelineInput? GetOrCreatePlayerTimelineInput()
+        {
+            if (!TryGetValidPlayer(out Player? player))
+                return null;
+
+            PlayerHandle handle = player.GetHandle();
+            if (!handle.HasValue)
+                return null;
+
+            if (_playerTimelineInput is null || _playerTimelineInput.Handle != handle)
+                _playerTimelineInput = new PlayerTimelineInput(handle);
+
+            return _playerTimelineInput;
         }
 
         private void MaintainVanillaLock()

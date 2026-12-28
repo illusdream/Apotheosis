@@ -5,12 +5,15 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using Apotheosis.Runtime.Actors;
+using Apotheosis.Runtime.Actors.Items;
 using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Hosting;
 using Apotheosis.Runtime.Animation.Skeleton.Adapters;
+using Apotheosis.Runtime.Entities;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.PostProcess;
-using Apotheosis.Runtime.Timeline.Serialization;
+using Apotheosis.Runtime.Timeline;
 using Terraria;
 
 namespace Apotheosis.DebugTool.LiveLink
@@ -18,8 +21,6 @@ namespace Apotheosis.DebugTool.LiveLink
     /// <summary>描述一个可供 Live Link 发现与访问的活体目标元数据。</summary>
     public sealed class LiveLinkTargetEntry
     {
-        private readonly Action<TimelineCompiler, string> _bindSlot;
-
         /// <summary>目标唯一标识。</summary>
         public string Id { get; }
 
@@ -29,30 +30,20 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>目标对象的 CLR 类型名。</summary>
         public string TypeName { get; }
 
-        /// <summary>目标分类（<c>builtin</c>、<c>custom</c> 或 <c>animation_runtime</c>）。</summary>
+        /// <summary>目标分类（<c>builtin</c>、<c>custom</c>、<c>animation_runtime</c> 或 <c>timeline_input</c>）。</summary>
         public string Kind { get; }
 
         /// <summary>构造活体目标元数据条目。</summary>
-        public LiveLinkTargetEntry(string id, string displayName, string typeName, string kind, Action<TimelineCompiler, string> bindSlot)
+        public LiveLinkTargetEntry(string id, string displayName, string typeName, string kind)
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(id);
             ArgumentException.ThrowIfNullOrWhiteSpace(typeName);
             ArgumentException.ThrowIfNullOrWhiteSpace(kind);
-            ArgumentNullException.ThrowIfNull(bindSlot);
 
             Id = id;
             DisplayName = string.IsNullOrWhiteSpace(displayName) ? id : displayName;
             TypeName = typeName;
             Kind = kind;
-            _bindSlot = bindSlot;
-        }
-
-        /// <summary>无反射地将该目标类型绑定到时间轴编译器的指定槽位。</summary>
-        public void BindSlotToCompiler(TimelineCompiler compiler, string slotId)
-        {
-            ArgumentNullException.ThrowIfNull(compiler);
-            ArgumentException.ThrowIfNullOrWhiteSpace(slotId);
-            _bindSlot(compiler, slotId);
         }
     }
 
@@ -71,9 +62,6 @@ namespace Apotheosis.DebugTool.LiveLink
             Entry = entry ?? throw new ArgumentNullException(nameof(entry));
             Target = target ?? throw new ArgumentNullException(nameof(target));
         }
-
-        /// <summary>无反射地将该目标类型绑定到时间轴编译器的指定槽位。</summary>
-        public void BindSlotToCompiler(TimelineCompiler compiler, string slotId) => Entry.BindSlotToCompiler(compiler, slotId);
     }
 
     /// <summary>统一管理 Live Link 内置与自定义活体目标的弱引用注册表。</summary>
@@ -109,6 +97,15 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>内置本地玩家动画运行时目标标识。</summary>
         public const string PlayerAnimId = "player:anim";
 
+        /// <summary>内置后处理时间轴输入根目标标识。</summary>
+        public const string PostProcessInputId = PostProcessTimelineInput.DefaultId;
+
+        /// <summary>内置本地玩家时间轴输入根目标标识。</summary>
+        public const string PlayerInputId = PlayerTimelineInput.DefaultId;
+
+        /// <summary>内置本地玩家当前手持物品时间轴输入根目标标识。</summary>
+        public const string ItemInputId = ItemTimelineInput.DefaultId;
+
         /// <summary>内置目标分类名。</summary>
         public const string KindBuiltIn = "builtin";
 
@@ -118,33 +115,56 @@ namespace Apotheosis.DebugTool.LiveLink
         /// <summary>动画运行时目标分类名。</summary>
         public const string KindAnimationRuntime = "animation_runtime";
 
-        private static readonly LiveLinkTargetEntry PostProcessBloomEntry = CreateBuiltInEntry<BloomSettings>(PostProcessBloomId, "后处理 / Bloom", KindBuiltIn);
-        private static readonly LiveLinkTargetEntry PostProcessDistortionEntry = CreateBuiltInEntry<DistortionSettings>(PostProcessDistortionId, "后处理 / Distortion", KindBuiltIn);
-        private static readonly LiveLinkTargetEntry PostProcessColorAdjustmentsEntry = CreateBuiltInEntry<ColorAdjustmentsSettings>(PostProcessColorAdjustmentsId, "后处理 / ColorAdjustments", KindBuiltIn);
-        private static readonly LiveLinkTargetEntry PostProcessSplitToningEntry = CreateBuiltInEntry<SplitToningSettings>(PostProcessSplitToningId, "后处理 / SplitToning", KindBuiltIn);
-        private static readonly LiveLinkTargetEntry PostProcessBloomAnimEntry = CreateBuiltInEntry<AnimationRuntime>(PostProcessBloomAnimId, "后处理 / Bloom (Anim)", KindAnimationRuntime);
-        private static readonly LiveLinkTargetEntry PostProcessDistortionAnimEntry = CreateBuiltInEntry<AnimationRuntime>(PostProcessDistortionAnimId, "后处理 / Distortion (Anim)", KindAnimationRuntime);
+        /// <summary>时间轴输入集合目标分类名。</summary>
+        public const string KindTimelineInput = "timeline_input";
+
+        private static readonly LiveLinkTargetEntry PostProcessBloomEntry =
+            CreateBuiltInEntry<BloomSettings>(PostProcessBloomId, "后处理 / Bloom", KindBuiltIn);
+        private static readonly LiveLinkTargetEntry PostProcessDistortionEntry =
+            CreateBuiltInEntry<DistortionSettings>(PostProcessDistortionId, "后处理 / Distortion", KindBuiltIn);
+        private static readonly LiveLinkTargetEntry PostProcessColorAdjustmentsEntry =
+            CreateBuiltInEntry<ColorAdjustmentsSettings>(PostProcessColorAdjustmentsId, "后处理 / ColorAdjustments", KindBuiltIn);
+        private static readonly LiveLinkTargetEntry PostProcessSplitToningEntry =
+            CreateBuiltInEntry<SplitToningSettings>(PostProcessSplitToningId, "后处理 / SplitToning", KindBuiltIn);
+        private static readonly LiveLinkTargetEntry PostProcessBloomAnimEntry =
+            CreateBuiltInEntry<AnimationRuntime>(PostProcessBloomAnimId, "后处理 / Bloom (Anim)", KindAnimationRuntime);
+        private static readonly LiveLinkTargetEntry PostProcessDistortionAnimEntry =
+            CreateBuiltInEntry<AnimationRuntime>(PostProcessDistortionAnimId, "后处理 / Distortion (Anim)", KindAnimationRuntime);
         private static readonly LiveLinkTargetEntry PostProcessColorAdjustmentsAnimEntry =
             CreateBuiltInEntry<AnimationRuntime>(PostProcessColorAdjustmentsAnimId, "后处理 / ColorAdjustments (Anim)", KindAnimationRuntime);
         private static readonly LiveLinkTargetEntry PostProcessSplitToningAnimEntry =
             CreateBuiltInEntry<AnimationRuntime>(PostProcessSplitToningAnimId, "后处理 / SplitToning (Anim)", KindAnimationRuntime);
-        private static readonly LiveLinkTargetEntry PlayerRigEntry = CreateBuiltInEntry<VanillaPlayerRig>(PlayerRigId, "本地玩家 / VanillaPlayerRig", KindBuiltIn);
-        private static readonly LiveLinkTargetEntry PlayerAnimEntry = CreateBuiltInEntry<AnimationRuntime>(PlayerAnimId, "本地玩家 / AnimationRuntime", KindAnimationRuntime);
+        private static readonly LiveLinkTargetEntry PlayerRigEntry =
+            CreateBuiltInEntry<VanillaPlayerRig>(PlayerRigId, "本地玩家 / VanillaPlayerRig", KindBuiltIn);
+        private static readonly LiveLinkTargetEntry PlayerAnimEntry =
+            CreateBuiltInEntry<AnimationRuntime>(PlayerAnimId, "本地玩家 / AnimationRuntime", KindAnimationRuntime);
+        private static readonly LiveLinkTargetEntry PostProcessInputEntry =
+            CreateBuiltInEntry<PostProcessTimelineInput>(PostProcessInputId, "时间轴输入 / PostProcess", KindTimelineInput);
+        private static readonly LiveLinkTargetEntry PlayerInputEntry =
+            CreateBuiltInEntry<PlayerTimelineInput>(PlayerInputId, "时间轴输入 / Player", KindTimelineInput);
 
         private static readonly object SyncLock = new();
         private static readonly OrderedDictionary<string, CustomRegistration> CustomRegistrations = new(StringComparer.Ordinal);
+        private static readonly Dictionary<Type, LiveLinkTargetEntry> ItemInputEntryCache = new();
+        private static PostProcessTimelineInput? _cachedPostProcessInput;
         private static bool _terrariaMainUnavailable;
 
-        /// <summary>以弱引用方式注册自定义活体目标，并捕获零反射的时间轴槽位绑定委托。</summary>
+        /// <summary>以弱引用方式注册自定义活体目标。</summary>
         public static void Register<TTarget>(string id, string displayName, TTarget target) where TTarget : class
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(id);
             ArgumentNullException.ThrowIfNull(target);
 
             string typeName = typeof(TTarget).FullName ?? typeof(TTarget).Name;
-            string kind = typeof(AnimationRuntime).IsAssignableFrom(typeof(TTarget)) ? KindAnimationRuntime : KindCustom;
-            // 在泛型调用点直接捕获 BindSlot<TTarget>，避免时间轴编译时使用反射。
-            LiveLinkTargetEntry entry = new(id, displayName, typeName, kind, static (compiler, slotId) => compiler.BindSlot<TTarget>(slotId));
+            string kind;
+            if (typeof(TimelineInput).IsAssignableFrom(typeof(TTarget)))
+                kind = KindTimelineInput;
+            else if (typeof(AnimationRuntime).IsAssignableFrom(typeof(TTarget)))
+                kind = KindAnimationRuntime;
+            else
+                kind = KindCustom;
+
+            LiveLinkTargetEntry entry = new(id, displayName, typeName, kind);
             CustomRegistration registration = new(entry, new WeakReference<object>(target));
 
             lock (SyncLock)
@@ -161,11 +181,15 @@ namespace Apotheosis.DebugTool.LiveLink
                 return CustomRegistrations.Remove(id);
         }
 
-        /// <summary>清空全部自定义活体目标。</summary>
+        /// <summary>清空全部自定义活体目标与内置输入缓存。</summary>
         public static void Clear()
         {
             lock (SyncLock)
+            {
                 CustomRegistrations.Clear();
+                ItemInputEntryCache.Clear();
+                _cachedPostProcessInput = null;
+            }
         }
 
         /// <summary>枚举当前所有可用活体目标并自动清理已回收的弱引用。</summary>
@@ -190,12 +214,16 @@ namespace Apotheosis.DebugTool.LiveLink
             destination.Add(PostProcessDistortionAnimEntry);
             destination.Add(PostProcessColorAdjustmentsAnimEntry);
             destination.Add(PostProcessSplitToningAnimEntry);
+            destination.Add(PostProcessInputEntry);
 
-            // 枚举阶段仅检测玩家是否处于世界内，不触发 PlayerAnimationModPlayer 的懒初始化。
-            if (TryGetActiveLocalPlayer() is not null)
+            // 枚举阶段仅检测玩家与手持 Actor 是否活跃，不触发 PlayerAnimationModPlayer 的懒初始化。
+            if (TryGetActiveLocalPlayer() is Player localPlayer)
             {
                 destination.Add(PlayerRigEntry);
                 destination.Add(PlayerAnimEntry);
+                destination.Add(PlayerInputEntry);
+                if (TryGetActiveLocalTimelineItemActor(localPlayer, out TimelineDrivenActor? itemActor))
+                    destination.Add(GetOrCreateItemInputEntry(itemActor.GetOrCreateTimelineInput()));
             }
 
             lock (SyncLock)
@@ -272,6 +300,36 @@ namespace Apotheosis.DebugTool.LiveLink
                         return true;
                     }
                     return false;
+                case PostProcessInputId:
+                    PostProcessModule module = RenderManager.PostProcess;
+                    PostProcessTimelineInput postProcessInput;
+                    lock (SyncLock)
+                    {
+                        if (_cachedPostProcessInput is null || !ReferenceEquals(_cachedPostProcessInput.Module, module))
+                            _cachedPostProcessInput = new PostProcessTimelineInput(module);
+                        postProcessInput = _cachedPostProcessInput;
+                    }
+                    resolution = new LiveLinkTargetResolution(PostProcessInputEntry, postProcessInput);
+                    return true;
+                case PlayerInputId:
+                    if (TryGetActiveLocalPlayer() is Player activePlayer)
+                    {
+                        PlayerHandle handle = activePlayer.GetHandle();
+                        if (handle.HasValue)
+                        {
+                            resolution = new LiveLinkTargetResolution(PlayerInputEntry, new PlayerTimelineInput(handle));
+                            return true;
+                        }
+                    }
+                    return false;
+                case ItemInputId:
+                    if (TryGetActiveLocalPlayer() is Player localPlayer && TryGetActiveLocalTimelineItemActor(localPlayer, out TimelineDrivenActor? itemActor))
+                    {
+                        ItemTimelineInput itemInput = itemActor.GetOrCreateTimelineInput();
+                        resolution = new LiveLinkTargetResolution(GetOrCreateItemInputEntry(itemInput), itemInput);
+                        return true;
+                    }
+                    return false;
             }
 
             lock (SyncLock)
@@ -307,6 +365,26 @@ namespace Apotheosis.DebugTool.LiveLink
             return animTargetId is not null;
         }
 
+        /// <summary>尝试将内置叶目标标识映射到其所属的时间轴输入根目标标识。</summary>
+        public static bool TryGetTimelineInputTargetId(string targetId, [NotNullWhen(true)] out string? inputTargetId)
+        {
+            inputTargetId = targetId switch
+            {
+                PostProcessBloomId => PostProcessInputId,
+                PostProcessDistortionId => PostProcessInputId,
+                PostProcessColorAdjustmentsId => PostProcessInputId,
+                PostProcessSplitToningId => PostProcessInputId,
+                PostProcessBloomAnimId => PostProcessInputId,
+                PostProcessDistortionAnimId => PostProcessInputId,
+                PostProcessColorAdjustmentsAnimId => PostProcessInputId,
+                PostProcessSplitToningAnimId => PostProcessInputId,
+                PlayerRigId => PlayerInputId,
+                PlayerAnimId => PlayerInputId,
+                _ => null,
+            };
+            return inputTargetId is not null;
+        }
+
         /// <summary>在兼容无头测试的前提下判断当前是否处于已加载游戏世界中。</summary>
         public static bool IsInWorld() => TryGetActiveLocalPlayer() is not null;
 
@@ -322,7 +400,22 @@ namespace Apotheosis.DebugTool.LiveLink
         private static LiveLinkTargetEntry CreateBuiltInEntry<TTarget>(string id, string displayName, string kind) where TTarget : class
         {
             string typeName = typeof(TTarget).FullName ?? typeof(TTarget).Name;
-            return new LiveLinkTargetEntry(id, displayName, typeName, kind, static (compiler, slotId) => compiler.BindSlot<TTarget>(slotId));
+            return new LiveLinkTargetEntry(id, displayName, typeName, kind);
+        }
+
+        private static LiveLinkTargetEntry GetOrCreateItemInputEntry(ItemTimelineInput itemInput)
+        {
+            Type inputType = itemInput.GetType();
+            lock (SyncLock)
+            {
+                if (!ItemInputEntryCache.TryGetValue(inputType, out LiveLinkTargetEntry? entry))
+                {
+                    string typeName = inputType.FullName ?? inputType.Name;
+                    entry = new LiveLinkTargetEntry(ItemInputId, "时间轴输入 / Item", typeName, KindTimelineInput);
+                    ItemInputEntryCache.Add(inputType, entry);
+                }
+                return entry;
+            }
         }
 
         private static Player? TryGetActiveLocalPlayer()
@@ -382,6 +475,24 @@ namespace Apotheosis.DebugTool.LiveLink
             catch
             {
                 host = null;
+                return false;
+            }
+        }
+
+        private static bool TryGetActiveLocalTimelineItemActor(Player player, [NotNullWhen(true)] out TimelineDrivenActor? actor)
+        {
+            actor = null;
+            try
+            {
+                if (!player.TryGetModPlayer(out HeldItemActorModPlayer heldPlayer))
+                    return false;
+                return heldPlayer.ActiveActorHandle.IsValid
+                    && ActorSystem.TryGetActor(heldPlayer.ActiveActorHandle, out actor)
+                    && actor.IsEnabled;
+            }
+            catch
+            {
+                actor = null;
                 return false;
             }
         }
