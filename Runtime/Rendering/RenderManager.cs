@@ -60,7 +60,7 @@ namespace Apotheosis.Runtime.Rendering
         /// <summary>后处理管线模块（选择性金字塔 Bloom、全屏 FP16 扭曲、Color Adjustments 与 Split Toning）。</summary>
         public static PostProcessModule PostProcess { get; } = new();
 
-        /// <summary>玩家 5 夹层虚拟目标与哨兵分段重放模块。</summary>
+        /// <summary>玩家 6 夹层虚拟目标与哨兵分段重放模块。</summary>
         public static PlayerLayerRenderModule PlayerLayers { get; } = new();
 
         /// <summary>世界光照纹理采集与绑定模块。</summary>

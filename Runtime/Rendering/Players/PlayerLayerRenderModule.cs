@@ -15,7 +15,7 @@ using Terraria.GameContent;
 
 namespace Apotheosis.Runtime.Rendering.Players
 {
-    /// <summary>玩家 5 夹层虚拟主屏目标与 0-IL-Hook 哨兵分段重放管理模块。</summary>
+    /// <summary>玩家 6 夹层虚拟主屏目标与 0-IL-Hook 哨兵分段重放管理模块。</summary>
     public sealed class PlayerLayerRenderModule
     {
         private const int MaxPlayerSlots = 256;

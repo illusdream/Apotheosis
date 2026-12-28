@@ -9,6 +9,7 @@ using Apotheosis.Runtime.Animation;
 using Apotheosis.Runtime.Animation.Curves;
 using Apotheosis.Runtime.Animation.Serialization;
 using Apotheosis.Runtime.Animation.Skeleton;
+using Apotheosis.Runtime.Animation.Skeleton.Adapters;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Transform;
@@ -358,14 +359,9 @@ public sealed class AssetService
 
     private static SkeletonData CreateVanillaPlayerSkeleton(string name)
     {
-        SkeletonAsset asset = new SkeletonAsset.Builder(string.IsNullOrWhiteSpace(name) ? "VanillaPlayer" : name)
-            .AddBone("Root", null, 0f, Transform3D.Identity).AddBone("Body", "Root", 0f, Transform3D.Identity)
-            .AddBone2D("Head", "Body", 12f, new Vector2(0f, -12f)).AddBone2D("FrontArm", "Body", 12f, new Vector2(-2f, -4f))
-            .AddBone2D("BackArm", "Body", 12f, new Vector2(2f, -4f)).AddBone2D("Legs", "Root", 12f, new Vector2(0f, 10f))
-            .AddSocket2D("FrontHand", "FrontArm", new Vector2(12f, 0f)).AddSocket2D("BackHand", "BackArm", new Vector2(12f, 0f))
-            .AddSocket2D("HeadTop", "Head", new Vector2(0f, -14f)).AddSocket2D("Back", "Body", new Vector2(-6f, 0f))
-            .Build();
-        return SkeletonData.FromAsset(asset);
+        SkeletonData data = SkeletonData.FromAsset(VanillaPlayerRig.Asset);
+        data.Name = string.IsNullOrWhiteSpace(name) ? "VanillaPlayer" : name;
+        return data;
     }
 
     private static AnimationClip CreateVanillaPlayerAnim(string name)

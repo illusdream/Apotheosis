@@ -84,6 +84,7 @@ namespace Apotheosis.Runtime.Animation.Hosting
             _runtime.Step(dt);
             _rig.Pose.UpdateWorldTransforms();
             _rig.ApplyToPlayer(Player, _runtime.Mixer);
+            _rig.SyncHandSocketTransforms(Player);
         }
 
         /// <inheritdoc/>

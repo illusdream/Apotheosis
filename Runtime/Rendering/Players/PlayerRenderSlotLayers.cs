@@ -35,7 +35,7 @@ namespace Apotheosis.Runtime.Rendering.Players
         }
     }
 
-    /// <summary>锚定于全部玩家图层之后的哨兵层。</summary>
+    /// <summary>锚定于全部玩家图层背后的哨兵层。</summary>
     public sealed class BehindPlayerSlotLayer : PlayerRenderSlotLayerBase
     {
         public override PlayerRenderSlot Slot => PlayerRenderSlot.BehindPlayer;
@@ -43,7 +43,7 @@ namespace Apotheosis.Runtime.Rendering.Players
         public override Position GetDefaultPosition() => PlayerDrawLayers.BeforeFirstVanillaLayer;
     }
 
-    /// <summary>锚定于后臂之前、背饰气球之后的哨兵层。</summary>
+    /// <summary>锚定于翅膀/背饰/气球之上、后臂与玩家本体背后的哨兵层。</summary>
     public sealed class BehindBackArmSlotLayer : PlayerRenderSlotLayerBase
     {
         public override PlayerRenderSlot Slot => PlayerRenderSlot.BehindBackArm;
@@ -51,7 +51,15 @@ namespace Apotheosis.Runtime.Rendering.Players
         public override Position GetDefaultPosition() => new Between(PlayerDrawLayers.BalloonAcc, PlayerDrawLayers.Skin);
     }
 
-    /// <summary>锚定于身体与日耀盾之后、前臂之前的哨兵层。</summary>
+    /// <summary>锚定于复合后臂与皮肤之上、裤子与躯干衣物背后的哨兵层。</summary>
+    public sealed class OverBackArmSlotLayer : PlayerRenderSlotLayerBase
+    {
+        public override PlayerRenderSlot Slot => PlayerRenderSlot.OverBackArm;
+
+        public override Position GetDefaultPosition() => new Between(PlayerDrawLayers.Skin, PlayerDrawLayers.Leggings);
+    }
+
+    /// <summary>锚定于身体与日耀盾之上、前臂背后的哨兵层。</summary>
     public sealed class BehindFrontArmSlotLayer : PlayerRenderSlotLayerBase
     {
         public override PlayerRenderSlot Slot => PlayerRenderSlot.BehindFrontArm;
@@ -59,7 +67,7 @@ namespace Apotheosis.Runtime.Rendering.Players
         public override Position GetDefaultPosition() => new Between(PlayerDrawLayers.SolarShield, PlayerDrawLayers.ArmOverItem);
     }
 
-    /// <summary>锚定于前臂与爪套之后、手持弹幕之前的哨兵层。</summary>
+    /// <summary>锚定于前臂与爪套之上、手持弹幕背后的哨兵层。</summary>
     public sealed class OverFrontArmSlotLayer : PlayerRenderSlotLayerBase
     {
         public override PlayerRenderSlot Slot => PlayerRenderSlot.OverFrontArm;

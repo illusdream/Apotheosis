@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Binding;
 using Apotheosis.Runtime.Foundation.Serialization;
 using Apotheosis.Runtime.Foundation.Transform;
@@ -259,7 +260,8 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
         {
             ArgumentNullException.ThrowIfNull(player);
 
-            Vector2 center = player.Center;
+            // 使用 MountedCenter 对齐原版骑乘高度偏移，确保所有玩家骨架挂点不因坐骑产生垂直错位。
+            Vector2 center = player.MountedCenter;
             Pose.RootTransform = new Transform3D(
                 new Vector3(center.X, center.Y + player.gfxOffY, 0f),
                 Quaternion.Identity,
@@ -285,6 +287,7 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
 
             SyncFromPlayer(player);
             Pose.UpdateWorldTransforms();
+            SyncHandSocketTransforms(player);
         }
 
         /// <summary>标记玩家根空间同步状态失效，迫使下次 <see cref="EnsureSyncedFromPlayer"/> 重新对齐玩家坐标。</summary>
@@ -503,22 +506,16 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
         /// <summary>在全部绘制层结束后、整身旋转前对全部缓存图元执行整身二维挤压拉伸。</summary>
         public void ApplyDrawScale(ref PlayerDrawSet drawInfo)
         {
-            if ((ActiveParts & VanillaPlayerParts.RootScale) == 0 || drawInfo.drawPlayer is null || drawInfo.DrawDataCache is null || drawInfo.headOnlyRender || drawInfo.shadow != 0f)
+            if (drawInfo.drawPlayer is null || drawInfo.DrawDataCache is null || drawInfo.headOnlyRender || drawInfo.shadow != 0f)
                 return;
 
-            float sx = ActiveRootScale.X;
-            float sy = ActiveRootScale.Y;
-            if (!float.IsFinite(sx) || !float.IsFinite(sy) || (MathF.Abs(sx - 1f) <= VisualEpsilon && MathF.Abs(sy - 1f) <= VisualEpsilon))
+            if (!TryGetActiveRootScale(out float sx, out float sy))
                 return;
 
             // 与 PlayerDrawLayers.DrawPlayer_ScaleDrawData 保持一致：以 drawInfo.Position 为玩家包围盒视觉左上角。
-            float pivotX = float.IsFinite(ScalePivot.X) ? ScalePivot.X : 0.5f;
-            float pivotY = float.IsFinite(ScalePivot.Y) ? ScalePivot.Y : 1f;
-            if (drawInfo.drawPlayer.gravDir < 0f)
-                pivotY = 1f - pivotY;
-
+            Vector2 normalizedPivot = ResolveNormalizedScalePivot(drawInfo.drawPlayer);
             Vector2 size = drawInfo.drawPlayer.Size;
-            Vector2 screenPivot = drawInfo.Position + new Vector2(size.X * pivotX, size.Y * pivotY) - Main.screenPosition;
+            Vector2 screenPivot = drawInfo.Position + new Vector2(size.X * normalizedPivot.X, size.Y * normalizedPivot.Y) - Main.screenPosition;
 
             bool uniform = MathF.Abs(sx - sy) <= VisualEpsilon;
             float areaScale = sx * sy;
@@ -530,30 +527,7 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
                 DrawData data = cache[i];
                 Vector2 offset = data.position - screenPivot;
                 data.position = screenPivot + new Vector2(offset.X * sx, offset.Y * sy);
-
-                if (uniform || MathF.Abs(data.rotation) <= VisualEpsilon)
-                {
-                    data.scale = new Vector2(data.scale.X * sx, data.scale.Y * sy);
-                }
-                else
-                {
-                    // 非均匀缩放下同步旋转主轴方向并按面积守恒计算副轴缩放，使纸片转身时斜向部件也能被真正压平。
-                    (float sin, float cos) = MathF.SinCos(data.rotation);
-                    float scaledCos = cos * sx;
-                    float scaledSin = sin * sy;
-                    float localSx = MathF.Sqrt(scaledCos * scaledCos + scaledSin * scaledSin);
-                    if (localSx > MathEpsilon)
-                    {
-                        data.rotation = MathF.Atan2(scaledSin, scaledCos);
-                        float localSy = areaScale / localSx;
-                        data.scale = new Vector2(data.scale.X * localSx, data.scale.Y * localSy);
-                    }
-                    else
-                    {
-                        data.scale = Vector2.Zero;
-                    }
-                }
-
+                ApplyAxisScaleToRotationAndScale(ref data.rotation, ref data.scale, sx, sy, uniform, areaScale);
                 cache[i] = data;
             }
         }
@@ -576,24 +550,46 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             Pose.UpdateWorldTransforms();
         }
 
-        /// <summary>获取前手挂点世界坐标，复合前臂启用时优先返回对齐原版倒转与整身旋转的手部坐标。</summary>
+        /// <summary>获取前手挂点世界坐标；复合前臂未启用时按原版 <c>Full</c>/<c>0f</c> 自然垂手近似，已计入行走步频、倒转、整身缩放与整身旋转。</summary>
         public Vector2 GetFrontHandWorld(Player player)
         {
             ArgumentNullException.ThrowIfNull(player);
-            if (player.compositeFrontArm.enabled)
-                return ResolveCompositeHandWorld(player, player.compositeFrontArm, isFront: true);
-
-            return GetSocketWorld2D(FrontHandSocketIndex);
+            return ResolveHandWorld(player, player.compositeFrontArm, isFront: true);
         }
 
-        /// <summary>获取后手挂点世界坐标，复合后臂启用时优先返回对齐原版倒转与整身旋转的手部坐标。</summary>
+        /// <summary>获取后手挂点世界坐标；复合后臂未启用时按原版 <c>Full</c>/<c>0f</c> 自然垂手近似，已计入行走步频、倒转、整身缩放与整身旋转。</summary>
         public Vector2 GetBackHandWorld(Player player)
         {
             ArgumentNullException.ThrowIfNull(player);
-            if (player.compositeBackArm.enabled)
-                return ResolveCompositeHandWorld(player, player.compositeBackArm, isFront: false);
+            return ResolveHandWorld(player, player.compositeBackArm, isFront: false);
+        }
 
-            return GetSocketWorld2D(BackHandSocketIndex);
+        /// <summary>将已懒创建的前/后手挂点变换节点同步为原版复合臂世界姿态；未启用复合臂时按原版 <c>Full</c>/<c>0f</c> 自然垂手近似。</summary>
+        public void SyncHandSocketTransforms(Player player)
+        {
+            ArgumentNullException.ThrowIfNull(player);
+
+            bool syncFront = Pose.HasSocketTransform(FrontHandSocketIndex);
+            bool syncBack = Pose.HasSocketTransform(BackHandSocketIndex);
+            if (!syncFront && !syncBack)
+                return;
+
+            float dir = player.direction < 0 ? -1f : 1f;
+            float grav = player.gravDir < 0f ? -1f : 1f;
+            // 原版复合臂 0 弧度沿垂直下垂（倒重力为向上），而骨架/物品 +X 为朝前基准；
+            // S(dir, grav) * Rz(φ0) 在整身缩放与 fullRotation 前精确满足 φ0 = armRot + bodyRot + (dir * grav) * π/2。
+            float baseRotationBeforeFull = SanitizeFinite(player.bodyRotation, 0f) + (dir * grav) * MathHelper.PiOver2;
+            float fullRot = SanitizeFinite(player.fullRotation, 0f);
+            bool hasRootScale = TryGetActiveRootScale(out float sx, out float sy);
+            bool uniformScale = !hasRootScale || MathF.Abs(sx - sy) <= VisualEpsilon;
+            float areaScale = sx * sy;
+            Vector2 baseScale = new(dir, grav);
+
+            if (syncFront)
+                SyncSingleHandSocket(player, FrontHandSocketIndex, player.compositeFrontArm, isFront: true, baseRotationBeforeFull, fullRot, baseScale, hasRootScale, sx, sy, uniformScale, areaScale);
+
+            if (syncBack)
+                SyncSingleHandSocket(player, BackHandSocketIndex, player.compositeBackArm, isFront: false, baseRotationBeforeFull, fullRot, baseScale, hasRootScale, sx, sy, uniformScale, areaScale);
         }
 
         /// <summary>获取指定骨架挂点的二维世界坐标。</summary>
@@ -603,27 +599,60 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             return new Vector2(pos.X, pos.Y);
         }
 
-        private static Vector2 ResolveCompositeHandWorld(Player player, Player.CompositeArmData arm, bool isFront)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SyncSingleHandSocket(Player player, int socketIndex, Player.CompositeArmData arm, bool isFront,
+            float baseRotationBeforeFull, float fullRot, Vector2 baseScale, bool hasRootScale, float sx, float sy, bool uniformScale, float areaScale)
         {
-            // 原版 GetFrontHandPosition/GetBackHandPosition 始终按正重力计算偏移，且未计入 bodyRotation、bodyPosition、gfxOffY 与 fullRotation。
-            float armRotation = arm.rotation + player.bodyRotation;
+            Player.CompositeArmStretchAmount stretch = arm.enabled ? arm.stretch : Player.CompositeArmStretchAmount.Full;
+            float compositeRotation = arm.enabled ? SanitizeFinite(arm.rotation, 0f) : 0f;
+            Vector2 worldPosition = ResolveCompositeHandWorld(player, isFront, stretch, compositeRotation);
+            float rotationBeforeFull = compositeRotation + baseRotationBeforeFull;
+            Vector2 worldScale = baseScale;
+            if (hasRootScale)
+                ApplyAxisScaleToRotationAndScale(ref rotationBeforeFull, ref worldScale, sx, sy, uniformScale, areaScale);
+
+            Pose.SetSocketWorldTransform(socketIndex, worldPosition, rotationBeforeFull + fullRot, worldScale);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private Vector2 ResolveHandWorld(Player player, Player.CompositeArmData arm, bool isFront)
+        {
+            Player.CompositeArmStretchAmount stretch = arm.enabled ? arm.stretch : Player.CompositeArmStretchAmount.Full;
+            float compositeRotation = arm.enabled ? SanitizeFinite(arm.rotation, 0f) : 0f;
+            return ResolveCompositeHandWorld(player, isFront, stretch, compositeRotation);
+        }
+
+        private Vector2 ResolveCompositeHandWorld(Player player, bool isFront, Player.CompositeArmStretchAmount stretch, float compositeRotation)
+        {
+            // 原版 GetFrontHandPosition/GetBackHandPosition 始终按正重力计算偏移，且未计入 bodyRotation、躯干动画位移、行走帧步频、gfxOffY、整身缩放与 fullRotation。
+            float armRotation = compositeRotation + SanitizeFinite(player.bodyRotation, 0f);
             Vector2 world;
             if (player.gravDir < 0f)
             {
                 Vector2 mountedCenter = player.MountedCenter;
-                Vector2 raw = isFront ? player.GetFrontHandPosition(arm.stretch, -armRotation) : player.GetBackHandPosition(arm.stretch, -armRotation);
+                Vector2 raw = isFront ? player.GetFrontHandPosition(stretch, -armRotation) : player.GetBackHandPosition(stretch, -armRotation);
                 world = new Vector2(raw.X, mountedCenter.Y - (raw.Y - mountedCenter.Y));
             }
             else
             {
-                world = isFront ? player.GetFrontHandPosition(arm.stretch, armRotation) : player.GetBackHandPosition(arm.stretch, armRotation);
+                world = isFront ? player.GetFrontHandPosition(stretch, armRotation) : player.GetBackHandPosition(stretch, armRotation);
             }
 
-            // 倒重力绕 MountedCenter.Y 镜像已内含原版 +6f 基准，须先剥离基准再叠加实际躯干位移。
-            float bodyOffsetY = player.bodyPosition.Y - GetGravityBaseOffsetY(player);
-            world = new Vector2(world.X + player.bodyPosition.X, world.Y + bodyOffsetY + player.gfxOffY);
+            // 直接读取已缓存的纯动画躯干位移，避免更新期读到绘制期残留的 player.bodyPosition.Y 导致重力切换首帧 ±6px 跳变。
+            Vector2 bodyOffset = (ActiveParts & VanillaPlayerParts.Body) != 0 ? _appliedBodyPosition : Vector2.Zero;
+            Vector2 stepOffset = GetHeadgearStepOffset(player);
+            world = new Vector2(world.X + bodyOffset.X + stepOffset.X, world.Y + bodyOffset.Y + stepOffset.Y + player.gfxOffY);
 
-            // 与 PlayerDrawLayers.DrawPlayer_TransformDrawData 一致，绕视觉 fullRotationOrigin 应用整身旋转。
+            // 与 ApplyDrawScale + DrawPlayer_TransformDrawData 一致：先绕 ScalePivot 应用整身缩放，再绕 fullRotationOrigin 应用整身旋转。
+            if (TryGetActiveRootScale(out float sx, out float sy))
+            {
+                Vector2 normalizedPivot = ResolveNormalizedScalePivot(player);
+                Vector2 size = player.Size;
+                Vector2 worldPivot = new(player.position.X + size.X * normalizedPivot.X, player.position.Y + size.Y * normalizedPivot.Y + player.gfxOffY);
+                Vector2 scaleOffset = world - worldPivot;
+                world = new Vector2(worldPivot.X + scaleOffset.X * sx, worldPivot.Y + scaleOffset.Y * sy);
+            }
+
             float fullRot = player.fullRotation;
             if (float.IsFinite(fullRot) && MathF.Abs(fullRot) > VisualEpsilon)
             {
@@ -634,6 +663,78 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
             }
 
             return world;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryGetActiveRootScale(out float sx, out float sy)
+        {
+            if ((ActiveParts & VanillaPlayerParts.RootScale) != 0)
+            {
+                sx = ActiveRootScale.X;
+                sy = ActiveRootScale.Y;
+                if (float.IsFinite(sx) && float.IsFinite(sy) && (MathF.Abs(sx - 1f) > VisualEpsilon || MathF.Abs(sy - 1f) > VisualEpsilon))
+                    return true;
+            }
+
+            sx = 1f;
+            sy = 1f;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private Vector2 ResolveNormalizedScalePivot(Player player)
+        {
+            float pivotX = float.IsFinite(ScalePivot.X) ? ScalePivot.X : 0.5f;
+            float pivotY = float.IsFinite(ScalePivot.Y) ? ScalePivot.Y : 1f;
+            if (player.gravDir < 0f)
+                pivotY = 1f - pivotY;
+            return new Vector2(pivotX, pivotY);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ApplyAxisScaleToRotationAndScale(ref float rotation, ref Vector2 scale, float sx, float sy, bool uniform, float areaScale)
+        {
+            if (uniform || MathF.Abs(rotation) <= VisualEpsilon)
+            {
+                scale = new Vector2(scale.X * sx, scale.Y * sy);
+                return;
+            }
+
+            // 非均匀缩放下同步旋转主轴方向并按面积守恒计算副轴缩放，使纸片转身时斜向部件也能被真正压平。
+            (float sin, float cos) = MathF.SinCos(rotation);
+            float scaledCos = cos * sx;
+            float scaledSin = sin * sy;
+            float localSx = MathF.Sqrt(scaledCos * scaledCos + scaledSin * scaledSin);
+            if (localSx > MathEpsilon)
+            {
+                rotation = MathF.Atan2(scaledSin, scaledCos);
+                float localSy = areaScale / localSx;
+                scale = new Vector2(scale.X * localSx, scale.Y * localSy);
+            }
+            else
+            {
+                scale = Vector2.Zero;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector2 GetHeadgearStepOffset(Player player)
+        {
+            // 对齐 DrawPlayer_12_SkinComposite_BackArmShirt / DrawPlayer_28_ArmOverItemComposite：
+            // OffsetsPlayerHeadgear[frame] 在静止帧为 (0,2)、行走抬步帧 7..9/14..16 为 (0,0)，减 (0,2) 后按 gravDir 符号叠加 2px 步频。
+            Vector2[]? offsets = Main.OffsetsPlayerHeadgear;
+            int frameHeight = player.bodyFrame.Height;
+            if (offsets is null || frameHeight <= 0)
+                return Vector2.Zero;
+
+            int frameIndex = player.bodyFrame.Y / frameHeight;
+            if ((uint)frameIndex >= (uint)offsets.Length)
+                return Vector2.Zero;
+
+            Vector2 offset = offsets[frameIndex];
+            offset.Y -= 2f;
+            float gravSign = player.gravDir < 0f ? -1f : 1f;
+            return new Vector2(offset.X * gravSign, offset.Y * gravSign);
         }
 
         private float ComputeCompositeArmRotation(int boneIndex, float dir)
@@ -752,11 +853,11 @@ namespace Apotheosis.Runtime.Animation.Skeleton.Adapters
                 .AddBone(BoneRoot, null, 0f, Transform3D.Identity)
                 .AddBone(BoneBody, BoneRoot, 0f, Transform3D.Identity)
                 .AddBone2D(BoneHead, BoneBody, 12f, new Vector2(0f, -12f))
-                .AddBone2D(BoneFrontArm, BoneBody, 12f, new Vector2(-2f, -4f))
-                .AddBone2D(BoneBackArm, BoneBody, 12f, new Vector2(2f, -4f))
+                .AddBone2D(BoneFrontArm, BoneBody, 10f, new Vector2(-4f, -2f))
+                .AddBone2D(BoneBackArm, BoneBody, 10f, new Vector2(6f, -2f))
                 .AddBone2D(BoneLegs, BoneRoot, 12f, new Vector2(0f, 10f))
-                .AddSocket2D(SocketFrontHand, BoneFrontArm, new Vector2(12f, 0f))
-                .AddSocket2D(SocketBackHand, BoneBackArm, new Vector2(12f, 0f))
+                .AddSocket2D(SocketFrontHand, BoneFrontArm, new Vector2(10f, 0f))
+                .AddSocket2D(SocketBackHand, BoneBackArm, new Vector2(10f, 0f))
                 .AddSocket2D(SocketHeadTop, BoneHead, new Vector2(0f, -14f))
                 .AddSocket2D(SocketBack, BoneBody, new Vector2(-6f, 0f))
                 .Build();

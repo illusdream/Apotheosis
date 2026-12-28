@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Foundation.Transform.Pooling;
 using Microsoft.Xna.Framework;
@@ -122,6 +123,27 @@ namespace Apotheosis.Runtime.Animation.Skeleton
                 return TransformHandle.Invalid;
 
             return GetOrCreateSocketTransform(socketIndex);
+        }
+
+        /// <summary>检查指定索引的挂点变换节点是否已懒创建且仍有效。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool HasSocketTransform(int socketIndex)
+            => _socketNodes is not null && (uint)socketIndex < (uint)_socketNodes.Length && _socketNodes[socketIndex].TryGetNode(out _);
+
+        /// <summary>仅覆写已懒创建的独立挂点 <see cref="TransformNode"/> 世界 2D 变换（不修改骨骼世界矩阵 <c>_world[]</c>，下次 <see cref="UpdateWorldTransforms()"/> 会按骨架矩阵刷新）。</summary>
+        public void SetSocketWorldTransform(int socketIndex, Vector2 worldPosition, float worldRotation, Vector2 worldScale)
+        {
+            if (_socketNodes is null || (uint)socketIndex >= (uint)_socketNodes.Length)
+                return;
+
+            TransformHandle handle = _socketNodes[socketIndex];
+            if (handle == TransformHandle.Invalid)
+                return;
+
+            if (handle.TryGetNode(out TransformNode? node))
+                node.LocalTransform = Transform3D.From2D(worldPosition, worldRotation, worldScale);
+            else
+                _socketNodes[socketIndex] = TransformHandle.Invalid;
         }
 
         /// <summary>清理并归还所有已创建的挂点变换节点到对象池。</summary>

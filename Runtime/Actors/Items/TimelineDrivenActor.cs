@@ -173,6 +173,7 @@ namespace Apotheosis.Runtime.Actors.Items
                     {
                         rig.Pose.UpdateWorldTransforms();
                         rig.ApplyToPlayer(Player, playerAnim.Mixer);
+                        rig.SyncHandSocketTransforms(Player);
                     }
                 }
 
@@ -209,6 +210,7 @@ namespace Apotheosis.Runtime.Actors.Items
                 return 0;
             }
 
+            rig.SyncHandSocketTransforms(player);
             int token = unchecked(++_nextAttachSocketToken);
             if (token == 0)
                 token = ++_nextAttachSocketToken;
@@ -308,7 +310,7 @@ namespace Apotheosis.Runtime.Actors.Items
 
             if (rig is not null)
             {
-                Vector2 handWorld = rig.GetFrontHandWorld(player);
+                Vector2 handWorld = ResolveFallbackSocketWorld(player, rig);
                 Vector2 rootScale = rig.ActiveRootScale;
                 node.WorldPosition2D = handWorld;
                 node.LocalScale2D = new Vector2(dirSign * rootScale.X, gravSign * rootScale.Y);
@@ -359,6 +361,21 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <summary>可选覆写原版发射方向向量（返回 <c>null</c> 使用原版朝向鼠标方向）。</summary>
         protected virtual Vector2? GetShootDirection() => null;
 
+        private Vector2 ResolveFallbackSocketWorld(Player player, VanillaPlayerRig rig)
+        {
+            string? activeSocket = _attachSocketOverrideToken != 0 ? _attachSocketOverrideName : AttachPlayerSocketName;
+            if (string.Equals(activeSocket, VanillaPlayerRig.SocketBackHand, StringComparison.Ordinal))
+                return rig.GetBackHandWorld(player);
+
+            if (string.IsNullOrEmpty(activeSocket) || string.Equals(activeSocket, VanillaPlayerRig.SocketFrontHand, StringComparison.Ordinal))
+                return rig.GetFrontHandWorld(player);
+
+            if (rig.Pose.Asset.TryGetSocketIndex(activeSocket, out int socketIndex))
+                return rig.GetSocketWorld2D(socketIndex);
+
+            return rig.GetFrontHandWorld(player);
+        }
+
         private void AttachToActivePlayerSocket()
         {
             if (Transform is null || !Transform.TryGetNode(out ActorTransformNode? node))
@@ -398,6 +415,7 @@ namespace Apotheosis.Runtime.Actors.Items
             TransformHandle socketHandle = rig.Pose.GetOrCreateSocketTransform(socketName);
             if (socketHandle.TryGetNode(out TransformNode? socketNode))
             {
+                rig.SyncHandSocketTransforms(player);
                 node.SetParent(socketNode, worldPositionStays: false);
                 node.LocalTransform = Transform3D.Identity;
                 return;
