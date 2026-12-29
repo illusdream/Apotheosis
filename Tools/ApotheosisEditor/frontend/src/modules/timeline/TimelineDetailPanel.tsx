@@ -16,6 +16,7 @@ import { formatFrameWithSec, frameToSec, secToFrame, secToSignedFrame } from '..
 import { AnimKeyframeDetailView } from '../animation/AnimKeyframeDetailView';
 import { evaluateTrack, trackColor, upsertTrackKeyframe } from '../animation/animationEval';
 import { ContentRefField } from './ContentRefField';
+import { Direction2DField } from './Direction2DField';
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import {
   addItemToTrack, deleteInlineAnimTrack, deleteSelectedItem, mutateInlineAnimDoc, mutateInput, mutatePolymorphicNodeIfMatched,
@@ -347,6 +348,21 @@ function SchemaFieldControl({
     );
   }
 
+  if (vt === 'dir2') {
+    const vec: [number, number] = Array.isArray(value)
+      && typeof value[0] === 'number' && Number.isFinite(value[0])
+      && typeof value[1] === 'number' && Number.isFinite(value[1])
+      ? [value[0], value[1]]
+      : [1, 0];
+    return wrapNullable(
+      <Direction2DField
+        key={fieldKey}
+        value={vec}
+        onChange={(next) => onChange(next)}
+      />,
+    );
+  }
+
   if (vt === 'vec2' || vt === 'vec3' || vt === 'vec4') {
     const len = vt === 'vec2' ? 2 : vt === 'vec3' ? 3 : 4;
     const arr = Array.from({ length: len }, (_, i) => (Array.isArray(value) && typeof value[i] === 'number' ? value[i] : 0));
@@ -625,6 +641,7 @@ function PolymorphicNodeDetail<T extends TimelineEventNodeData | TimelineWindowN
                   || field.valueType === 'json'
                   || field.valueType === 'soundRef'
                   || field.valueType === 'projectileRef'
+                  || field.valueType === 'dir2'
                   || Boolean(field.summary);
                 return (
                   <Row

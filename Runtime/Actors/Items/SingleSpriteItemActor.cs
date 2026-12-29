@@ -66,6 +66,15 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <inheritdoc/>
         protected override ItemTimelineInput CreateTimelineInput() => new SingleSpriteItemTimelineInput(this);
 
+        /// <inheritdoc/>
+        public override TransformNode? ResolveSocketOrRootTransform(string? socketName)
+        {
+            if (!string.IsNullOrWhiteSpace(socketName) && ItemPose is not null
+                && ItemPose.GetOrCreateSocketTransform(socketName).TryGetNode(out TransformNode? socketNode))
+                return socketNode;
+            return base.ResolveSocketOrRootTransform(socketName);
+        }
+
         /// <summary>临时覆写精灵绑定的物品骨架挂点名，返回用于精准撤销的非零令牌；目标挂点无效时返回 <c>0</c> 且不修改原覆写状态。</summary>
         public int SetSpriteSocketOverride(string socketName)
         {

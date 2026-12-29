@@ -48,6 +48,11 @@ namespace Apotheosis.Runtime.Utils
                 if (!CombinedHooks.CanShoot(player, item))
                     return false;
 
+                // 提前校验显式覆写弹种上下界，防止无效传参白扣弹药。
+                if (projTypeOverride.HasValue && (projTypeOverride.Value <= ProjectileID.None || projTypeOverride.Value >= ProjectileLoader.ProjectileCount))
+                    return false;
+
+                int defaultProjType;
                 int projToShoot;
                 float shootSpeed;
                 int damage;
@@ -60,10 +65,12 @@ namespace Apotheosis.Runtime.Utils
                     if (!player.PickAmmo(item, out int ammoProjToShoot, out shootSpeed, out damage, out knockBack, out usedAmmoItemId))
                         return false;
 
+                    defaultProjType = ammoProjToShoot;
                     projToShoot = projTypeOverride ?? ammoProjToShoot;
                 }
                 else
                 {
+                    defaultProjType = item.shoot;
                     projToShoot = projTypeOverride ?? item.shoot;
                     shootSpeed = item.shootSpeed;
                     damage = player.GetWeaponDamage(item);
@@ -71,7 +78,7 @@ namespace Apotheosis.Runtime.Utils
                     usedAmmoItemId = ItemID.None;
                 }
 
-                if (projToShoot <= ProjectileID.None)
+                if (projToShoot <= ProjectileID.None || projToShoot >= ProjectileLoader.ProjectileCount)
                     return false;
 
                 // 对齐原版 ItemCheck_Shoot 的近战/投掷弹速加成（置于自定义 speedScale 之前）。
@@ -103,7 +110,11 @@ namespace Apotheosis.Runtime.Utils
                 CombinedHooks.ModifyShootStats(player, item, ref position, ref velocity, ref projToShoot, ref damage, ref knockBack);
 
                 if (CombinedHooks.Shoot(player, item, source, position, velocity, projToShoot, damage, knockBack))
-                    Projectile.NewProjectile(source, position, velocity, projToShoot, damage, knockBack, player.whoAmI);
+                {
+                    // 显式替换为不同于原本武器或弹药默认弹种的类型时禁止掉落回收，避免异种替换刷物品。
+                    NewProjectileModifier? modifier = projTypeOverride.HasValue && projTypeOverride.Value != defaultProjType ? static p => p.noDropItem = true : null;
+                    Projectile.NewProjectile(source, position, velocity, projToShoot, damage, knockBack, player.whoAmI, modifer: modifier);
+                }
 
                 return true;
             }

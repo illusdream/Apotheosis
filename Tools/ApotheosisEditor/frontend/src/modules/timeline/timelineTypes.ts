@@ -163,6 +163,7 @@ export function collectAnimNodes(tree: readonly AssetTreeNode[]): { path: string
 export function defaultValueForType(vt: KnownValueType): unknown {
   if (vt === 'bool') return false;
   if (vt === 'vec2') return [0, 0];
+  if (vt === 'dir2') return [1, 0];
   if (vt === 'vec3') return [0, 0, 0];
   if (vt === 'vec4') return [0, 0, 0, 0];
   if (vt === 'quat') return [0, 0, 0, 1];
@@ -313,6 +314,7 @@ export function defaultValueForField(field: TimelineFieldSchema): unknown {
   if (field.defaultValue !== undefined) return cloneJsonValue(field.defaultValue);
   if (field.nullable) return null;
   if (field.valueType === 'enum') return field.enumValues?.[0] ?? '';
+  if (field.valueType === 'dir2') return [1, 0];
   if (field.valueType === 'soundRef' || field.valueType === 'projectileRef') return '';
   if (field.valueType === 'byte' || field.valueType === 'short' || field.valueType === 'ushort') return 0;
   if (field.valueType === 'json') return undefined;
@@ -324,6 +326,7 @@ export function restoreNonNullDefaultForField(field: TimelineFieldSchema): unkno
     return cloneJsonValue(field.defaultValue);
   }
   if (field.valueType === 'enum') return field.enumValues?.[0] ?? '';
+  if (field.valueType === 'dir2') return [1, 0];
   if (field.valueType === 'soundRef' || field.valueType === 'projectileRef') return '';
   if (field.valueType === 'byte' || field.valueType === 'short' || field.valueType === 'ushort') return 0;
   if (field.valueType === 'json') return {};

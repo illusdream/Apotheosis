@@ -469,6 +469,8 @@ public sealed class TimelineSchemaService
                     continue;
 
                 MapFieldType(memberType, isRefNullable, out string valueType, out bool isNullable, out List<string>? enumValues, out Type underlying);
+                if (valueType == "vec2" && member.GetCustomAttribute<Direction2DAttribute>(inherit: true) is not null)
+                    valueType = "dir2";
                 ResolveDefaultValue(defaultInstance, member, valueType, isNullable, underlying, out bool hasDefault, out JsonElement? defaultValue);
                 string? summary = LookupMemberSummary(xmlDocs, member);
 
@@ -673,7 +675,7 @@ public sealed class TimelineSchemaService
             case "string" when raw is string s:
                 result = JsonSerializer.SerializeToElement(s);
                 return true;
-            case "vec2" when raw is Vector2 v2 && float.IsFinite(v2.X) && float.IsFinite(v2.Y):
+            case "vec2" or "dir2" when raw is Vector2 v2 && float.IsFinite(v2.X) && float.IsFinite(v2.Y):
                 result = JsonSerializer.SerializeToElement(new[] { NormalizeZero(v2.X), NormalizeZero(v2.Y) });
                 return true;
             case "vec3" when raw is Vector3 v3 && float.IsFinite(v3.X) && float.IsFinite(v3.Y) && float.IsFinite(v3.Z):

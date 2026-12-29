@@ -351,15 +351,19 @@ namespace Apotheosis.Runtime.Actors.Items
         }
 
         /// <summary>通过原版完整发射管线触发一次武器发射。</summary>
-        public virtual bool TriggerVanillaShoot(float damageScale = 1f, float knockBackScale = 1f, float speedScale = 1f, float spreadRadians = 0f)
+        public virtual bool TriggerVanillaShoot(float damageScale = 1f, float knockBackScale = 1f, float speedScale = 1f, float spreadRadians = 0f, int? projTypeOverride = null)
             => ItemUtils.TriggerVanillaShoot(Player, Item, GetShootOrigin(), GetShootDirection(),
-                damageScale: damageScale, knockBackScale: knockBackScale, speedScale: speedScale, spreadRadians: spreadRadians);
+                projTypeOverride: projTypeOverride, damageScale: damageScale, knockBackScale: knockBackScale, speedScale: speedScale, spreadRadians: spreadRadians);
 
         /// <summary>可选覆写原版发射起点世界坐标（返回 <c>null</c> 使用原版默认起点）。</summary>
-        protected virtual Vector2? GetShootOrigin() => null;
+        public virtual Vector2? GetShootOrigin() => null;
 
         /// <summary>可选覆写原版发射方向向量（返回 <c>null</c> 使用原版朝向鼠标方向）。</summary>
-        protected virtual Vector2? GetShootDirection() => null;
+        public virtual Vector2? GetShootDirection() => null;
+
+        /// <summary>按挂点名解析对应变换节点；未指定或不存在时回退至物品根变换节点。</summary>
+        public virtual TransformNode? ResolveSocketOrRootTransform(string? socketName)
+            => Transform is { NodeHandle: var handle } && handle.TryGetNode(out TransformNode? node) ? node : null;
 
         private Vector2 ResolveFallbackSocketWorld(Player player, VanillaPlayerRig rig)
         {

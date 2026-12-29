@@ -75,7 +75,7 @@ export interface TimelineInputSchema {
 
 export type TimelineFieldValueType =
   | 'bool' | 'byte' | 'short' | 'ushort' | 'int' | 'float' | 'double' | 'string'
-  | 'vec2' | 'vec3' | 'vec4' | 'color' | 'enum'
+  | 'vec2' | 'dir2' | 'vec3' | 'vec4' | 'color' | 'enum'
   | 'soundRef' | 'projectileRef' | 'json' | (string & {});
 
 export interface ContentRefOption {
