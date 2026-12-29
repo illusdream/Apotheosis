@@ -148,6 +148,46 @@ namespace Apotheosis.Runtime.Utils
             return new Quaternion(rotationVector * s, MathF.Cos(half));
         }
 
+        /// <summary>提取非剪切变换矩阵的归一化局部各轴方向（消除缩放幅度，保留旋转与负缩放镜像手性）。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ExtractNormalizedAxes(in Matrix matrix, out Vector3 right, out Vector3 up, out Vector3 forward)
+        {
+            // FNA 行向量矩阵前三行分别对应局部 X/Y/Z 轴在世界空间的方向；分别归一化以消除缩放幅度并保留负缩放镜像手性
+            right = new Vector3(matrix.M11, matrix.M12, matrix.M13);
+            up = new Vector3(matrix.M21, matrix.M22, matrix.M23);
+            forward = new Vector3(matrix.M31, matrix.M32, matrix.M33);
+
+            float lenX = right.LengthSquared();
+            right = float.IsFinite(lenX) && lenX > 1e-12f ? right / MathF.Sqrt(lenX) : Vector3.UnitX;
+            float lenY = up.LengthSquared();
+            up = float.IsFinite(lenY) && lenY > 1e-12f ? up / MathF.Sqrt(lenY) : Vector3.UnitY;
+            float lenZ = forward.LengthSquared();
+            forward = float.IsFinite(lenZ) && lenZ > 1e-12f ? forward / MathF.Sqrt(lenZ) : Vector3.UnitZ;
+        }
+
+        /// <summary>将局部 3D 方向向量变换到世界空间（保留旋转与负缩放镜像手性，剥离缩放幅度）。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector3 TransformLocalDirection(Vector3 localDirection, in Matrix worldMatrix)
+        {
+            ExtractNormalizedAxes(in worldMatrix, out Vector3 right, out Vector3 up, out Vector3 forward);
+            return right * localDirection.X + up * localDirection.Y + forward * localDirection.Z;
+        }
+
+        /// <summary>基于矩阵 XY 平面投影轴向将局部 2D 方向向量变换到世界空间（保留旋转与负缩放镜像手性，剥离缩放幅度）。</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector2 TransformLocalDirection2D(Vector2 localDirection, in Matrix worldMatrix)
+        {
+            Vector2 axisX = new(worldMatrix.M11, worldMatrix.M12);
+            Vector2 axisY = new(worldMatrix.M21, worldMatrix.M22);
+
+            float lenX = axisX.LengthSquared();
+            axisX = float.IsFinite(lenX) && lenX > 1e-12f ? axisX / MathF.Sqrt(lenX) : Vector2.UnitX;
+            float lenY = axisY.LengthSquared();
+            axisY = float.IsFinite(lenY) && lenY > 1e-12f ? axisY / MathF.Sqrt(lenY) : Vector2.UnitY;
+
+            return axisX * localDirection.X + axisY * localDirection.Y;
+        }
+
         /// <summary>按指定缓动曲线计算归一化进度 <paramref name="t"/>（0..1）对应的插值系数。</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float EvaluateEase(EaseType ease, float t)

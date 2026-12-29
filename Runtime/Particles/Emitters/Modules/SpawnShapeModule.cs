@@ -1,10 +1,10 @@
 #nullable enable
 
 using System;
-using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Particles.Params;
+using Apotheosis.Runtime.Utils;
 using Friflo.Engine.ECS;
 using Microsoft.Xna.Framework;
 
@@ -59,7 +59,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             Vector3 basisY = Vector3.UnitY;
             Vector3 basisZ = Vector3.UnitZ;
             if (rotateVelocity)
-                ExtractNormalizedAxes(in originWorld, out basisX, out basisY, out basisZ);
+                MathUtils.ExtractNormalizedAxes(in originWorld, out basisX, out basisY, out basisZ);
 
             bool prefer3DDir = Prefer3DDirection || batch.Has<ParticlePose3D>();
             EmitterShape shape = Shape;
@@ -84,22 +84,6 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
                 spatials[i] = new ParticleSpatial(localPos, vel);
             }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void ExtractNormalizedAxes(in Matrix m, out Vector3 right, out Vector3 up, out Vector3 forward)
-        {
-            // FNA 行向量矩阵前三行分别对应局部 X/Y/Z 轴在世界空间的方向；分别归一化以消除宿主缩放并保留负缩放镜像手性
-            right = new Vector3(m.M11, m.M12, m.M13);
-            up = new Vector3(m.M21, m.M22, m.M23);
-            forward = new Vector3(m.M31, m.M32, m.M33);
-
-            float lenX = right.LengthSquared();
-            right = float.IsFinite(lenX) && lenX > 1e-12f ? right / MathF.Sqrt(lenX) : Vector3.UnitX;
-            float lenY = up.LengthSquared();
-            up = float.IsFinite(lenY) && lenY > 1e-12f ? up / MathF.Sqrt(lenY) : Vector3.UnitY;
-            float lenZ = forward.LengthSquared();
-            forward = float.IsFinite(lenZ) && lenZ > 1e-12f ? forward / MathF.Sqrt(lenZ) : Vector3.UnitZ;
         }
     }
 }
