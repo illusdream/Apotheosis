@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { assetsApi } from '../../api/rpcClient';
 import { canonicalDocKey, useEditorStore, type DocumentLookupState, type SharedDocumentEntry } from '../../store/editorStore';
-import type { AssetTreeNode, TimelineData, TimelineEditorSchema, TimelineInputData, TimelineTrackData } from '../../types/assets';
+import type { AnimationClipData, AssetTreeNode, TimelineData, TimelineEditorSchema, TimelineInputData, TimelineTrackData } from '../../types/assets';
 import type { LiveLinkTargetInfo, SetPreviewTimeParams } from '../../types/livelink';
+import { frameToSec, quantizeAnimationClipTimes, quantizeTimelineTimes, secToFrame } from '../../utils/frameTime';
 import { useTimelineStore } from './timelineStore';
 import {
   collectAnimNodes, findInputSchema, isLiveTargetCompatibleWithInput, normalizeAssetPath, normalizeClrTypeName, normalizeWrapMode, toCanonicalAssetPath,
@@ -133,6 +134,91 @@ function collectClipRefsFromTracks(tracks: readonly TimelineTrackData[] | undefi
   }
 }
 
+function computeAnimEffectiveDuration(doc: Partial<AnimationClipData> | null | undefined): number {
+  if (!doc) return 0;
+  if (typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration > 0) {
+    return frameToSec(Math.max(1, secToFrame(doc.duration)));
+  }
+  let maxFrame = 0;
+  for (const tr of doc.tracks ?? []) {
+    for (const k of tr.curve?.keys ?? []) {
+      const f = secToFrame(k.t);
+      if (f > maxFrame) maxFrame = f;
+    }
+  }
+  return maxFrame > 0 ? frameToSec(maxFrame) : 0;
+}
+
+async function resolveOfflineAnimDurations(
+  doc: TimelineData,
+  tree: readonly AssetTreeNode[],
+  cache: Map<string, Record<string, unknown>>,
+  opts?: { isCancelled?: () => boolean; getCacheEpoch?: () => number },
+): Promise<void> {
+  const isCancelled = opts?.isCancelled ?? (() => false);
+  const getCacheEpoch = opts?.getCacheEpoch ?? (() => 0);
+  const refs = new Set<string>();
+  collectClipRefsFromTracks(doc.tracks, refs);
+  for (const input of doc.inputs ?? []) collectClipRefsFromTracks(input.tracks, refs);
+  if (refs.size === 0 || isCancelled()) return;
+
+  const animNodes = collectAnimNodes(tree);
+  const setAnimDuration = useTimelineStore.getState().setAnimDuration;
+
+  for (const ref of refs) {
+    if (isCancelled()) return;
+    const canonical = toCanonicalAssetPath(ref);
+    if (!canonical) continue;
+    const rel = normalizeAssetPath(ref);
+    const refKey = canonicalDocKey(ref);
+    const matched = matchAnimNode(animNodes, refKey);
+    const targetCanonical = matched ? matched.path : canonical;
+    const targetKey = canonicalDocKey(targetCanonical);
+    const readPath = matched ? matched.rawPath : rel;
+    const cacheKey = targetCanonical.toLowerCase();
+
+    const memHit = findInMemoryDoc(useEditorStore.getState(), refKey, targetKey);
+    if (memHit && memHit.entry.document !== null) {
+      cache.delete(cacheKey);
+      const effDur = computeAnimEffectiveDuration(memHit.entry.document as Partial<AnimationClipData>);
+      if (effDur > 0) {
+        setAnimDuration(canonical, effDur);
+        if (targetCanonical !== canonical) setAnimDuration(targetCanonical, effDur);
+      }
+      continue;
+    }
+
+    let parsed = cache.get(cacheKey);
+    if (!parsed) {
+      const startEpoch = getCacheEpoch();
+      try {
+        parsed = await assetsApi.readFile<Record<string, unknown>>(readPath);
+      } catch {
+        continue;
+      }
+      if (isCancelled()) return;
+      const postAwaitMem = findInMemoryDoc(useEditorStore.getState(), refKey, targetKey);
+      if (postAwaitMem && postAwaitMem.entry.document !== null) {
+        cache.delete(cacheKey);
+        const effDur = computeAnimEffectiveDuration(postAwaitMem.entry.document as Partial<AnimationClipData>);
+        if (effDur > 0) {
+          setAnimDuration(canonical, effDur);
+          if (targetCanonical !== canonical) setAnimDuration(targetCanonical, effDur);
+        }
+        continue;
+      }
+      if (getCacheEpoch() === startEpoch) {
+        cache.set(cacheKey, parsed);
+      }
+    }
+    const effDur = computeAnimEffectiveDuration(parsed as Partial<AnimationClipData>);
+    if (effDur > 0) {
+      setAnimDuration(canonical, effDur);
+      if (targetCanonical !== canonical) setAnimDuration(targetCanonical, effDur);
+    }
+  }
+}
+
 async function collectInlineAnimClips(
   doc: TimelineData,
   tree: readonly AssetTreeNode[],
@@ -169,12 +255,13 @@ async function collectInlineAnimClips(
     const memHit = findInMemoryDoc(useEditorStore.getState(), refKey, targetKey);
     if (memHit && memHit.entry.document !== null) {
       cache.delete(cacheKey);
-      clips[targetCanonical] = JSON.stringify(memHit.entry.document);
+      const qAnim = quantizeAnimationClipTimes(memHit.entry.document as AnimationClipData);
+      clips[targetCanonical] = JSON.stringify(qAnim);
       resolvedPaths.set(canonicalLower, targetCanonical);
-      const memDuration = (memHit.entry.document as { duration?: unknown }).duration;
-      if (typeof memDuration === 'number' && memDuration > 0) {
-        setAnimDuration(canonical, memDuration);
-        if (targetCanonical !== canonical) setAnimDuration(targetCanonical, memDuration);
+      const effDur = computeAnimEffectiveDuration(qAnim);
+      if (effDur > 0) {
+        setAnimDuration(canonical, effDur);
+        if (targetCanonical !== canonical) setAnimDuration(targetCanonical, effDur);
       }
       continue;
     }
@@ -191,12 +278,13 @@ async function collectInlineAnimClips(
       const postAwaitMem = findInMemoryDoc(useEditorStore.getState(), refKey, targetKey);
       if (postAwaitMem && postAwaitMem.entry.document !== null) {
         cache.delete(cacheKey);
-        clips[targetCanonical] = JSON.stringify(postAwaitMem.entry.document);
+        const qAnim = quantizeAnimationClipTimes(postAwaitMem.entry.document as AnimationClipData);
+        clips[targetCanonical] = JSON.stringify(qAnim);
         resolvedPaths.set(canonicalLower, targetCanonical);
-        const memDuration = (postAwaitMem.entry.document as { duration?: unknown }).duration;
-        if (typeof memDuration === 'number' && memDuration > 0) {
-          setAnimDuration(canonical, memDuration);
-          if (targetCanonical !== canonical) setAnimDuration(targetCanonical, memDuration);
+        const effDur = computeAnimEffectiveDuration(qAnim);
+        if (effDur > 0) {
+          setAnimDuration(canonical, effDur);
+          if (targetCanonical !== canonical) setAnimDuration(targetCanonical, effDur);
         }
         continue;
       }
@@ -204,11 +292,13 @@ async function collectInlineAnimClips(
         cache.set(cacheKey, parsed);
       }
     }
-    clips[targetCanonical] = parsed;
+    const qDiskAnim = quantizeAnimationClipTimes(parsed as unknown as AnimationClipData);
+    clips[targetCanonical] = qDiskAnim as unknown as Record<string, unknown>;
     resolvedPaths.set(canonicalLower, targetCanonical);
-    if (typeof parsed.duration === 'number' && parsed.duration > 0) {
-      setAnimDuration(canonical, parsed.duration);
-      if (targetCanonical !== canonical) setAnimDuration(targetCanonical, parsed.duration);
+    const diskEffDur = computeAnimEffectiveDuration(qDiskAnim);
+    if (diskEffDur > 0) {
+      setAnimDuration(canonical, diskEffDur);
+      if (targetCanonical !== canonical) setAnimDuration(targetCanonical, diskEffDur);
     }
   }
   return { clips, resolvedPaths };
@@ -232,12 +322,13 @@ function sanitizeTrackForPreview(
 }
 
 function buildSanitizedTimeline(doc: TimelineData, resolvedPaths?: ReadonlyMap<string, string>): Record<string, unknown> {
+  const qDoc = quantizeTimelineTimes(doc);
   return {
-    name: doc.name ?? '',
-    duration: typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration >= 0 ? doc.duration : 0,
-    wrap: normalizeWrapMode(doc.wrap),
-    tracks: (doc.tracks ?? []).map((tr) => sanitizeTrackForPreview(tr, true, resolvedPaths)),
-    inputs: (doc.inputs ?? []).map((input) => ({
+    name: qDoc.name ?? '',
+    duration: typeof qDoc.duration === 'number' && Number.isFinite(qDoc.duration) && qDoc.duration >= 0 ? qDoc.duration : 0,
+    wrap: normalizeWrapMode(qDoc.wrap),
+    tracks: (qDoc.tracks ?? []).map((tr) => sanitizeTrackForPreview(tr, true, resolvedPaths)),
+    inputs: (qDoc.inputs ?? []).map((input) => ({
       id: input.id,
       type: input.type,
       tracks: (input.tracks ?? []).map((tr) => sanitizeTrackForPreview(tr, false, resolvedPaths)),
@@ -324,7 +415,12 @@ export function useTimelineLiveLink(): void {
 
   const sendPreviewTime = (params: SetPreviewTimeParams) => {
     requestSeqRef.current += 1;
-    void useEditorStore.getState().pushPreviewTime(params);
+    const normalized: SetPreviewTimeParams = {
+      ...params,
+      time: frameToSec(secToFrame(params.time)),
+      ...(params.fromTime !== undefined && params.fromTime !== null ? { fromTime: frameToSec(secToFrame(params.fromTime)) } : {}),
+    };
+    void useEditorStore.getState().pushPreviewTime(normalized);
   };
 
   const pushFullPreview = (snapshot: { time: number; playing: boolean; speed: number; fireEvents: boolean; fromTime: number | null }) => {
@@ -348,11 +444,13 @@ export function useTimelineLiveLink(): void {
       });
       if (!mountedRef.current || !activeRef.current || seq !== requestSeqRef.current) return;
       const isStepPush = snapshot.fireEvents && snapshot.fromTime !== null;
+      const quantizedTime = frameToSec(secToFrame(snapshot.time));
+      const quantizedFromTime = snapshot.fromTime !== null ? frameToSec(secToFrame(snapshot.fromTime)) : null;
       const res = await useEditorStore.getState().pushTimelinePreview({
         timeline: buildSanitizedTimeline(latestDoc, resolvedPaths),
         slots,
         clips: Object.keys(clips).length > 0 ? clips : undefined,
-        time: isStepPush ? snapshot.fromTime! : snapshot.time,
+        time: isStepPush ? quantizedFromTime! : quantizedTime,
         playing: isStepPush ? false : snapshot.playing,
         speed: snapshot.speed,
       });
@@ -362,11 +460,11 @@ export function useTimelineLiveLink(): void {
       if (seq !== requestSeqRef.current) return;
       if (res !== null && isStepPush) {
         void useEditorStore.getState().pushPreviewTime({
-          time: snapshot.time,
+          time: quantizedTime,
           playing: false,
           speed: snapshot.speed,
           fireEvents: true,
-          fromTime: snapshot.fromTime!,
+          fromTime: quantizedFromTime!,
         });
       }
     })();
@@ -380,11 +478,11 @@ export function useTimelineLiveLink(): void {
     setAssetTreeRev((v) => v + 1);
   }, [assetTree]);
 
-  // Resolve referenced .anim durations even when Live Link is off so auto-duration clips draw accurately
+  // Resolve referenced .anim durations even when Live Link is off without full quantization or JSON serialization.
   useEffect(() => {
     if (!doc || !rpcConnected || active) return;
     let cancelled = false;
-    void collectInlineAnimClips(doc, assetTree, cacheRef.current, {
+    void resolveOfflineAnimDurations(doc, assetTree, cacheRef.current, {
       isCancelled: () => cancelled,
       getCacheEpoch: () => cacheEpochRef.current,
     });

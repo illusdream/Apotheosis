@@ -3,6 +3,7 @@ import {
   ActionIcon, Alert, Badge, Button, Code, ColorInput, Divider, Group, NumberInput, ScrollArea, Select, Stack, Switch, Text, Textarea, TextInput, Tooltip,
 } from '@mantine/core';
 import { AlertCircle, AlertTriangle, ChevronDown, ChevronUp, ExternalLink, Globe, KeyRound, Plus, RotateCcw, Save, Sliders, Trash2, X } from 'lucide-react';
+import { FrameNumberInput } from '../../components/FrameNumberInput';
 import { canonicalDocKey, registerBeforeSaveFlusher, useEditorStore, type SharedDocumentEntry } from '../../store/editorStore';
 import {
   type AnimationClipData, type BlendEnvelopeData, type ClipBlendMode, type EaseType,
@@ -11,8 +12,9 @@ import {
   type TimelineInputData, type TimelinePolymorphicNodeSchema,
   type TimelineWindowNodeData, type TransitionMode,
 } from '../../types/assets';
+import { formatFrameWithSec, frameToSec, secToFrame, secToSignedFrame } from '../../utils/frameTime';
 import { AnimKeyframeDetailView } from '../animation/AnimKeyframeDetailView';
-import { evaluateTrack, roundTime as animRoundTime, trackColor, upsertTrackKeyframe } from '../animation/animationEval';
+import { evaluateTrack, trackColor, upsertTrackKeyframe } from '../animation/animationEval';
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import {
   addItemToTrack, deleteInlineAnimTrack, deleteSelectedItem, mutateInlineAnimDoc, mutateInput, mutatePolymorphicNodeIfMatched,
@@ -422,9 +424,9 @@ function EnvelopeEditor({ envelope, onChange }: { envelope: BlendEnvelopeData; o
     <div className="tl-detail-sec">
       <div className="tl-detail-hdr"><span>淡入 / 淡出包络 (BlendEnvelope)</span></div>
       <div className="prop-grid">
-        <Row label="easeIn"><NumField value={envelope.easeIn} min={0} onChange={(easeIn) => onChange({ ...envelope, easeIn })} /></Row>
+        <Row label="easeIn"><FrameNumberInput valueSec={envelope.easeIn} minFrames={0} onChangeSec={(easeIn) => onChange({ ...envelope, easeIn })} /></Row>
         <Row label="easeInType"><Sel value={envelope.easeInType} options={EASE_TYPES} onChange={(easeInType) => onChange({ ...envelope, easeInType })} /></Row>
-        <Row label="easeOut"><NumField value={envelope.easeOut} min={0} onChange={(easeOut) => onChange({ ...envelope, easeOut })} /></Row>
+        <Row label="easeOut"><FrameNumberInput valueSec={envelope.easeOut} minFrames={0} onChangeSec={(easeOut) => onChange({ ...envelope, easeOut })} /></Row>
         <Row label="easeOutType"><Sel value={envelope.easeOutType} options={EASE_TYPES} onChange={(easeOutType) => onChange({ ...envelope, easeOutType })} /></Row>
       </div>
     </div>
@@ -541,10 +543,10 @@ function PolymorphicNodeDetail<T extends TimelineEventNodeData | TimelineWindowN
           <div className="prop-grid">
             {kind === 'event' ? (
               <Row label="t">
-                <NumField
-                  value={(node as TimelineEventNodeData).t ?? 0}
-                  min={0}
-                  onChange={(t) => {
+                <FrameNumberInput
+                  valueSec={(node as TimelineEventNodeData).t ?? 0}
+                  minFrames={0}
+                  onChangeSec={(t) => {
                     const next: Record<string, unknown> = { ...node, [TIMELINE_POLYMORPHIC_TYPE_KEY]: currentTypeId, t };
                     delete next.type;
                     onUpdate(next as T);
@@ -554,24 +556,35 @@ function PolymorphicNodeDetail<T extends TimelineEventNodeData | TimelineWindowN
             ) : (
               <>
                 <Row label="start">
-                  <NumField
-                    value={(node as TimelineWindowNodeData).start ?? 0}
-                    min={0}
-                    onChange={(start) => {
-                      const prevEnd = (node as TimelineWindowNodeData).end ?? start;
-                      const next: Record<string, unknown> = { ...node, [TIMELINE_POLYMORPHIC_TYPE_KEY]: currentTypeId, start, end: Math.max(start, prevEnd) };
+                  <FrameNumberInput
+                    valueSec={(node as TimelineWindowNodeData).start ?? 0}
+                    minFrames={0}
+                    onChangeSec={(start) => {
+                      const startF = secToFrame(start);
+                      const prevEndF = secToFrame((node as TimelineWindowNodeData).end ?? start);
+                      const next: Record<string, unknown> = {
+                        ...node,
+                        [TIMELINE_POLYMORPHIC_TYPE_KEY]: currentTypeId,
+                        start: frameToSec(startF),
+                        end: frameToSec(Math.max(startF, prevEndF)),
+                      };
                       delete next.type;
                       onUpdate(next as T);
                     }}
                   />
                 </Row>
                 <Row label="end">
-                  <NumField
-                    value={(node as TimelineWindowNodeData).end ?? 0}
-                    min={(node as TimelineWindowNodeData).start ?? 0}
-                    onChange={(end) => {
-                      const prevStart = (node as TimelineWindowNodeData).start ?? 0;
-                      const next: Record<string, unknown> = { ...node, [TIMELINE_POLYMORPHIC_TYPE_KEY]: currentTypeId, end: Math.max(prevStart, end) };
+                  <FrameNumberInput
+                    valueSec={(node as TimelineWindowNodeData).end ?? 0}
+                    minFrames={secToFrame((node as TimelineWindowNodeData).start ?? 0)}
+                    onChangeSec={(end) => {
+                      const prevStartF = secToFrame((node as TimelineWindowNodeData).start ?? 0);
+                      const endF = Math.max(prevStartF, secToFrame(end));
+                      const next: Record<string, unknown> = {
+                        ...node,
+                        [TIMELINE_POLYMORPHIC_TYPE_KEY]: currentTypeId,
+                        end: frameToSec(endF),
+                      };
                       delete next.type;
                       onUpdate(next as T);
                     }}
@@ -864,7 +877,7 @@ function InlineAnimContextBar({
             </Badge>
           ) : (
             <Badge size="xs" variant="light" color="teal" ff="monospace">
-              {`speed ${speed}x${Math.abs(clipIn) > 1e-4 ? ` · clipIn ${clipIn}s` : ''} · 数值按 .anim 自身时间轴`}
+              {`speed ${speed}x${Math.abs(clipIn) > 1e-4 ? ` · clipIn ${formatFrameWithSec(secToSignedFrame(clipIn))}` : ''} · 数值按 .anim 自身时间轴`}
             </Badge>
           )}
         </Group>
@@ -941,7 +954,14 @@ export function TimelineDetailPanel() {
               </div>
               <div className="prop-grid">
                 <Row label="name"><TextInput value={doc.name ?? ''} onChange={(e) => updateTimelineDoc((p) => ({ ...p, name: e.currentTarget.value }))} /></Row>
-                <Row label="duration" title="0 表示由轨道内容自动计算总时长"><NumField value={doc.duration ?? 0} min={0} onChange={(duration) => updateTimelineDoc((p) => ({ ...p, duration }))} /></Row>
+                <Row label="duration" title="0f 表示由轨道内容自动计算总时长">
+                  <FrameNumberInput
+                    valueSec={doc.duration ?? 0}
+                    minFrames={0}
+                    secHintLabel={(doc.duration ?? 0) <= 0 ? 'auto' : undefined}
+                    onChangeSec={(duration) => updateTimelineDoc((p) => ({ ...p, duration }))}
+                  />
+                </Row>
                 <Row label="wrapMode"><Sel value={normalizeWrapMode(doc.wrap)} options={SAFE_WRAP_MODES} onChange={(wrap: SafeWrapMode) => updateTimelineDoc((p) => ({ ...p, wrap }))} /></Row>
               </div>
             </div>
@@ -1115,8 +1135,8 @@ export function TimelineDetailPanel() {
                   <>
                     <Row label="layer"><NumField value={track.layer ?? 1} step={1} allowDecimal={false} decimalScale={0} onChange={(layer) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, layer: Math.round(layer) }))} /></Row>
                     <Row label="blend"><Sel value={track.blend ?? 'Override'} options={BLEND_MODES} onChange={(blend: ClipBlendMode) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, blend }))} /></Row>
-                    <Row label="fadeIn"><NumField value={track.fadeIn ?? 0} min={0} onChange={(fadeIn) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, fadeIn }))} /></Row>
-                    <Row label="fadeOut"><NumField value={track.fadeOut ?? 0} min={0} onChange={(fadeOut) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, fadeOut }))} /></Row>
+                    <Row label="fadeIn"><FrameNumberInput valueSec={track.fadeIn ?? 0} minFrames={0} onChangeSec={(fadeIn) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, fadeIn }))} /></Row>
+                    <Row label="fadeOut"><FrameNumberInput valueSec={track.fadeOut ?? 0} minFrames={0} onChangeSec={(fadeOut) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, fadeOut }))} /></Row>
                     <Row label="ease"><Sel value={track.ease ?? 'Linear'} options={EASE_TYPES} onChange={(ease: EaseType) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, ease }))} /></Row>
                     <Row label="transition"><Sel value={track.transition ?? 'CrossFade'} options={TRANSITION_MODES} onChange={(transition: TransitionMode) => mutateTrack<TimelineAnimationTrackData>(scope, selection.trackIdx, (tr) => ({ ...tr, transition }))} /></Row>
                     <Row label="mask">
@@ -1231,9 +1251,16 @@ export function TimelineDetailPanel() {
                     )}
                   </Stack>
                 </Row>
-                <Row label="start"><NumField value={clip.start ?? 0} min={0} onChange={(start) => patchAnimClip({ start })} /></Row>
-                <Row label="duration (0=auto)" title="0 表示自动采用 .anim 时长"><NumField value={clip.duration ?? 0} min={0} onChange={(duration) => patchAnimClip({ duration })} /></Row>
-                <Row label="clipIn"><NumField value={clip.clipIn ?? 0} onChange={(clipIn) => patchAnimClip({ clipIn })} /></Row>
+                <Row label="start"><FrameNumberInput valueSec={clip.start ?? 0} minFrames={0} onChangeSec={(start) => patchAnimClip({ start })} /></Row>
+                <Row label="duration (0=auto)" title="0f 表示自动采用 .anim 时长">
+                  <FrameNumberInput
+                    valueSec={clip.duration ?? 0}
+                    minFrames={0}
+                    secHintLabel={(clip.duration ?? 0) <= 0 ? 'auto' : undefined}
+                    onChangeSec={(duration) => patchAnimClip({ duration })}
+                  />
+                </Row>
+                <Row label="clipIn"><FrameNumberInput valueSec={clip.clipIn ?? 0} allowNegative onChangeSec={(clipIn) => patchAnimClip({ clipIn })} /></Row>
                 <Row label="speed"><NumField value={clip.speed ?? 1} onChange={(speed) => patchAnimClip({ speed })} /></Row>
                 <Row label="weight"><NumField value={clip.weight ?? 1} min={0} onChange={(weight) => patchAnimClip({ weight })} /></Row>
                 <Row label="blend"><Sel value={clip.blend ?? 'Override'} options={BLEND_MODES} onChange={(blend) => patchAnimClip({ blend })} /></Row>
@@ -1245,8 +1272,8 @@ export function TimelineDetailPanel() {
               <div className="tl-detail-hdr"><span>所属动画轨参数 (Layer / Fade)</span></div>
               <div className="prop-grid">
                 <Row label="layer"><NumField value={track.layer ?? 1} step={1} allowDecimal={false} decimalScale={0} onChange={(layer) => mutateTrack<TimelineAnimationTrackData>(selection.inputIdx, selection.trackIdx, (tr) => ({ ...tr, layer: Math.round(layer) }))} /></Row>
-                <Row label="fadeIn"><NumField value={track.fadeIn ?? 0} min={0} onChange={(fadeIn) => mutateTrack<TimelineAnimationTrackData>(selection.inputIdx, selection.trackIdx, (tr) => ({ ...tr, fadeIn }))} /></Row>
-                <Row label="fadeOut"><NumField value={track.fadeOut ?? 0} min={0} onChange={(fadeOut) => mutateTrack<TimelineAnimationTrackData>(selection.inputIdx, selection.trackIdx, (tr) => ({ ...tr, fadeOut }))} /></Row>
+                <Row label="fadeIn"><FrameNumberInput valueSec={track.fadeIn ?? 0} minFrames={0} onChangeSec={(fadeIn) => mutateTrack<TimelineAnimationTrackData>(selection.inputIdx, selection.trackIdx, (tr) => ({ ...tr, fadeIn }))} /></Row>
+                <Row label="fadeOut"><FrameNumberInput valueSec={track.fadeOut ?? 0} minFrames={0} onChangeSec={(fadeOut) => mutateTrack<TimelineAnimationTrackData>(selection.inputIdx, selection.trackIdx, (tr) => ({ ...tr, fadeOut }))} /></Row>
                 <Row label="transition"><Sel value={track.transition ?? 'CrossFade'} options={TRANSITION_MODES} onChange={(transition) => mutateTrack<TimelineAnimationTrackData>(selection.inputIdx, selection.trackIdx, (tr) => ({ ...tr, transition }))} /></Row>
               </div>
             </div>
@@ -1319,7 +1346,11 @@ export function TimelineDetailPanel() {
       const isCurveExpanded = Boolean(expandedInlineCurves[curveKey]);
       const tx = createInlineClipTimeTransform(clip);
       const isZeroSpeed = Math.abs(tx.speedScale) <= 1e-6;
-      const animTAtPlayhead = isZeroSpeed ? animRoundTime(Math.max(0, clip.clipIn ?? 0)) : animRoundTime(Math.max(0, tx.toAnimTime(currentTime)));
+      const playheadFrame = secToFrame(currentTime);
+      const animTAtPlayhead = isZeroSpeed
+        ? frameToSec(secToFrame(clip.clipIn ?? 0))
+        : frameToSec(Math.max(0, Math.round(tx.displayFrameToAnimFrame!(playheadFrame))));
+      const animTimeLabel = formatFrameWithSec(secToFrame(animTAtPlayhead));
       const keyCount = animTrack.curve?.keys?.length ?? 0;
 
       return (
@@ -1379,7 +1410,7 @@ export function TimelineDetailPanel() {
               <Divider my={2} />
 
               <Stack gap={6}>
-                <Tooltip label={isZeroSpeed ? '当前片段 speed = 0，无法按播放头时间映射插帧' : `在 .anim 时间 ${animTAtPlayhead.toFixed(3)}s 处插入关键帧`}>
+                <Tooltip label={isZeroSpeed ? '当前片段 speed = 0，无法按播放头时间映射插帧' : `在 .anim 时间 ${animTimeLabel} 处插入关键帧`}>
                   <Button
                     variant="filled"
                     color="indigo"
@@ -1406,7 +1437,7 @@ export function TimelineDetailPanel() {
                       }
                     }}
                   >
-                    在当前时间插帧 ({animTAtPlayhead.toFixed(3)}s)
+                    在当前时间插帧 ({animTimeLabel})
                   </Button>
                 </Tooltip>
 

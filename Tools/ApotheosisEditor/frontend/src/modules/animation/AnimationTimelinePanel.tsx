@@ -1,19 +1,24 @@
 import type React from 'react';
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionIcon, Button, Divider, Group, Menu, NumberInput, Select, Switch, Text, Tooltip,
+  ActionIcon, Button, Divider, Group, Menu, Select, Switch, Text, Tooltip,
 } from '@mantine/core';
 import {
-  ChevronDown, ChevronRight, Eraser, Eye, EyeOff, Maximize2, Pause, Play, Plus, Repeat, RotateCcw,
+  ChevronDown, ChevronRight, Eraser, Eye, EyeOff, Magnet, Maximize2, Pause, Play, Plus, Repeat, RotateCcw,
   Search, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
+import { FrameNumberInput } from '../../components/FrameNumberInput';
 import { useEditorStore } from '../../store/editorStore';
 import type { AnimationClipData, AnimationTrackData, KnownValueType } from '../../types/assets';
 import { shortPropertyTypeLabel } from '../../components/PropertyPickerTree';
+import {
+  EDITOR_FPS, FRAME_SEC, FRAME_SNAP_OPTIONS, formatFrame, formatFrameWithSec, formatSecShort,
+  frameToSec, secToFrame, secToSnappedSec, snapFrame,
+} from '../../utils/frameTime';
 import { AnimationAddTrackModal, QUICK_MENU_PRESETS, type TrackAddRequest } from './AnimationAddTrackModal';
 import {
   defaultValueForType, deleteKeyframes, evaluateTrack, getNumericChannels, moveKeyframesByDelta,
-  normalizeWrap, readChannelValue, roundTime, toUiInterpMode, trackColor, upsertTrackKeyframe,
+  normalizeWrap, readChannelValue, toUiInterpMode, trackColor, upsertTrackKeyframe,
   type KeyRef,
 } from './animationEval';
 import {
@@ -27,9 +32,9 @@ const HEADER_W = 236;
 const RULER_H = 26;
 const ROW_H = 24;
 const UNDERLAY_PAD_Y = 4;
-const FPS = 60;
-const FRAME_SEC = 1 / FPS;
+const FPS = EDITOR_FPS;
 const STRETCH_ORDER: Record<string, number> = { None: 0, Quarter: 1, ThreeQuarters: 2, Full: 3 };
+const SNAP_FRAME_DATA = FRAME_SNAP_OPTIONS.map((f) => ({ value: String(f), label: `${f}f` }));
 
 const SPEEDS = [
   { value: '0.25', label: '0.25x' },
@@ -320,10 +325,10 @@ export function AnimationTimelinePanel() {
   const activeAssetPath = useEditorStore((s) => s.activeAssetPath);
   const updateDocument = useEditorStore((s) => s.updateDocument);
   const {
-    currentTime, playing, speed, workAreaEnabled, workStart, workEnd, showNormalizedCurves,
+    currentTime, playing, speed, snapEnabled, snapFrames, workAreaEnabled, workStart, workEnd, showNormalizedCurves,
     zoomPxPerSec, scrollX, expandedTracks, selectedTrackIndex, selectedKeys,
     mutedTracks, soloTrack, searchQuery, skelData,
-    setCurrentTime, stepFrame, togglePlay, resetToStart, setSpeed, setWorkArea, setShowNormalizedCurves,
+    setCurrentTime, stepFrame, togglePlay, resetToStart, setSpeed, setSnapEnabled, setSnapFrames, setWorkArea, setShowNormalizedCurves,
     setZoomPxPerSec, setScrollX, toggleExpandTrack, setSelectedTrackIndex, setSelectedKeys,
     setHoveredBoneName, toggleMuteTrack, toggleSoloTrack, setSearchQuery,
   } = useAnimationStore();
@@ -462,6 +467,26 @@ export function AnimationTimelinePanel() {
       if (e.code === 'Space' && !e.repeat) {
         e.preventDefault();
         useAnimationStore.getState().togglePlay();
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const keys = useAnimationStore.getState().selectedKeys;
+        const curDoc = useEditorStore.getState().document as AnimationClipData | null;
+        if (!keys.length || !curDoc) return;
+        e.preventDefault();
+        const deltaF = e.key === 'ArrowRight' ? 1 : -1;
+        let minF = Infinity;
+        for (const r of keys) {
+          const k = curDoc.tracks?.[r.trackIndex]?.curve?.keys?.[r.keyIndex];
+          if (k) minF = Math.min(minF, secToFrame(k.t));
+        }
+        if (deltaF < 0 && (!Number.isFinite(minF) || minF <= 0)) return;
+        let nextSel = keys;
+        useEditorStore.getState().updateDocument<AnimationClipData>((p) => {
+          const res = moveKeyframesByDelta(p, keys, deltaF);
+          nextSel = res.nextRefs;
+          return res.nextClip;
+        }, { recordUndo: true });
+        useAnimationStore.getState().setSelectedKeys(nextSel);
+        requestViewportRedraw();
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === ',' || e.key === 'ArrowLeft')) {
         e.preventDefault();
         useAnimationStore.getState().stepFrame(-1);
@@ -505,7 +530,7 @@ export function AnimationTimelinePanel() {
       }
       return '没有可添加的新轨道';
     }
-    const t0 = roundTime(useAnimationStore.getState().currentTime);
+    const t0 = frameToSec(secToFrame(useAnimationStore.getState().currentTime));
     const firstIdx = curTracks.length;
     const newTracks: AnimationTrackData[] = toAdd.map(({ property: clean, type }) => {
       const discrete = type === 'bool' || type === 'int' || type === 'string' || type === 'CompositeArmStretchAmount';
@@ -521,7 +546,7 @@ export function AnimationTimelinePanel() {
     });
     updateDocument<AnimationClipData>((prev) => ({
       ...prev,
-      duration: Math.max(prev.duration || 0, t0),
+      duration: typeof prev.duration === 'number' && prev.duration > 0 ? Math.max(prev.duration, t0) : prev.duration,
       tracks: [...(prev.tracks ?? []), ...newTracks],
     }), { recordUndo: true });
     setSelectedTrackIndex(firstIdx);
@@ -621,6 +646,11 @@ export function AnimationTimelinePanel() {
     }
   }
 
+  const getDragStepFrames = (altKey: boolean) => {
+    const st = useAnimationStore.getState();
+    return st.snapEnabled && !altKey ? st.snapFrames : 1;
+  };
+
   const startScrub = (e: React.PointerEvent, rectLeft: number) => {
     if (e.button === 2 || e.button === 1) {
       startHorizontalPan(e);
@@ -628,9 +658,9 @@ export function AnimationTimelinePanel() {
     }
     if (e.button !== 0) return;
     e.preventDefault();
-    const apply = (cx: number) => setCurrentTime(roundTime(xToTime(cx - rectLeft)), true);
-    apply(e.clientX);
-    bindDrag((ev) => apply(ev.clientX));
+    const apply = (cx: number, altKey: boolean) => setCurrentTime(secToSnappedSec(xToTime(cx - rectLeft), getDragStepFrames(altKey), 0), true);
+    apply(e.clientX, e.altKey);
+    bindDrag((ev) => apply(ev.clientX, ev.altKey));
   };
 
   const startDurationDrag = (e: React.PointerEvent) => {
@@ -638,7 +668,7 @@ export function AnimationTimelinePanel() {
     e.stopPropagation();
     e.preventDefault();
     const rectLeft = rulerHostRef.current?.getBoundingClientRect().left ?? 0;
-    const initialDur = duration;
+    const initialDur = frameToSec(Math.max(1, secToFrame(duration)));
     let latestDur = initialDur;
     document.body.style.cursor = 'ew-resize';
     document.body.style.userSelect = 'none';
@@ -647,17 +677,15 @@ export function AnimationTimelinePanel() {
     bindDrag(
       (ev) => {
         const rawT = xToTime(ev.clientX - rectLeft);
-        // Snap to current ruler minor frame step (or 1 frame when Shift is held), minimum 1/60s.
-        const snapFrames = ev.shiftKey ? 1 : (minorFrames > 0 ? minorFrames : 1);
-        const snappedF = Math.max(1, Math.round((rawT * FPS) / snapFrames) * snapFrames);
-        latestDur = roundTime(Math.max(FRAME_SEC, snappedF / FPS));
+        const stepF = getDragStepFrames(ev.altKey || ev.shiftKey);
+        latestDur = frameToSec(snapFrame(rawT * FPS, stepF, 1));
         setDraftDuration(latestDur);
       },
       () => {
         document.body.style.cursor = '';
         document.body.style.userSelect = '';
         setDraftDuration(null);
-        if (Math.abs(latestDur - initialDur) > 1e-5) {
+        if (secToFrame(latestDur) !== secToFrame(initialDur)) {
           updateDocument<AnimationClipData>((prev) => ({ ...prev, duration: latestDur }), { recordUndo: true });
           requestViewportRedraw();
         }
@@ -670,24 +698,38 @@ export function AnimationTimelinePanel() {
     e.stopPropagation();
     e.preventDefault();
     bindDrag((ev) => {
-      const t = roundTime(xToTime(ev.clientX - rectLeft));
+      const f = snapFrame(xToTime(ev.clientX - rectLeft) * FPS, getDragStepFrames(ev.altKey), 0);
       const s = useAnimationStore.getState();
-      setWorkArea(edge === 'start' ? { workStart: Math.min(t, s.workEnd - 0.02) } : { workEnd: Math.max(t, s.workStart + 0.02) });
+      setWorkArea(edge === 'start'
+        ? { workStart: frameToSec(Math.min(f, Math.max(0, secToFrame(s.workEnd) - 1))) }
+        : { workEnd: frameToSec(Math.max(f, secToFrame(s.workStart) + 1)) });
     });
   };
 
-  const startKeyDrag = (e: React.PointerEvent, dragRefs: KeyRef[]) => {
+  const startKeyDrag = (e: React.PointerEvent, dragRefs: KeyRef[], primaryRef?: KeyRef) => {
     e.stopPropagation();
     e.preventDefault();
     const startX = e.clientX;
     const baseClip = useEditorStore.getState().document as AnimationClipData;
+    const anchorRef = primaryRef ?? dragRefs[0];
+    const anchorKey = anchorRef ? baseClip.tracks?.[anchorRef.trackIndex]?.curve?.keys?.[anchorRef.keyIndex] : undefined;
+    const anchorStartFrame = anchorKey ? secToFrame(anchorKey.t) : 0;
+    let minSelFrame = Infinity;
+    for (const r of dragRefs) {
+      const k = baseClip.tracks?.[r.trackIndex]?.curve?.keys?.[r.keyIndex];
+      if (k) minSelFrame = Math.min(minSelFrame, secToFrame(k.t));
+    }
+    if (!Number.isFinite(minSelFrame)) minSelFrame = 0;
     let recorded = false;
     setDraggingKey(true);
     bindDrag(
       (ev) => {
         const dx = ev.clientX - startX;
         if (!recorded && Math.abs(dx) < 3) return;
-        const { nextClip, nextRefs } = moveKeyframesByDelta(baseClip, dragRefs, dx / zoomPxPerSec);
+        const stepF = getDragStepFrames(ev.altKey);
+        const targetFrame = snapFrame(anchorStartFrame + (dx / zoomPxPerSec) * FPS, stepF, 0);
+        const deltaFrames = Math.max(-minSelFrame, targetFrame - anchorStartFrame);
+        const { nextClip, nextRefs } = moveKeyframesByDelta(baseClip, dragRefs, deltaFrames);
         updateDocument<AnimationClipData>(() => nextClip, { recordUndo: !recorded });
         recorded = true;
         setSelectedKeys(nextRefs);
@@ -739,7 +781,7 @@ export function AnimationTimelinePanel() {
   };
 
   const insertKeyOnRow = (e: React.MouseEvent<HTMLDivElement>, tr: AnimationTrackData) => {
-    const t = roundTime(xToTime(e.clientX - e.currentTarget.getBoundingClientRect().left));
+    const t = secToSnappedSec(xToTime(e.clientX - e.currentTarget.getBoundingClientRect().left), snapEnabled ? snapFrames : 1, 0);
     updateDocument<AnimationClipData>((p) => {
       const r = upsertTrackKeyframe(p, tr.property, tr.type, t, evaluateTrack(tr, t));
       setSelectedTrackIndex(r.trackIndex);
@@ -781,24 +823,17 @@ export function AnimationTimelinePanel() {
           </Tooltip>
         </Group>
 
-        <Group gap={3} wrap="nowrap" style={{ flexShrink: 0 }}>
-          <NumberInput
-            w={54}
-            min={0}
-            step={0.01}
-            decimalScale={2}
+        <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
+          <FrameNumberInput
+            w={56}
             hideControls
-            value={Number(currentTime.toFixed(2))}
-            styles={{ input: { fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', paddingLeft: 5, paddingRight: 5 } }}
-            onChange={(val) => {
-              if (val === '' || val === '-' || val === '.') return;
-              const n = typeof val === 'number' ? val : Number(val);
-              if (Number.isFinite(n)) setCurrentTime(roundTime(n), true);
-            }}
-            aria-label="当前时间"
+            showSecHint={false}
+            valueSec={currentTime}
+            onChangeSec={(sec) => setCurrentTime(sec, true)}
+            ariaLabel="当前时间帧"
           />
           <Text size="xs" ff="monospace" c="dimmed" style={{ whiteSpace: 'nowrap', fontSize: 11 }}>
-            /{effectiveDuration.toFixed(2)}s
+            /{formatFrame(secToFrame(effectiveDuration))} ({formatSecShort(currentTime)}/{formatSecShort(effectiveDuration)})
           </Text>
         </Group>
 
@@ -831,50 +866,72 @@ export function AnimationTimelinePanel() {
         <Divider orientation="vertical" h={14} style={{ flexShrink: 0 }} />
 
         <Group gap={3} wrap="nowrap" style={{ flexShrink: 0 }}>
-          <Tooltip label="局部循环：仅循环预览指定起止时间段">
+          <Tooltip label="帧网格吸附（拖动时按住 Alt 临时切回 1f）">
+            <Button
+              variant={snapEnabled ? 'light' : 'default'}
+              color={snapEnabled ? 'indigo' : undefined}
+              px={6}
+              leftSection={<Magnet size={11} />}
+              onClick={() => setSnapEnabled(!snapEnabled)}
+            >
+              吸附
+            </Button>
+          </Tooltip>
+          <Tooltip label="吸附帧步长">
+            <Select
+              w={58}
+              disabled={!snapEnabled}
+              allowDeselect={false}
+              withCheckIcon={false}
+              rightSectionWidth={18}
+              data={SNAP_FRAME_DATA}
+              value={String(snapFrames)}
+              styles={{ input: { fontFamily: 'var(--font-mono)', paddingLeft: 6, paddingRight: 18 } }}
+              comboboxProps={{ width: 72, zIndex: 1300, shadow: 'sm' }}
+              onChange={(val) => { if (val) setSnapFrames(Number(val)); }}
+              aria-label="吸附帧步长"
+            />
+          </Tooltip>
+        </Group>
+
+        <Divider orientation="vertical" h={14} style={{ flexShrink: 0 }} />
+
+        <Group gap={3} wrap="nowrap" style={{ flexShrink: 0 }}>
+          <Tooltip label="局部循环：仅循环预览指定起止帧区间">
             <Button
               variant={workAreaEnabled ? 'light' : 'default'}
               color={workAreaEnabled ? 'indigo' : undefined}
               px={6}
               leftSection={<Repeat size={11} />}
-              onClick={() => setWorkArea({ workAreaEnabled: !workAreaEnabled, workStart, workEnd: workEnd > workStart ? workEnd : duration })}
+              onClick={() => setWorkArea({ workAreaEnabled: !workAreaEnabled, workStart, workEnd: secToFrame(workEnd) > secToFrame(workStart) ? workEnd : duration })}
             >
               局部循环
             </Button>
           </Tooltip>
           {workAreaEnabled && (
             <>
-              <NumberInput
-                w={48}
-                min={0}
-                step={0.05}
-                decimalScale={2}
+              <FrameNumberInput
+                w={50}
+                minFrames={0}
                 hideControls
-                value={Number(workStart.toFixed(2))}
-                styles={{ input: { fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', paddingLeft: 4, paddingRight: 4 } }}
-                onChange={(val) => {
-                  if (val === '' || val === '-' || val === '.') return;
-                  const n = typeof val === 'number' ? val : Number(val);
-                  if (Number.isFinite(n)) setWorkArea({ workStart: n });
-                }}
-                aria-label="局部循环起点"
+                showSecHint={false}
+                valueSec={workStart}
+                onChangeSec={(sec) => setWorkArea({ workStart: sec })}
+                ariaLabel="局部循环起点帧"
               />
               <Text size="xs" c="dimmed">-</Text>
-              <NumberInput
-                w={48}
-                min={0.01}
-                step={0.05}
-                decimalScale={2}
+              <FrameNumberInput
+                w={50}
+                minFrames={secToFrame(workStart) + 1}
                 hideControls
-                value={Number(workEnd.toFixed(2))}
-                styles={{ input: { fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', paddingLeft: 4, paddingRight: 4 } }}
-                onChange={(val) => {
-                  if (val === '' || val === '-' || val === '.') return;
-                  const n = typeof val === 'number' ? val : Number(val);
-                  if (Number.isFinite(n)) setWorkArea({ workEnd: n });
-                }}
-                aria-label="局部循环终点"
+                showSecHint={false}
+                valueSec={workEnd}
+                onChangeSec={(sec) => setWorkArea({ workEnd: sec })}
+                ariaLabel="局部循环终点帧"
               />
+              <Text size="xs" ff="monospace" c="dimmed" style={{ whiteSpace: 'nowrap', fontSize: 10.5 }}>
+                ({formatSecShort(workStart)}-{formatSecShort(workEnd)})
+              </Text>
             </>
           )}
         </Group>
@@ -1061,12 +1118,12 @@ export function AnimationTimelinePanel() {
                   <div
                     onPointerDown={(e) => startWorkEdgeDrag(e, 'start', e.currentTarget.parentElement!.parentElement!.getBoundingClientRect().left)}
                     style={{ position: 'absolute', left: -3, top: 0, bottom: 0, width: 7, cursor: 'ew-resize', background: '#3F51B5', opacity: 0.9 }}
-                    title={`局部循环起点 ${workStart.toFixed(2)}s`}
+                    title={`局部循环起点 ${formatFrameWithSec(secToFrame(workStart))}`}
                   />
                   <div
                     onPointerDown={(e) => startWorkEdgeDrag(e, 'end', e.currentTarget.parentElement!.parentElement!.getBoundingClientRect().left)}
                     style={{ position: 'absolute', right: -3, top: 0, bottom: 0, width: 7, cursor: 'ew-resize', background: '#3F51B5', opacity: 0.9 }}
-                    title={`局部循环终点 ${workEnd.toFixed(2)}s`}
+                    title={`局部循环终点 ${formatFrameWithSec(secToFrame(workEnd))}`}
                   />
                 </div>
               )}
@@ -1095,7 +1152,7 @@ export function AnimationTimelinePanel() {
                 className="anim-duration-handle"
                 data-dragging={draftDuration !== null ? 'true' : undefined}
                 style={{ left: timeToX(effectiveDuration) - 5 }}
-                title={`拖动调整动画时长 (当前 ${effectiveDuration.toFixed(2)}s · ${Math.round(effectiveDuration * FPS)}f)`}
+                title={`拖动调整动画时长 (当前 ${formatFrameWithSec(secToFrame(effectiveDuration))})`}
                 onPointerDown={startDurationDrag}
               />
 
@@ -1104,7 +1161,7 @@ export function AnimationTimelinePanel() {
                   className="anim-duration-hud"
                   style={{ left: Math.max(8, Math.min(rulerWidth - 110, timeToX(effectiveDuration) + 10)) }}
                 >
-                  {effectiveDuration.toFixed(2)}s ({Math.round(effectiveDuration * FPS)}f)
+                  {formatFrameWithSec(secToFrame(effectiveDuration))}
                 </div>
               )}
 
@@ -1338,7 +1395,7 @@ export function AnimationTimelinePanel() {
                               key={ki}
                               className="anim-key-diamond"
                               data-dragging={sel && draggingKey ? 'true' : undefined}
-                              title={`${tr.property} @ ${k.t.toFixed(3)}s (${toUiInterpMode(k)})`}
+                              title={`${tr.property} @ ${formatFrameWithSec(secToFrame(k.t))} (${toUiInterpMode(k)})`}
                               onPointerDown={(e) => {
                                 if (e.button !== 0) return;
                                 setSelectedTrackIndex(ti);
@@ -1346,7 +1403,7 @@ export function AnimationTimelinePanel() {
                                   ? (sel ? selectedKeys.filter((r) => !sameRef(r, ref)) : [...selectedKeys, ref])
                                   : (sel ? selectedKeys : [ref]);
                                 setSelectedKeys(s);
-                                if (s.length) startKeyDrag(e, s);
+                                if (s.length) startKeyDrag(e, s, ref);
                               }}
                               style={{
                                 left: timeToX(k.t) - 4.5,
@@ -1375,6 +1432,7 @@ export function AnimationTimelinePanel() {
                           customYRange={customYRanges[tr.property] ?? null}
                           selectedKeys={selectedKeys}
                           dimmed={dimmed}
+                          snapFrames={snapEnabled ? snapFrames : 1}
                           onMutateDoc={updateDocument}
                           onAfterMutate={requestViewportRedraw}
                           onChangeCustomYRange={(range) => handleChangeCustomY(tr.property, range)}

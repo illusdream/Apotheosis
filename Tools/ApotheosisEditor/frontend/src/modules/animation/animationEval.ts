@@ -5,6 +5,7 @@ import type {
 import {
   IDENTITY_MAT4, mulMat4, normalizeTransform, quatFromEuler, quatNormalize, quatToEuler, transformToMatrix, type Mat4,
 } from '../skeleton/skeletonMath';
+import { frameToSec, secToFrame } from '../../utils/frameTime';
 
 export type SafeWrapMode = 'Clamp' | 'Loop';
 export type UiInterpMode = 'Linear' | 'Step' | 'Cubic' | 'Ease';
@@ -32,7 +33,6 @@ const TYPE_COLORS: Record<string, string> = {
 
 export const trackColor = (type: string): string => TYPE_COLORS[type] ?? '#607D8B';
 export const normalizeWrap = (w?: WrapMode | string): SafeWrapMode => (w === 'Loop' || w === 'PingPong' ? 'Loop' : 'Clamp');
-export const roundTime = (t: number): number => Math.max(0, Math.round(t * 1000) / 1000);
 export const asNum = (v: unknown, fb = 0): number => { const n = Number(v); return Number.isFinite(n) ? n : fb; };
 export const asVec = (v: unknown, len: number, fb = 0): number[] => Array.from({ length: len }, (_, i) => (Array.isArray(v) ? asNum(v[i], fb) : fb));
 
@@ -376,24 +376,31 @@ export function collectSummaryClusters(clip: AnimationClipData, eps = 1e-4): Sum
 export function upsertTrackKeyframe(
   clip: AnimationClipData, property: string, type: KnownValueType, rawTime: number, value: unknown,
 ): { nextClip: AnimationClipData; trackIndex: number; keyIndex: number } {
-  const t = roundTime(rawTime);
+  const targetFrame = secToFrame(rawTime);
+  const t = frameToSec(targetFrame);
   const tracks = [...(clip.tracks ?? [])];
   let trackIndex = tracks.findIndex((tr) => tr.property === property);
   if (trackIndex < 0) {
     trackIndex = tracks.length;
     tracks.push({ type, property, curve: { keys: [], preWrap: 'Clamp', postWrap: 'Clamp' } });
   }
-  const tr = tracks[trackIndex], keys = [...(tr.curve?.keys ?? [])];
-  const exist = keys.findIndex((k) => Math.abs(k.t - t) <= 0.002);
-  let keyIndex: number;
-  if (exist >= 0) { keys[exist] = { ...keys[exist], t, v: value }; keyIndex = exist; }
-  else {
+  const tr = tracks[trackIndex], rawKeys = tr.curve?.keys ?? [];
+  const exist = rawKeys.findIndex((k) => secToFrame(k.t) === targetFrame);
+  let nk: KeyframeData;
+  if (exist >= 0) {
+    nk = { ...rawKeys[exist], t, v: value };
+  } else {
     const discrete = type === 'bool' || type === 'int' || type === 'string' || type === 'CompositeArmStretchAmount';
-    const nk: KeyframeData = { t, v: value, mode: discrete ? 'Step' : 'Ease', ...(discrete ? {} : { ease: 'InOutQuad' as const }) };
-    keys.push(nk); keys.sort((a, b) => a.t - b.t); keyIndex = keys.indexOf(nk);
+    nk = { t, v: value, mode: discrete ? 'Step' : 'Ease', ...(discrete ? {} : { ease: 'InOutQuad' as const }) };
   }
+  // Overwrite any existing key(s) on targetFrame so each track keeps at most 1 key per integer frame.
+  const keys = rawKeys.filter((k) => secToFrame(k.t) !== targetFrame);
+  keys.push(nk);
+  keys.sort((a, b) => a.t - b.t);
+  const keyIndex = keys.indexOf(nk);
   tracks[trackIndex] = { ...tr, curve: { ...(tr.curve ?? { preWrap: 'Clamp', postWrap: 'Clamp' }), keys } };
-  return { nextClip: { ...clip, duration: Math.max(clip.duration || 0, t), tracks }, trackIndex, keyIndex };
+  const nextDuration = typeof clip.duration === 'number' && clip.duration > 0 ? Math.max(clip.duration, t) : clip.duration;
+  return { nextClip: { ...clip, duration: nextDuration, tracks }, trackIndex, keyIndex };
 }
 
 function groupRefs(refs: KeyRef[]): Map<number, Set<number>> {
@@ -402,15 +409,31 @@ function groupRefs(refs: KeyRef[]): Map<number, Set<number>> {
   return map;
 }
 
-export function moveKeyframesByDelta(clip: AnimationClipData, refs: KeyRef[], delta: number): { nextClip: AnimationClipData; nextRefs: KeyRef[] } {
+export function moveKeyframesByDelta(clip: AnimationClipData, refs: KeyRef[], deltaFrames: number): { nextClip: AnimationClipData; nextRefs: KeyRef[] } {
+  const df = Math.round(deltaFrames);
   const byTrack = groupRefs(refs), nextRefs: KeyRef[] = [];
   const tracks = (clip.tracks ?? []).map((tr, ti) => {
     const set = byTrack.get(ti);
     if (!set) return tr;
-    const tagged = (tr.curve?.keys ?? []).map((k, ki) => ({ moved: set.has(ki), key: set.has(ki) ? { ...k, t: roundTime(k.t + delta) } : k }));
-    tagged.sort((a, b) => a.key.t - b.key.t);
-    tagged.forEach((x, ki) => { if (x.moved) nextRefs.push({ trackIndex: ti, keyIndex: ki }); });
-    return { ...tr, curve: { ...tr.curve, keys: tagged.map((x) => x.key) } };
+    const rawKeys = tr.curve?.keys ?? [];
+    const byFrame = new Map<number, { moved: boolean; key: KeyframeData }>();
+    // Seed unmoved keys first, then apply moved keys so dragged keys overwrite same-frame collisions.
+    for (let ki = 0; ki < rawKeys.length; ki++) {
+      if (set.has(ki)) continue;
+      const k = rawKeys[ki];
+      byFrame.set(secToFrame(k.t), { moved: false, key: k });
+    }
+    for (let ki = 0; ki < rawKeys.length; ki++) {
+      if (!set.has(ki)) continue;
+      const k = rawKeys[ki];
+      const targetFrame = Math.max(0, secToFrame(k.t) + df);
+      byFrame.set(targetFrame, { moved: true, key: { ...k, t: frameToSec(targetFrame) } });
+    }
+    const merged = Array.from(byFrame.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, entry]) => entry);
+    merged.forEach((x, ki) => { if (x.moved) nextRefs.push({ trackIndex: ti, keyIndex: ki }); });
+    return { ...tr, curve: { ...tr.curve, keys: merged.map((x) => x.key) } };
   });
   return { nextClip: { ...clip, tracks }, nextRefs };
 }

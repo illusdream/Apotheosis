@@ -1,9 +1,10 @@
 import { create } from 'zustand';
 import { assetsApi, fetchTimelineSchema, liveLinkApi, rpcClient } from '../api/rpcClient';
 import {
-  inferAssetKind, type AssetDocument, type AssetKind, type AssetTemplate, type AssetTreeNode,
+  inferAssetKind, type AnimationClipData, type AssetDocument, type AssetKind, type AssetTemplate, type AssetTreeNode,
   type TimelineData, type TimelineSchemaSnapshot, type WorkspaceInfo,
 } from '../types/assets';
+import { quantizeAnimationClipTimes, quantizeTimelineTimes } from '../utils/frameTime';
 import type {
   LiveLinkConnectionState, LiveLinkHelloInfo, LiveLinkPreviewState, LiveLinkPropertySchema,
   LiveLinkStateSnapshot, LiveLinkTargetInfo, LiveLinkTypeSchema, LiveLinkWriteResult,
@@ -348,6 +349,30 @@ export function registerBeforeSaveFlusher(flusher: BeforeSaveFlusher): () => voi
   return () => { beforeSaveFlushers.delete(flusher); };
 }
 
+type AnimKeysReindexedListener = (animKey: string) => void;
+const animKeysReindexedListeners = new Set<AnimKeysReindexedListener>();
+
+/** Register a callback invoked when save-time quantization merges or reorders keyframes on an .anim document. */
+export function registerAnimKeysReindexedListener(listener: AnimKeysReindexedListener): () => void {
+  animKeysReindexedListeners.add(listener);
+  return () => { animKeysReindexedListeners.delete(listener); };
+}
+
+function didAnimTrackKeysChangeStructure(prevDoc: AnimationClipData, nextDoc: AnimationClipData): boolean {
+  const prevTracks = prevDoc.tracks ?? [];
+  const nextTracks = nextDoc.tracks ?? [];
+  if (prevTracks.length !== nextTracks.length) return true;
+  for (let i = 0; i < prevTracks.length; i++) {
+    const pk = prevTracks[i]?.curve?.keys ?? [];
+    const nk = nextTracks[i]?.curve?.keys ?? [];
+    if (pk.length !== nk.length) return true;
+    for (let j = 0; j < pk.length; j++) {
+      if (pk[j].v !== nk[j].v) return true;
+    }
+  }
+  return false;
+}
+
 function flushBeforeSave(): boolean {
   let ok = true;
   for (const fn of beforeSaveFlushers) {
@@ -572,7 +597,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
     }
 
     const savedPath = entry.path;
-    const savedDoc = entry.document;
+    const rawDoc = entry.document;
+    const savedDoc: AssetDocument = entry.kind === 'anim'
+      ? quantizeAnimationClipTimes(rawDoc as AnimationClipData)
+      : entry.kind === 'timeline'
+        ? quantizeTimelineTimes(rawDoc as TimelineData)
+        : rawDoc;
+    const docChanged = savedDoc !== rawDoc;
+    const keysReindexed = docChanged
+      && entry.kind === 'anim'
+      && didAnimTrackKeysChangeStructure(rawDoc as AnimationClipData, savedDoc as AnimationClipData);
     const savedRevision = entry.docRevision;
     try {
       const res = await assetsApi.writeFile(savedPath, JSON.stringify(savedDoc, null, 2));
@@ -584,23 +618,28 @@ export const useEditorStore = create<EditorState>((set, get) => {
           const tab = s.openTabs[liveTabIdx];
           unchanged = tab.docRevision === savedRevision;
           if (!unchanged) return s;
+          if (!docChanged && !tab.dirty) return s;
           const openTabs = s.openTabs.slice();
-          openTabs[liveTabIdx] = { ...tab, dirty: false };
+          openTabs[liveTabIdx] = docChanged ? { ...tab, document: savedDoc, dirty: false } : { ...tab, dirty: false };
           return syncActiveTab(openTabs, s.activeAssetPath, s.docRevision);
         }
         const liveLinked = s.linkedDocs[targetKey];
         if (liveLinked) {
           unchanged = liveLinked.docRevision === savedRevision;
           if (!unchanged) return s;
+          if (!docChanged && !liveLinked.dirty) return s;
           return {
             linkedDocs: {
               ...s.linkedDocs,
-              [targetKey]: { ...liveLinked, dirty: false },
+              [targetKey]: docChanged ? { ...liveLinked, document: savedDoc, dirty: false } : { ...liveLinked, dirty: false },
             },
           };
         }
         return s;
       });
+      if (unchanged && keysReindexed) {
+        for (const listener of animKeysReindexedListeners) listener(targetKey);
+      }
       return { ok: true, path: savedPath, warnings, unchanged };
     } catch (err) {
       return { ok: false, path: savedPath, warnings: [], unchanged: false, error: errMsg(err) };

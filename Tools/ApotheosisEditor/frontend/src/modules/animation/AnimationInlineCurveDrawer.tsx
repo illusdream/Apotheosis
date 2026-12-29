@@ -10,9 +10,10 @@ import {
 } from '../../types/assets';
 import {
   applyUiInterpMode, evaluateTrack, getNumericChannels, quatToEulerRad, readChannelTangent,
-  readChannelValue, roundTime, toUiInterpMode, trackColor, upsertTrackKeyframe, writeChannelTangent,
+  readChannelValue, toUiInterpMode, trackColor, upsertTrackKeyframe, writeChannelTangent,
   writeChannelValue, type KeyRef, type UiInterpMode,
 } from './animationEval';
+import { EDITOR_FPS, formatFrameWithSec, frameToSec, secToFrame, snapFrame } from '../../utils/frameTime';
 
 export const DRAWER_H = 240;
 export const MIN_DRAWER_H = 160;
@@ -59,12 +60,16 @@ export interface CurveYRange { min: number; max: number; }
 export interface CurveTimeTransform {
   toDisplayTime: (animTime: number) => number;
   toAnimTime: (displayTime: number) => number;
+  animFrameToDisplayFrame?: (animFrame: number) => number;
+  displayFrameToAnimFrame?: (displayFrame: number) => number;
   speedScale: number;
 }
 
 export const IDENTITY_TIME_TRANSFORM: CurveTimeTransform = {
   toDisplayTime: (t) => t,
   toAnimTime: (t) => t,
+  animFrameToDisplayFrame: (f) => f,
+  displayFrameToAnimFrame: (f) => f,
   speedScale: 1,
 };
 
@@ -433,6 +438,7 @@ export interface InlineCurveCanvasProps {
   customYRange: CurveYRange | null;
   selectedKeys: KeyRef[];
   dimmed: boolean;
+  snapFrames?: number;
   ownerTabKey?: string;
   onMutateDoc: MutateAnimDocFn;
   onAfterMutate?: () => void;
@@ -444,11 +450,14 @@ export interface InlineCurveCanvasProps {
 
 export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   clipKey, doc, track, trackIndex, duration, currentTime, zoomPxPerSec, scrollX, width,
-  activeChannel: _activeChannel, customYRange, selectedKeys, dimmed, ownerTabKey,
+  activeChannel: _activeChannel, customYRange, selectedKeys, dimmed, snapFrames = 1, ownerTabKey,
   onMutateDoc, onAfterMutate, timeTransform,
   onChangeCustomYRange, onSelectTrack, onSelectKeys,
 }: InlineCurveCanvasProps) {
   const tx = timeTransform ?? IDENTITY_TIME_TRANSFORM;
+  const quantizeAnimFrame = (rawAnimFrame: number, altKey = false): number => (
+    frameToSec(snapFrame(rawAnimFrame, altKey ? 1 : snapFrames, 0))
+  );
   const isZeroSpeed = !Number.isFinite(tx.speedScale) || Math.abs(tx.speedScale) <= 1e-6;
   const speedScale = isZeroSpeed ? 0 : tx.speedScale;
   const speedSign: 1 | -1 = speedScale < 0 ? -1 : 1;
@@ -524,8 +533,13 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
 
   const timeToX = (displayT: number) => displayT * zoomPxPerSec - scrollX + 12;
   const xToDisplayTimeRaw = (x: number) => (x - 12 + scrollX) / zoomPxPerSec;
+  const xToDisplayFrameRaw = (x: number) => xToDisplayTimeRaw(x) * EDITOR_FPS;
   const animTimeToX = (animT: number) => timeToX(tx.toDisplayTime(animT));
-  const xToAnimTime = (x: number) => Math.max(0, tx.toAnimTime(xToDisplayTimeRaw(x)));
+  const xToAnimFrameRaw = (x: number) => (
+    tx.displayFrameToAnimFrame
+      ? tx.displayFrameToAnimFrame(xToDisplayFrameRaw(x))
+      : tx.toAnimTime(xToDisplayTimeRaw(x)) * EDITOR_FPS
+  );
   const svgW = Math.max(160, width);
   const visAnimA = isZeroSpeed ? 0 : tx.toAnimTime(xToDisplayTimeRaw(-12));
   const visAnimB = isZeroSpeed ? duration : tx.toAnimTime(xToDisplayTimeRaw(svgW + 24));
@@ -616,15 +630,17 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
             abortDrag();
             return;
           }
-          const rawAnimT = isZeroSpeed ? origKey.t : xToAnimTime(ev.clientX - svgRect.left);
-          const nextT = isZeroSpeed || !Number.isFinite(rawAnimT) ? origKey.t : roundTime(rawAnimT);
+          const rawAnimFrame = isZeroSpeed ? secToFrame(origKey.t) : xToAnimFrameRaw(ev.clientX - svgRect.left);
+          const nextT = isZeroSpeed || !Number.isFinite(rawAnimFrame) ? origKey.t : quantizeAnimFrame(rawAnimFrame, ev.altKey);
+          const targetFrame = secToFrame(nextT);
           const nextLv = yToLevel(ev.clientY - svgRect.top);
           let nextIdx = ki;
           const ok = onMutateDoc(() => {
             const nextTracks = [...baseClip.tracks];
-            const nextKeys = [...nextTracks[trackIndex].curve.keys];
             const updated: KeyframeData = { ...origKey, t: nextT, v: nextLv.value };
-            nextKeys[ki] = updated;
+            // Overwrite any colliding key on targetFrame so tracks keep at most 1 key per frame.
+            const nextKeys = nextTracks[trackIndex].curve.keys.filter((k, idx) => idx !== ki && secToFrame(k.t) !== targetFrame);
+            nextKeys.push(updated);
             nextKeys.sort((a, b) => a.t - b.t);
             nextIdx = nextKeys.indexOf(updated);
             nextTracks[trackIndex] = { ...nextTracks[trackIndex], curve: { ...nextTracks[trackIndex].curve, keys: nextKeys } };
@@ -666,9 +682,9 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
             e.stopPropagation();
             if (isZeroSpeed) return;
             const rect = e.currentTarget.getBoundingClientRect();
-            const rawT = xToAnimTime(e.clientX - rect.left);
-            if (!Number.isFinite(rawT)) return;
-            const t = roundTime(rawT);
+            const rawFrame = xToAnimFrameRaw(e.clientX - rect.left);
+            if (!Number.isFinite(rawFrame)) return;
+            const t = quantizeAnimFrame(rawFrame, e.altKey);
             const lv = yToLevel(e.clientY - rect.top);
             onMutateDoc((prev) => {
               const res = upsertTrackKeyframe(prev, track.property, track.type, t, lv.value);
@@ -724,7 +740,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
                   style={{ cursor: isZeroSpeed ? 'ns-resize' : 'move' }}
                   onPointerDown={(e) => startDiscreteDrag(e, ki)}
                 >
-                  <title>{`${track.property} @ ${k.t.toFixed(3)}s = ${label}`}</title>
+                  <title>{`${track.property} @ ${formatFrameWithSec(secToFrame(k.t))} = ${label}`}</title>
                 </rect>
                 <text
                   x={kx + 8}
@@ -856,18 +872,20 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
           abortDrag();
           return;
         }
-        const rawAnimT = isZeroSpeed ? origKey.t : xToAnimTime(ev.clientX - svgRect.left);
-        const nextT = isZeroSpeed || !Number.isFinite(rawAnimT) ? origKey.t : roundTime(rawAnimT);
+        const rawAnimFrame = isZeroSpeed ? secToFrame(origKey.t) : xToAnimFrameRaw(ev.clientX - svgRect.left);
+        const nextT = isZeroSpeed || !Number.isFinite(rawAnimFrame) ? origKey.t : quantizeAnimFrame(rawAnimFrame, ev.altKey);
+        const targetFrame = secToFrame(nextT);
         const rawNum = yToValDrag(ev.clientY - svgRect.top);
         const roundedNum = track.type === 'int' ? Math.round(rawNum) : Number(rawNum.toFixed(3));
         const nextVal = writeChannelValue(track.type, origKey.v, cIdx, roundedNum);
-        setDragHud(`${chLabel}: ${track.type === 'int' ? roundedNum : roundedNum.toFixed(2)} @ ${nextT.toFixed(3)}s`);
+        setDragHud(`${chLabel}: ${track.type === 'int' ? roundedNum : roundedNum.toFixed(2)} @ ${formatFrameWithSec(targetFrame)}`);
         let nextIdx = ki;
         const ok = onMutateDoc(() => {
           const nextTracks = [...baseClip.tracks];
-          const nextKeys = [...nextTracks[trackIndex].curve.keys];
           const updated: KeyframeData = { ...origKey, t: nextT, v: nextVal };
-          nextKeys[ki] = updated;
+          // Overwrite any colliding key on targetFrame so tracks keep at most 1 key per frame.
+          const nextKeys = nextTracks[trackIndex].curve.keys.filter((k, idx) => idx !== ki && secToFrame(k.t) !== targetFrame);
+          nextKeys.push(updated);
           nextKeys.sort((a, b) => a.t - b.t);
           nextIdx = nextKeys.indexOf(updated);
           nextTracks[trackIndex] = { ...nextTracks[trackIndex], curve: { ...nextTracks[trackIndex].curve, keys: nextKeys } };
@@ -1003,9 +1021,9 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
           e.stopPropagation();
           if (e.altKey || !visibleIndices.length || isZeroSpeed) return;
           const rect = e.currentTarget.getBoundingClientRect();
-          const rawT = xToAnimTime(e.clientX - rect.left);
-          if (!Number.isFinite(rawT)) return;
-          const t = roundTime(rawT);
+          const rawFrame = xToAnimFrameRaw(e.clientX - rect.left);
+          if (!Number.isFinite(rawFrame)) return;
+          const t = quantizeAnimFrame(rawFrame, e.altKey);
           const rawNum = yToVal(e.clientY - rect.top);
           const nextVal = writeChannelValue(track.type, evaluateTrack(track, t), ch, track.type === 'int' ? Math.round(rawNum) : Number(rawNum.toFixed(3)));
           onMutateDoc((prev) => {
@@ -1156,7 +1174,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
                       style={{ cursor: isZeroSpeed ? 'ns-resize' : 'move' }}
                       onPointerDown={(e) => startPointDrag(e, ki, cIdx)}
                     >
-                      <title>{`${track.property}.${chLabel} @ ${k.t.toFixed(3)}s = ${track.type === 'int' ? Math.round(kv) : kv.toFixed(2)}`}</title>
+                      <title>{`${track.property}.${chLabel} @ ${formatFrameWithSec(secToFrame(k.t))} = ${track.type === 'int' ? Math.round(kv) : kv.toFixed(2)}`}</title>
                     </circle>
                     <circle
                       cx={kx}

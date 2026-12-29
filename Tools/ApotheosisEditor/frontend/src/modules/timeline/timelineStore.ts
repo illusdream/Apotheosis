@@ -1,19 +1,20 @@
 import { create } from 'zustand';
-import { canonicalDocKey, useEditorStore } from '../../store/editorStore';
+import { canonicalDocKey, registerAnimKeysReindexedListener, useEditorStore } from '../../store/editorStore';
 import type {
   AnimationClipData, TimelineAnimationClipData, TimelineAnimationTrackData, TimelineData,
   TimelineEventNodeData, TimelineInputData, TimelinePolymorphicNodeSchema,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
 import { deleteKeyframes } from '../animation/animationEval';
+import { EDITOR_FPS, FRAME_SEC, frameToSec, secToFrame } from '../../utils/frameTime';
 import {
   basenameOf, cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createWindowNode,
   getNodeTypeId, getTrackAtScope, getTracksForScope, makeInlineClipKey, normalizeWrapMode,
-  roundTime, snapTime, toCanonicalAssetPath, type TimelineSelection, type TrackScope,
+  snapTime, toCanonicalAssetPath, type TimelineSelection, type TrackScope,
 } from './timelineTypes';
 
-export const TIMELINE_FPS = 60;
-export const TIMELINE_FRAME_SEC = 1 / TIMELINE_FPS;
+export const TIMELINE_FPS = EDITOR_FPS;
+export const TIMELINE_FRAME_SEC = FRAME_SEC;
 export const MIN_TIMELINE_ZOOM_PX = 10;
 export const MAX_TIMELINE_ZOOM_PX = 4200;
 
@@ -33,7 +34,7 @@ export type TimelineClipboardEntry =
 
 interface TimelineModuleState {
   selection: TimelineSelection; currentTime: number; playing: boolean; speed: number;
-  snapEnabled: boolean; snapStep: number; pxPerSec: number; scrollX: number;
+  snapEnabled: boolean; snapFrames: number; pxPerSec: number; scrollX: number;
   liveSyncNonce: number; liveSyncFireEvents: boolean; liveSyncFromTime: number | null; scrubNonce: number;
   globalCollapsed: boolean;
   collapsedInputs: Record<string, boolean>;
@@ -55,7 +56,7 @@ interface TimelineModuleState {
   togglePlaying: () => void;
   setSpeed: (speed: number) => void;
   setSnapEnabled: (enabled: boolean) => void;
-  setSnapStep: (step: number) => void;
+  setSnapFrames: (frames: number) => void;
   setPxPerSec: (px: number) => void;
   setScrollX: (x: number) => void;
   setView: (pxPerSec: number, scrollX: number) => void;
@@ -169,7 +170,7 @@ function isItemSelection(sel: TimelineSelection): boolean {
 
 export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   selection: { kind: 'timeline' }, currentTime: 0, playing: false, speed: 1,
-  snapEnabled: true, snapStep: 0.05, pxPerSec: 160, scrollX: 0,
+  snapEnabled: true, snapFrames: 1, pxPerSec: 160, scrollX: 0,
   liveSyncNonce: 0, liveSyncFireEvents: false, liveSyncFromTime: null, scrubNonce: 0,
   globalCollapsed: false, collapsedInputs: {}, animDurations: {},
   expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
@@ -263,7 +264,7 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     scrubNonce: s.scrubNonce + 1,
   })),
   finishPlaybackAt: (time) => set({
-    currentTime: Number.isFinite(time) ? Math.max(0, time) : 0,
+    currentTime: frameToSec(secToFrame(time)),
     playing: false,
     liveSyncFireEvents: false,
     liveSyncFromTime: null,
@@ -271,17 +272,13 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   stepFrame: (deltaFrames) => {
     if (!deltaFrames) return;
     const st = get();
-    const rawFrame = st.currentTime * TIMELINE_FPS;
-    const nearest = Math.round(rawFrame);
-    const onGrid = Math.abs(rawFrame - nearest) < 0.05;
-    const targetFrame = onGrid
-      ? nearest + deltaFrames
-      : (deltaFrames > 0 ? Math.ceil(rawFrame) + deltaFrames - 1 : Math.floor(rawFrame) + deltaFrames + 1);
+    const curFrame = secToFrame(st.currentTime);
+    const nextFrame = Math.max(0, curFrame + Math.round(deltaFrames));
     set({
-      currentTime: roundTime(Math.max(0, targetFrame / TIMELINE_FPS)),
+      currentTime: frameToSec(nextFrame),
       playing: false,
       liveSyncFireEvents: deltaFrames > 0,
-      liveSyncFromTime: deltaFrames > 0 ? st.currentTime : null,
+      liveSyncFromTime: deltaFrames > 0 ? frameToSec(curFrame) : null,
       liveSyncNonce: st.liveSyncNonce + 1,
     });
   },
@@ -301,9 +298,12 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
       const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
       if (doc && normalizeWrapMode(doc.wrap) === 'Clamp') {
         const docDur = typeof doc.duration === 'number' && Number.isFinite(doc.duration) && doc.duration > 0 ? doc.duration : 0;
-        const dur = Math.max(TIMELINE_FRAME_SEC, docDur || computeTimelineDuration(doc, st.animDurations));
-        if (nextTime >= dur - 1e-4) nextTime = 0;
+        const durFrame = Math.max(1, secToFrame(docDur || computeTimelineDuration(doc, st.animDurations)));
+        if (secToFrame(nextTime) >= durFrame) nextTime = 0;
       }
+    } else {
+      // Snap playhead to nearest integer frame on pause.
+      nextTime = frameToSec(secToFrame(nextTime));
     }
     set({
       playing,
@@ -316,7 +316,7 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   togglePlaying: () => get().setPlaying(!get().playing),
   setSpeed: (speed) => set({ speed, liveSyncFireEvents: false, liveSyncFromTime: null }),
   setSnapEnabled: (snapEnabled) => set({ snapEnabled }),
-  setSnapStep: (snapStep) => set({ snapStep }),
+  setSnapFrames: (frames) => set({ snapFrames: Number.isFinite(frames) && frames >= 1 ? Math.round(frames) : 1 }),
   setPxPerSec: (px) => set({ pxPerSec: clampZoom(px) }),
   setScrollX: (x) => set({ scrollX: clampScroll(x) }),
   setView: (pxPerSec, scrollX) => set({ pxPerSec: clampZoom(pxPerSec), scrollX: clampScroll(scrollX) }),
@@ -850,7 +850,8 @@ export function pasteClipboardAtPlayhead(): boolean {
   if (!track) return false;
 
   const rawT = Math.max(0, tl.currentTime);
-  const pasteTime = tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
+  const pasteTime = snapTime(rawT, tl.snapEnabled, tl.snapFrames, [], 0).time;
+  const pasteFrame = secToFrame(pasteTime);
 
   const expandTargetScope = () => {
     if (targetScope === 'global') tl.setGlobalCollapsed(false);
@@ -862,7 +863,12 @@ export function pasteClipboardAtPlayhead(): boolean {
 
   if (entry.kind === 'animationClip' && track.kind === 'animation' && targetScope !== 'global') {
     const itemIdx = (track.clips ?? []).length;
-    const cloned: TimelineAnimationClipData = { ...cloneJsonValue(entry.item), start: pasteTime };
+    const rawDur = entry.item.duration;
+    const cloned: TimelineAnimationClipData = {
+      ...cloneJsonValue(entry.item),
+      start: pasteTime,
+      duration: typeof rawDur === 'number' && Number.isFinite(rawDur) && rawDur > 0 ? frameToSec(Math.max(1, secToFrame(rawDur))) : 0,
+    };
     mutateTrack<TimelineAnimationTrackData>(targetScope, targetTrackIdx, (tr) => ({
       ...tr,
       clips: [...(tr.clips ?? []), cloned],
@@ -883,10 +889,10 @@ export function pasteClipboardAtPlayhead(): boolean {
 
   if (entry.kind === 'window' && track.kind === 'window') {
     const itemIdx = (track.windows ?? []).length;
-    const rawStart = Number.isFinite(entry.item.start) ? entry.item.start : 0;
-    const rawEnd = Number.isFinite(entry.item.end) ? entry.item.end : rawStart;
-    const dur = Math.max(0, roundTime(rawEnd - rawStart));
-    const cloned: TimelineWindowNodeData = { ...cloneJsonValue(entry.item), start: pasteTime, end: roundTime(pasteTime + dur) };
+    const startF = secToFrame(entry.item.start);
+    const endF = Math.max(startF, secToFrame(entry.item.end));
+    const durF = endF - startF;
+    const cloned: TimelineWindowNodeData = { ...cloneJsonValue(entry.item), start: pasteTime, end: frameToSec(pasteFrame + durF) };
     mutateTrack(targetScope, targetTrackIdx, (tr) => (tr.kind === 'window' ? { ...tr, windows: [...(tr.windows ?? []), cloned] } : tr));
     expandTargetScope();
     tl.setSelection({ kind: 'window', scope: targetScope, trackIdx: targetTrackIdx, itemIdx });
@@ -895,6 +901,33 @@ export function pasteClipboardAtPlayhead(): boolean {
 
   return false;
 }
+
+// Clear inline key selection if save-time quantization merged or reordered keyframes on the referenced .anim.
+registerAnimKeysReindexedListener((animKey) => {
+  const tl = useTimelineStore.getState();
+  const sel = tl.selection;
+  if (sel.kind !== 'inlineAnimKeys' || canonicalDocKey(sel.animPath) !== animKey) return;
+  const entry = useEditorStore.getState().getDocumentEntry(sel.animPath);
+  const animDoc = entry?.kind === 'anim' ? (entry.document as AnimationClipData | null) : null;
+  const primaryTi = sel.selectedKeys[0]?.trackIndex;
+  if (animDoc && primaryTi !== undefined && animDoc.tracks?.[primaryTi]) {
+    tl.setSelection({
+      kind: 'inlineAnimTrack',
+      inputIdx: sel.inputIdx,
+      trackIdx: sel.trackIdx,
+      itemIdx: sel.itemIdx,
+      animPath: sel.animPath,
+      animTrackIdx: primaryTi,
+    });
+  } else {
+    tl.setSelection({
+      kind: 'animationClip',
+      inputIdx: sel.inputIdx,
+      trackIdx: sel.trackIdx,
+      itemIdx: sel.itemIdx,
+    });
+  }
+});
 
 // Clear item-level selection on Undo / Redo to prevent index-shift mis-deletion, and reconcile inline state on edits.
 useEditorStore.subscribe((state, prev) => {

@@ -1,11 +1,13 @@
 import { useMemo, type ReactNode } from 'react';
 import {
-  Badge, Button, Divider, Group, NumberInput, ScrollArea, SegmentedControl, Select, Stack, Text, TextInput, Tooltip,
+  Badge, Button, Divider, Group, ScrollArea, SegmentedControl, Select, Stack, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import { Film } from 'lucide-react';
+import { FrameNumberInput } from '../../components/FrameNumberInput';
 import { useEditorStore } from '../../store/editorStore';
 import type { AnimationClipData } from '../../types/assets';
-import { normalizeWrap, roundTime } from './animationEval';
+import { frameToSec, secToFrame } from '../../utils/frameTime';
+import { normalizeWrap } from './animationEval';
 import { AnimKeyframeDetailView } from './AnimKeyframeDetailView';
 import { collectSkelPaths, requestViewportRedraw, useAnimationStore } from './animationStore';
 
@@ -78,7 +80,7 @@ export function AnimationDetailPanel() {
 
   const safeWrap = normalizeWrap(doc.wrap);
   const totalKeys = (doc.tracks ?? []).reduce((a, t) => a + (t.curve?.keys?.length ?? 0), 0);
-  const maxKeyTime = (doc.tracks ?? []).reduce((m, t) => Math.max(m, ...(t.curve?.keys ?? []).map((k) => k.t)), 0);
+  const maxKeyFrame = (doc.tracks ?? []).reduce((m, t) => Math.max(m, ...(t.curve?.keys ?? []).map((k) => secToFrame(k.t))), 0);
 
   return (
     <div className="panel">
@@ -102,28 +104,23 @@ export function AnimationDetailPanel() {
                   onChange={(e) => updateDocument<AnimationClipData>((p) => ({ ...p, name: e.currentTarget.value }))}
                 />
               </PropRow>
-              <PropRow label="时长 (s)">
+              <PropRow label="时长">
                 <Group gap={4} wrap="nowrap">
-                  <NumberInput
+                  <FrameNumberInput
                     style={{ flex: 1, minWidth: 0 }}
-                    min={0.01}
-                    step={0.05}
-                    decimalScale={3}
+                    valueSec={doc.duration ?? 0}
+                    minFrames={0}
+                    secHintLabel={(doc.duration ?? 0) <= 0 ? 'auto' : undefined}
                     hideControls
-                    value={Number((doc.duration || 0).toFixed(3))}
-                    styles={{ input: { fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' } }}
-                    onChange={(val) => {
-                      if (val === '' || val === '-' || val === '.') return;
-                      const n = typeof val === 'number' ? val : Number(val);
-                      if (Number.isFinite(n) && n >= 0.01) updateDocument<AnimationClipData>((p) => ({ ...p, duration: roundTime(n) }));
-                    }}
+                    ariaLabel="动画时长"
+                    onChangeSec={(duration) => updateDocument<AnimationClipData>((p) => ({ ...p, duration }))}
                   />
                   <Tooltip label="将片段时长自动对齐到最晚关键帧">
                     <Button
                       variant="default"
                       px={7}
-                      disabled={maxKeyTime <= 0}
-                      onClick={() => updateDocument<AnimationClipData>((p) => ({ ...p, duration: roundTime(Math.max(0.01, maxKeyTime)) }))}
+                      disabled={maxKeyFrame <= 0}
+                      onClick={() => updateDocument<AnimationClipData>((p) => ({ ...p, duration: frameToSec(Math.max(1, maxKeyFrame)) }))}
                     >
                       适配尾帧
                     </Button>

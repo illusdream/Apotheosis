@@ -5,6 +5,7 @@ import type { ViewportOverlayContext, ViewportPointerEvent, ViewportTransform } 
 import { useEditorStore } from '../../store/editorStore';
 import type { AnimationClipData, Vec3 } from '../../types/assets';
 import { mat2DDet, worldDeltaToParentLocal, type Mat4 } from '../skeleton/skeletonMath';
+import { frameToSec, secToFrame } from '../../utils/frameTime';
 import {
   angleZToQuat, evaluateSkeletonPose, RAD_TO_DEG, upsertTrackKeyframe,
   type EvaluatedBone2D, type EvaluatedPose2D,
@@ -291,8 +292,9 @@ export function onAnimationPointerMove(e: ViewportPointerEvent): boolean {
   d.recordedUndo = true;
 
   const commitKey = (prop: string, type: 'angle' | 'quat' | 'vec3', val: unknown) => {
+    const keyTime = frameToSec(secToFrame(st.currentTime));
     ed.updateDocument<AnimationClipData>((prev) => {
-      const res = upsertTrackKeyframe(prev, prop, type, st.currentTime, val);
+      const res = upsertTrackKeyframe(prev, prop, type, keyTime, val);
       st.setSelectedTrackIndex(res.trackIndex);
       st.setSelectedKeys([{ trackIndex: res.trackIndex, keyIndex: res.keyIndex }]);
       return res.nextClip;

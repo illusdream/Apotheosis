@@ -1,21 +1,25 @@
 import type React from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, NumberInput, Portal, Select, Text, TextInput, Tooltip,
+  ActionIcon, Alert, Badge, Button, Divider, Group, Menu, Portal, Select, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
   AlertTriangle, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Eye, EyeOff, Globe, Layers, Magnet, Maximize2, Pause, Pencil, Play, Plus, RefreshCw, Repeat,
   Save, SkipBack, StepBack, StepForward, Trash2, ZoomIn, ZoomOut,
 } from 'lucide-react';
+import { FrameNumberInput } from '../../components/FrameNumberInput';
 import { canonicalDocKey, useEditorStore, type SharedDocumentEntry } from '../../store/editorStore';
 import type {
   AnimationClipData, AnimationTrackData, BlendEnvelopeData, KnownValueType, TimelineAnimationClipData,
   TimelineAnimationTrackData, TimelineData, TimelineEventNodeData, TimelineInputSchema,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
+import {
+  EDITOR_FPS, FRAME_SNAP_OPTIONS, formatFrame, formatFrameWithSec, formatSecShort, frameToSec, secToFrame, secToSignedFrame, snapFrame,
+} from '../../utils/frameTime';
 import { AnimationAddTrackModal, type TrackAddRequest } from '../animation/AnimationAddTrackModal';
 import {
-  defaultValueForType as animDefaultValueForType, evaluateTrack, moveKeyframesByDelta, roundTime as animRoundTime,
+  defaultValueForType as animDefaultValueForType, evaluateTrack, moveKeyframesByDelta,
   toUiInterpMode, trackColor, upsertTrackKeyframe, type KeyRef,
 } from '../animation/animationEval';
 import {
@@ -30,11 +34,11 @@ import {
   updateTimelineDoc, useTimelineStore,
 } from './timelineStore';
 import {
-  basenameOf, clampTime, collectAnimNodes, computeTimelineDuration,
+  basenameOf, collectAnimNodes, computeTimelineDuration,
   createInlineClipTimeTransform, createInput, createTrack, ensureEnvelope, findInputSchema,
   getInputValidationIssue, getNodeTypeId, getTrackAtScope, getTrackHashColor, getTrackTargetIssue,
   getWindowHashColor, isDisplayTimeInsideClip, makeInlineClipKey, makeInlineCurveKey, normalizeWrapMode,
-  PLAYBACK_SPEEDS, resolveInlineClipDuration, roundTime, snapTime, toCanonicalAssetPath,
+  PLAYBACK_SPEEDS, resolveInlineClipDuration, snapTime, toCanonicalAssetPath,
   TRACK_META, type TimelineHashColor, type TrackKind, type TrackScope,
 } from './timelineTypes';
 import { resolveInputLiveTargetId, useTimelineLiveLink } from './useTimelineLiveLink';
@@ -98,12 +102,7 @@ interface ExpandedInlineClipInfo {
 }
 
 const SPEED_OPTIONS = PLAYBACK_SPEEDS.map((sp) => ({ value: String(sp), label: `${sp}x` }));
-const SNAP_OPTIONS = [
-  { value: 'frame', step: TIMELINE_FRAME_SEC, label: '1f' },
-  { value: '0.05', step: 0.05, label: '3f · 0.05s' },
-  { value: '0.1', step: 0.1, label: '6f · 0.10s' },
-  { value: '0.25', step: 0.25, label: '15f · 0.25s' },
-] as const;
+const SNAP_OPTIONS = FRAME_SNAP_OPTIONS.map((f) => ({ value: String(f), label: `${f}f` }));
 
 // 60fps integer-frame ruler ladder (aligned with AnimationTimelinePanel).
 const RULER_LADDER: ReadonlyArray<{ majorFrames: number; minorFrames: number }> = [
@@ -132,14 +131,6 @@ function formatFrameTick(frame: number, majorFrames: number): string {
   const sec = Math.floor(frame / TIMELINE_FPS);
   const rem = frame % TIMELINE_FPS;
   return `${sec}:${String(rem).padStart(2, '0')}f`;
-}
-
-function snapStepToOptionValue(step: number): string {
-  if (Math.abs(step - TIMELINE_FRAME_SEC) < 0.005) return 'frame';
-  if (Math.abs(step - 0.05) < 0.01) return '0.05';
-  if (Math.abs(step - 0.1) < 0.02) return '0.1';
-  if (Math.abs(step - 0.25) < 0.02) return '0.25';
-  return '0.05';
 }
 
 function bindDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent | null) => void): () => void {
@@ -449,17 +440,17 @@ export function TimelineSequencerPanel() {
       const curDoc = useEditorStore.getState().document as TimelineData | null;
       if (!curDoc || !st.playing) return;
       const curDur = typeof curDoc.duration === 'number' && Number.isFinite(curDoc.duration) && curDoc.duration > 0 ? curDoc.duration : 0;
-      const totalDur = Math.max(TIMELINE_FRAME_SEC, curDur || computeTimelineDuration(curDoc, st.animDurations));
+      const totalDur = frameToSec(Math.max(1, secToFrame(curDur || computeTimelineDuration(curDoc, st.animDurations))));
       let next = st.currentTime + dt * st.speed;
       if (next >= totalDur) {
         if (normalizeWrapMode(curDoc.wrap) === 'Loop') {
           next %= totalDur;
         } else {
-          st.finishPlaybackAt(roundTime(totalDur));
+          st.finishPlaybackAt(totalDur);
           return;
         }
       }
-      useTimelineStore.setState({ currentTime: roundTime(next) });
+      useTimelineStore.setState({ currentTime: next });
       if (useTimelineStore.getState().playing) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -512,6 +503,76 @@ export function TimelineSequencerPanel() {
         e.preventDefault();
         if (el?.tagName === 'BUTTON') el.blur();
         useTimelineStore.getState().togglePlaying();
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const curDoc = useEditorStore.getState().document as TimelineData | null;
+        const curSel = useTimelineStore.getState().selection;
+        if (!curDoc) return;
+        const deltaF = e.key === 'ArrowRight' ? 1 : -1;
+        if (curSel.kind === 'event') {
+          const tr = getTrackAtScope(curDoc, curSel.scope, curSel.trackIdx);
+          const ev = tr?.kind === 'event' ? tr.events?.[curSel.itemIdx] : undefined;
+          if (!ev) return;
+          e.preventDefault();
+          const curF = secToFrame(ev.t);
+          const nextF = Math.max(0, curF + deltaF);
+          if (nextF === curF) return;
+          mutateTrack(curSel.scope, curSel.trackIdx, (track) => {
+            if (track.kind !== 'event' || !track.events?.[curSel.itemIdx]) return track;
+            const events = track.events.slice();
+            events[curSel.itemIdx] = { ...events[curSel.itemIdx], t: frameToSec(nextF) };
+            return { ...track, events };
+          }, true);
+        } else if (curSel.kind === 'window') {
+          const tr = getTrackAtScope(curDoc, curSel.scope, curSel.trackIdx);
+          const win = tr?.kind === 'window' ? tr.windows?.[curSel.itemIdx] : undefined;
+          if (!win) return;
+          e.preventDefault();
+          const startF = secToFrame(win.start);
+          const endF = Math.max(startF, secToFrame(win.end));
+          const durF = endF - startF;
+          const nextStartF = Math.max(0, startF + deltaF);
+          if (nextStartF === startF) return;
+          mutateTrack(curSel.scope, curSel.trackIdx, (track) => {
+            if (track.kind !== 'window' || !track.windows?.[curSel.itemIdx]) return track;
+            const windows = track.windows.slice();
+            windows[curSel.itemIdx] = { ...windows[curSel.itemIdx], start: frameToSec(nextStartF), end: frameToSec(nextStartF + durF) };
+            return { ...track, windows };
+          }, true);
+        } else if (curSel.kind === 'animationClip') {
+          const tr = getTrackAtScope(curDoc, curSel.inputIdx, curSel.trackIdx);
+          const clip = tr?.kind === 'animation' ? tr.clips?.[curSel.itemIdx] : undefined;
+          if (!clip) return;
+          e.preventDefault();
+          const startF = secToFrame(clip.start);
+          const nextStartF = Math.max(0, startF + deltaF);
+          if (nextStartF === startF) return;
+          mutateTrack<TimelineAnimationTrackData>(curSel.inputIdx, curSel.trackIdx, (track) => {
+            const clips = (track.clips ?? []).slice();
+            if (!clips[curSel.itemIdx]) return track;
+            clips[curSel.itemIdx] = { ...clips[curSel.itemIdx], start: frameToSec(nextStartF) };
+            return { ...track, clips };
+          }, true);
+        } else if (curSel.kind === 'inlineAnimKeys') {
+          const entry = useEditorStore.getState().getDocumentEntry(curSel.animPath);
+          const animDoc = entry?.kind === 'anim' ? (entry.document as AnimationClipData | null) : null;
+          if (!animDoc || curSel.selectedKeys.length === 0) return;
+          e.preventDefault();
+          let minF = Infinity;
+          for (const r of curSel.selectedKeys) {
+            const k = animDoc.tracks?.[r.trackIndex]?.curve?.keys?.[r.keyIndex];
+            if (k) minF = Math.min(minF, secToFrame(k.t));
+          }
+          if (deltaF < 0 && (!Number.isFinite(minF) || minF <= 0)) return;
+          let nextRefs = curSel.selectedKeys;
+          const ok = mutateInlineAnimDoc(curSel.animPath, (prev) => {
+            const res = moveKeyframesByDelta(prev, curSel.selectedKeys, deltaF);
+            nextRefs = res.nextRefs;
+            return res.nextClip;
+          }, { recordUndo: true });
+          if (ok) {
+            useTimelineStore.getState().setSelection({ ...curSel, selectedKeys: nextRefs });
+          }
+        }
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === ',' || e.key === 'ArrowLeft')) {
         e.preventDefault();
         useTimelineStore.getState().stepFrame(-1);
@@ -637,7 +698,7 @@ export function TimelineSequencerPanel() {
   }, [blurActiveEditable]);
 
   const collectSnapTargets = useCallback((exclude?: { kind: DragItemKind; scope: TrackScope; trackIdx: number; itemIdx: number }): number[] => {
-    const targets: number[] = [0, explicitDuration, useTimelineStore.getState().currentTime];
+    const targets: number[] = [0, frameToSec(secToFrame(explicitDuration)), frameToSec(secToFrame(useTimelineStore.getState().currentTime))];
     const curDoc = useEditorStore.getState().document as TimelineData | null;
     const animDurs = useTimelineStore.getState().animDurations;
     if (!curDoc) return targets;
@@ -647,20 +708,21 @@ export function TimelineSequencerPanel() {
         if (tr.kind === 'animation') {
           (tr.clips ?? []).forEach((c, iIdx) => {
             if (exclude?.kind === 'animationClip' && exclude.scope === scope && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
-            const s = Math.max(0, c.start || 0);
-            const dur = Math.max(0.05, c.duration > 0 ? c.duration : (animDurs[toCanonicalAssetPath(c.clip)] ?? 0.5));
-            targets.push(s, roundTime(s + dur));
+            const sF = secToFrame(c.start);
+            const durF = Math.max(1, secToFrame(c.duration > 0 ? c.duration : (animDurs[toCanonicalAssetPath(c.clip)] ?? 0.5)));
+            targets.push(frameToSec(sF), frameToSec(sF + durF));
           });
         } else if (tr.kind === 'window') {
           (tr.windows ?? []).forEach((w, iIdx) => {
             if (exclude?.kind === 'window' && exclude.scope === scope && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
-            const s = Math.max(0, w.start || 0);
-            targets.push(s, Math.max(s + 0.02, w.end || s + 0.02));
+            const sF = secToFrame(w.start);
+            const eF = Math.max(sF, secToFrame(w.end));
+            targets.push(frameToSec(sF), frameToSec(eF));
           });
         } else {
           (tr.events ?? []).forEach((ev, iIdx) => {
             if (exclude?.kind === 'event' && exclude.scope === scope && exclude.trackIdx === tIdx && exclude.itemIdx === iIdx) return;
-            targets.push(Math.max(0, ev.t || 0));
+            targets.push(frameToSec(secToFrame(ev.t)));
           });
         }
       });
@@ -674,11 +736,12 @@ export function TimelineSequencerPanel() {
   const commitItemBounds = useCallback((
     kind: DragItemKind, scope: TrackScope, trackIdx: number, itemIdx: number, rawStart: number, rawEnd: number, isResize: boolean,
   ) => {
-    const nextStart = clampTime(rawStart, 0);
+    const startF = secToFrame(rawStart);
+    const nextStart = frameToSec(startF);
     if (kind === 'event') {
       mutateTrack(scope, trackIdx, (tr) => {
         if (tr.kind !== 'event' || !tr.events?.[itemIdx]) return tr;
-        if (Math.abs(nextStart - (tr.events[itemIdx].t || 0)) < 1e-4) return tr;
+        if (secToFrame(tr.events[itemIdx].t) === startF) return tr;
         const events = tr.events.slice();
         events[itemIdx] = { ...events[itemIdx], t: nextStart };
         return { ...tr, events };
@@ -691,19 +754,21 @@ export function TimelineSequencerPanel() {
         const clips = (tr.clips ?? []).slice();
         const c = clips[itemIdx];
         if (!c) return tr;
-        const nextDur = isResize ? clampTime(Math.max(0.05, rawEnd - nextStart), 0.05) : c.duration;
-        if (Math.abs(nextStart - (c.start || 0)) < 1e-4 && Math.abs(nextDur - c.duration) < 1e-4) return tr;
+        const nextDurF = Math.max(1, secToFrame(rawEnd) - startF);
+        const nextDur = isResize ? frameToSec(nextDurF) : c.duration;
+        if (secToFrame(c.start) === startF && (!isResize || secToFrame(c.duration) === nextDurF)) return tr;
         clips[itemIdx] = { ...c, start: nextStart, duration: nextDur };
         return { ...tr, clips };
       }, true);
       return;
     }
 
-    const nextEnd = clampTime(Math.max(nextStart + 0.02, rawEnd), nextStart + 0.02);
+    const endF = Math.max(startF, secToFrame(rawEnd));
+    const nextEnd = frameToSec(endF);
     mutateTrack(scope, trackIdx, (tr) => {
       if (tr.kind !== 'window' || !tr.windows?.[itemIdx]) return tr;
       const w = tr.windows[itemIdx];
-      if (Math.abs(nextStart - (w.start || 0)) < 1e-4 && Math.abs(nextEnd - (w.end || 0)) < 1e-4) return tr;
+      if (secToFrame(w.start) === startF && secToFrame(w.end) === endF) return tr;
       const windows = tr.windows.slice();
       windows[itemIdx] = { ...w, start: nextStart, end: nextEnd };
       return { ...tr, windows };
@@ -732,15 +797,17 @@ export function TimelineSequencerPanel() {
     }
 
     const startClientX = e.clientX;
-    const origStart = item.start;
-    const origEnd = item.end;
-    const origDur = Math.max(0.02, origEnd - origStart);
-    const minDur = item.kind === 'window' ? 0.02 : 0.05;
+    const origStartF = secToFrame(item.start);
+    const minDurF = item.kind === 'window' ? 0 : 1;
+    const origEndF = Math.max(origStartF + minDurF, secToFrame(item.end));
+    const origDurF = origEndF - origStartF;
+    const origStartSec = frameToSec(origStartF);
+    const origEndSec = frameToSec(origEndF);
     const snapTargets = collectSnapTargets(item);
 
     let moved = false;
-    let latestStart = origStart;
-    let latestEnd = origEnd;
+    let latestStart = origStartSec;
+    let latestEnd = origEndSec;
 
     activeDragCleanupRef.current?.();
     window.document.body.style.cursor = mode === 'move' ? 'grabbing' : 'ew-resize';
@@ -759,36 +826,41 @@ export function TimelineSequencerPanel() {
         const thresholdSec = 8 / st.pxPerSec;
 
         if (item.kind === 'event') {
-          const snapped = snapTime(Math.max(0, origStart + dt), useSnap, st.snapStep, snapTargets, thresholdSec);
+          const snapped = snapTime(Math.max(0, origStartSec + dt), useSnap, st.snapFrames, snapTargets, thresholdSec);
           latestStart = snapped.time;
           latestEnd = snapped.time;
           setSnapGuide(snapped.guide);
         } else if (mode === 'move') {
-          const rawStart = Math.max(0, origStart + dt);
-          const rawEnd = rawStart + origDur;
-          const leadSnap = snapTime(rawStart, useSnap, st.snapStep, snapTargets, thresholdSec);
-          const trailSnap = snapTime(rawEnd, useSnap, st.snapStep, snapTargets, thresholdSec);
+          const rawStart = Math.max(0, origStartSec + dt);
+          const rawEnd = rawStart + origDurF / EDITOR_FPS;
+          const leadSnap = snapTime(rawStart, useSnap, st.snapFrames, snapTargets, thresholdSec);
+          const trailSnap = snapTime(rawEnd, useSnap, st.snapFrames, snapTargets, thresholdSec);
           if (trailSnap.guide !== null && (leadSnap.guide === null || Math.abs(trailSnap.time - rawEnd) < Math.abs(leadSnap.time - rawStart))) {
-            latestStart = roundTime(Math.max(0, trailSnap.time - origDur));
-            latestEnd = roundTime(latestStart + origDur);
+            const nextStartF = Math.max(0, secToFrame(trailSnap.time) - origDurF);
+            latestStart = frameToSec(nextStartF);
+            latestEnd = frameToSec(nextStartF + origDurF);
             setSnapGuide(trailSnap.guide);
           } else {
-            latestStart = leadSnap.time;
-            latestEnd = roundTime(latestStart + origDur);
+            const nextStartF = secToFrame(leadSnap.time);
+            latestStart = frameToSec(nextStartF);
+            latestEnd = frameToSec(nextStartF + origDurF);
             setSnapGuide(leadSnap.guide);
           }
         } else if (mode === 'resize-left') {
-          const maxStart = Math.max(0, origEnd - minDur);
-          const rawStart = Math.max(0, Math.min(maxStart, origStart + dt));
-          const snapped = snapTime(rawStart, useSnap, st.snapStep, snapTargets, thresholdSec);
-          latestStart = clampTime(Math.min(maxStart, snapped.time), 0);
-          latestEnd = origEnd;
+          const maxStartF = Math.max(0, origEndF - minDurF);
+          const rawStart = Math.max(0, Math.min(frameToSec(maxStartF), origStartSec + dt));
+          const snapped = snapTime(rawStart, useSnap, st.snapFrames, snapTargets, thresholdSec);
+          const nextStartF = Math.min(maxStartF, secToFrame(snapped.time));
+          latestStart = frameToSec(nextStartF);
+          latestEnd = origEndSec;
           setSnapGuide(snapped.guide);
         } else {
-          const rawEnd = Math.max(origStart + minDur, origEnd + dt);
-          const snapped = snapTime(rawEnd, useSnap, st.snapStep, snapTargets, thresholdSec);
-          latestStart = origStart;
-          latestEnd = clampTime(Math.max(origStart + minDur, snapped.time), origStart + minDur);
+          const minEndF = origStartF + minDurF;
+          const rawEnd = Math.max(frameToSec(minEndF), origEndSec + dt);
+          const snapped = snapTime(rawEnd, useSnap, st.snapFrames, snapTargets, thresholdSec);
+          const nextEndF = Math.max(minEndF, secToFrame(snapped.time));
+          latestStart = origStartSec;
+          latestEnd = frameToSec(nextEndF);
           setSnapGuide(snapped.guide);
         }
 
@@ -992,9 +1064,10 @@ export function TimelineSequencerPanel() {
     const tr = doc?.inputs?.[inputIdx]?.tracks?.[trackIdx];
     const clip = tr?.kind === 'animation' ? tr.clips?.[itemIdx] : undefined;
     const tx = clip ? createInlineClipTimeTransform(clip) : null;
+    const playheadFrame = secToFrame(useTimelineStore.getState().currentTime);
     const t0 = tx && Math.abs(tx.speedScale) > 1e-6
-      ? animRoundTime(Math.max(0, tx.toAnimTime(useTimelineStore.getState().currentTime)))
-      : animRoundTime(Math.max(0, clip?.clipIn ?? 0));
+      ? frameToSec(Math.max(0, Math.round(tx.displayFrameToAnimFrame!(playheadFrame))))
+      : frameToSec(secToFrame(clip?.clipIn ?? 0));
 
     const firstIdx = curTracks.length;
     const newTracks: AnimationTrackData[] = toAdd.map(({ property: clean, type }) => {
@@ -1012,7 +1085,7 @@ export function TimelineSequencerPanel() {
 
     mutateInlineAnimDoc(animPath, (prev) => ({
       ...prev,
-      duration: Math.max(prev.duration || 0, t0),
+      duration: typeof prev.duration === 'number' && prev.duration > 0 ? Math.max(prev.duration, t0) : prev.duration,
       tracks: [...(prev.tracks ?? []), ...newTracks],
     }), { recordUndo: true });
 
@@ -1073,18 +1146,16 @@ export function TimelineSequencerPanel() {
     e.preventDefault();
     activeDragCleanupRef.current?.();
     tl.setPlaying(false);
-    const apply = (cx: number, shiftKey: boolean) => {
+    const apply = (cx: number, altKey: boolean) => {
       const raw = xToTime(cx - rectLeft);
       const st = useTimelineStore.getState();
-      const next = shiftKey
-        ? snapTime(raw, true, st.snapStep, [], 0).time
-        : roundTime(raw);
+      const next = snapTime(raw, st.snapEnabled && !altKey, st.snapFrames, [], 0).time;
       st.setCurrentTime(next);
     };
-    apply(e.clientX, e.shiftKey);
+    apply(e.clientX, e.altKey);
     let cleanup: () => void = () => {};
     cleanup = bindDrag(
-      (ev) => apply(ev.clientX, ev.shiftKey),
+      (ev) => apply(ev.clientX, ev.altKey),
       () => {
         if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
       },
@@ -1099,7 +1170,7 @@ export function TimelineSequencerPanel() {
     e.preventDefault();
     activeDragCleanupRef.current?.();
     const rectLeft = rulerHostRef.current?.getBoundingClientRect().left ?? 0;
-    const initialDur = explicitDuration;
+    const initialDur = frameToSec(Math.max(1, secToFrame(explicitDuration)));
     let latestDur = initialDur;
     window.document.body.style.cursor = 'ew-resize';
     window.document.body.style.userSelect = 'none';
@@ -1109,9 +1180,9 @@ export function TimelineSequencerPanel() {
     cleanup = bindDrag(
       (ev) => {
         const rawT = xToTime(ev.clientX - rectLeft);
-        const snapFrames = ev.shiftKey ? 1 : (minorFrames > 0 ? minorFrames : 1);
-        const snappedF = Math.max(1, Math.round((rawT * TIMELINE_FPS) / snapFrames) * snapFrames);
-        latestDur = roundTime(Math.max(TIMELINE_FRAME_SEC, snappedF / TIMELINE_FPS));
+        const st = useTimelineStore.getState();
+        const stepF = st.snapEnabled && !ev.altKey && !ev.shiftKey ? st.snapFrames : 1;
+        latestDur = frameToSec(snapFrame(rawT * TIMELINE_FPS, stepF, 1));
         setDraftDuration(latestDur);
       },
       (ev) => {
@@ -1119,7 +1190,7 @@ export function TimelineSequencerPanel() {
         window.document.body.style.cursor = '';
         window.document.body.style.userSelect = '';
         if (isMountedRef.current) setDraftDuration(null);
-        if (ev !== null && Math.abs(latestDur - initialDur) > 1e-5) {
+        if (ev !== null && secToFrame(latestDur) !== secToFrame(initialDur)) {
           updateTimelineDoc((prev) => ({ ...prev, duration: latestDur }), true);
         }
       },
@@ -1130,7 +1201,7 @@ export function TimelineSequencerPanel() {
   const clientXToLaneTime = (clientX: number, laneEl: HTMLElement): number => {
     const rect = laneEl.getBoundingClientRect();
     const rawT = Math.max(0, xToTime(clientX - rect.left));
-    return tl.snapEnabled ? snapTime(rawT, true, tl.snapStep, [], 0).time : roundTime(rawT);
+    return snapTime(rawT, tl.snapEnabled, tl.snapFrames, [], 0).time;
   };
 
   const onTrackDoubleClick = (e: React.MouseEvent<HTMLDivElement>, scope: TrackScope, trackIdx: number, track: TimelineTrackData) => {
@@ -1158,16 +1229,19 @@ export function TimelineSequencerPanel() {
       const entry = resolveSharedAnimEntry(animPath);
       const animDoc = entry && entry.kind === 'anim' && entry.document !== null ? (entry.document as AnimationClipData) : null;
       const fallbackDur = (animDoc && animDoc.duration > 0 ? animDoc.duration : 0) || tl.animDurations[animPath] || 0.5;
-      const origStart = Math.max(0, clip.start || 0);
-      const origDur = resolveInlineClipDuration(clip, fallbackDur);
-      const origEnd = roundTime(origStart + Math.max(0.05, origDur));
+      const origStartF = secToFrame(clip.start);
+      const origDurF = Math.max(1, secToFrame(resolveInlineClipDuration(clip, fallbackDur)));
+      const origStart = frameToSec(origStartF);
+      const origEnd = frameToSec(origStartF + origDurF);
       const preview = resolvePreview('animationClip', inputIdx, trackIdx, itemIdx, origStart, origEnd);
+      const activeStartF = secToFrame(preview.start);
+      const activeDurF = Math.max(1, secToFrame(preview.end) - activeStartF);
+      const activeStart = frameToSec(activeStartF);
+      const activeDur = frameToSec(activeDurF);
+      const activeEnd = frameToSec(activeStartF + activeDurF);
       const liveClip: TimelineAnimationClipData = preview.dragging
-        ? { ...clip, start: preview.start, duration: clip.duration > 0 ? Math.max(0.05, preview.end - preview.start) : clip.duration }
+        ? { ...clip, start: activeStart, duration: clip.duration > 0 ? activeDur : clip.duration }
         : clip;
-      const activeStart = preview.start;
-      const activeDur = Math.max(0.05, preview.end - preview.start);
-      const activeEnd = roundTime(activeStart + activeDur);
       out.push({
         inputIdx,
         trackIdx,
@@ -1213,8 +1287,17 @@ export function TimelineSequencerPanel() {
     if (!primaryKey) return;
 
     const startClientX = e.clientX;
-    const origDisplayT = info.timeTransform.toDisplayTime(primaryKey.t);
-    const snapTargets = [0, info.activeStart, info.activeEnd, explicitDuration, useTimelineStore.getState().currentTime];
+    const origKeyFrame = secToFrame(primaryKey.t);
+    const origDisplayFrame = info.timeTransform.animFrameToDisplayFrame
+      ? info.timeTransform.animFrameToDisplayFrame(origKeyFrame)
+      : info.timeTransform.toDisplayTime(frameToSec(origKeyFrame)) * EDITOR_FPS;
+    let minSelFrame = Infinity;
+    for (const r of dragRefs) {
+      const k = baseDoc.tracks?.[r.trackIndex]?.curve?.keys?.[r.keyIndex];
+      if (k) minSelFrame = Math.min(minSelFrame, secToFrame(k.t));
+    }
+    if (!Number.isFinite(minSelFrame)) minSelFrame = 0;
+    const snapTargetFrames = [0, secToFrame(info.activeStart), secToFrame(info.activeEnd), secToFrame(explicitDuration), secToFrame(useTimelineStore.getState().currentTime)];
     let moved = false;
     let recorded = false;
     window.document.body.style.cursor = 'ew-resize';
@@ -1233,16 +1316,27 @@ export function TimelineSequencerPanel() {
         if (!moved && Math.abs(dx) < 3) return;
         moved = true;
         const st = useTimelineStore.getState();
-        let dtDisplay = dx / st.pxPerSec;
-        if (st.snapEnabled && !ev.altKey) {
-          const snapped = snapTime(Math.max(0, origDisplayT + dtDisplay), true, st.snapStep, snapTargets, 8 / st.pxPerSec);
-          dtDisplay = snapped.time - origDisplayT;
-          setSnapGuide(snapped.guide);
-        } else {
-          setSnapGuide(null);
+        const rawDisplayFrame = Math.max(0, origDisplayFrame + (dx / st.pxPerSec) * EDITOR_FPS);
+        const useSnap = st.snapEnabled && !ev.altKey;
+        const stepF = useSnap ? st.snapFrames : 1;
+        let guideFrame: number | null = null;
+        if (useSnap) {
+          let bestDist = (8 / st.pxPerSec) * EDITOR_FPS;
+          for (let i = 0; i < snapTargetFrames.length; i++) {
+            const d = Math.abs(rawDisplayFrame - snapTargetFrames[i]);
+            if (d <= bestDist) { bestDist = d; guideFrame = snapTargetFrames[i]; }
+          }
         }
-        const deltaAnim = dtDisplay * info.timeTransform.speedScale;
-        const { nextClip, nextRefs } = moveKeyframesByDelta(baseDoc, dragRefs, deltaAnim);
+        setSnapGuide(guideFrame !== null ? frameToSec(guideFrame) : null);
+        // Map directly in frame domain and snap in the owning .anim frame domain so speed != 1 stays exact.
+        const rawAnimFrame = info.timeTransform.displayFrameToAnimFrame
+          ? info.timeTransform.displayFrameToAnimFrame(guideFrame ?? rawDisplayFrame)
+          : info.timeTransform.toAnimTime((guideFrame ?? rawDisplayFrame) / EDITOR_FPS) * EDITOR_FPS;
+        const targetAnimFrame = Number.isFinite(rawAnimFrame)
+          ? (guideFrame !== null ? Math.max(0, Math.round(rawAnimFrame)) : snapFrame(rawAnimFrame, stepF, 0))
+          : origKeyFrame;
+        const deltaFrames = Math.max(-minSelFrame, targetAnimFrame - origKeyFrame);
+        const { nextClip, nextRefs } = moveKeyframesByDelta(baseDoc, dragRefs, deltaFrames);
         const ok = mutateInlineAnimDoc(info.animPath, () => nextClip, { recordUndo: !recorded, ownerTabKey: lockedOwnerTabKey });
         if (!ok) return;
         recorded = true;
@@ -1278,10 +1372,14 @@ export function TimelineSequencerPanel() {
       useEditorStore.getState().setStatus('当前动画片段 speed = 0（冻结），无法按时间轴位置插帧');
       return;
     }
-    const displayT = clientXToLaneTime(e.clientX, e.currentTarget);
-    const rawAnimT = info.timeTransform.toAnimTime(displayT);
-    if (!Number.isFinite(rawAnimT)) return;
-    const animT = animRoundTime(Math.max(0, rawAnimT));
+    const rect = e.currentTarget.getBoundingClientRect();
+    const rawDisplayFrame = Math.max(0, xToTime(e.clientX - rect.left) * EDITOR_FPS);
+    const rawAnimFrame = info.timeTransform.displayFrameToAnimFrame
+      ? info.timeTransform.displayFrameToAnimFrame(rawDisplayFrame)
+      : info.timeTransform.toAnimTime(rawDisplayFrame / EDITOR_FPS) * EDITOR_FPS;
+    if (!Number.isFinite(rawAnimFrame)) return;
+    const stepF = tl.snapEnabled && !e.altKey ? tl.snapFrames : 1;
+    const animT = frameToSec(snapFrame(rawAnimFrame, stepF, 0));
     const initVal = evaluateTrack(animTrack, animT);
     let insertedRef: KeyRef | null = null;
     mutateInlineAnimDoc(info.animPath, (prev) => {
@@ -1648,11 +1746,12 @@ export function TimelineSequencerPanel() {
               const canonicalClip = toCanonicalAssetPath(clip.clip);
               const clipKey = makeInlineClipKey(scope, trackIdx, itemIdx);
               const isClipExpanded = Boolean(tl.expandedInlineClips[clipKey]);
-              const origStart = Math.max(0, clip.start || 0);
-              const visualDur = Math.max(0.05, clip.duration > 0 ? clip.duration : (tl.animDurations[canonicalClip] ?? 0.5));
-              const origEnd = roundTime(origStart + visualDur);
+              const origStartF = secToFrame(clip.start);
+              const visualDurF = Math.max(1, secToFrame(clip.duration > 0 ? clip.duration : (tl.animDurations[canonicalClip] ?? 0.5)));
+              const origStart = frameToSec(origStartF);
+              const origEnd = frameToSec(origStartF + visualDurF);
               const { start, end, dragging } = resolvePreview('animationClip', scope, trackIdx, itemIdx, origStart, origEnd);
-              const dur = Math.max(0.05, end - start);
+              const dur = Math.max(frameToSec(1), end - start);
               const selected = sel.kind === 'animationClip' && sel.inputIdx === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
               const rawEnv = ensureEnvelope(clip.envelope);
               const env: BlendEnvelopeData = (rawEnv.easeIn > 0 || rawEnv.easeOut > 0)
@@ -1708,10 +1807,12 @@ export function TimelineSequencerPanel() {
             })}
 
             {track.kind === 'window' && (track.windows ?? []).map((win: TimelineWindowNodeData, itemIdx) => {
-              const origStart = Math.max(0, win.start || 0);
-              const origEnd = Math.max(origStart + 0.02, win.end || origStart + 0.02);
+              const origStartF = secToFrame(win.start);
+              const origEndF = Math.max(origStartF, secToFrame(win.end));
+              const origStart = frameToSec(origStartF);
+              const origEnd = frameToSec(origEndF);
               const { start, end, dragging } = resolvePreview('window', scope, trackIdx, itemIdx, origStart, origEnd);
-              const dur = Math.max(0.02, end - start);
+              const dur = Math.max(0, end - start);
               const selected = sel.kind === 'window' && sel.scope === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
               const winType = getNodeTypeId(win) || 'Window';
               const winColor = getWindowHashColor(winType);
@@ -1736,7 +1837,7 @@ export function TimelineSequencerPanel() {
                   <div
                     className={`tl-action-win${selected ? ' selected' : ''}`}
                     style={makeWindowColorVars(winColor)}
-                    title={`${label} [${start.toFixed(2)}s - ${end.toFixed(2)}s]`}
+                    title={`${label} [${formatFrameWithSec(secToFrame(start))} - ${formatFrameWithSec(secToFrame(end))}]`}
                   >
                     <span className="tl-action-title">{label}</span>
                   </div>
@@ -1747,7 +1848,7 @@ export function TimelineSequencerPanel() {
             })}
 
             {track.kind === 'event' && (track.events ?? []).map((ev: TimelineEventNodeData, itemIdx) => {
-              const origT = Math.max(0, ev.t || 0);
+              const origT = frameToSec(secToFrame(ev.t));
               const { start: t, dragging } = resolvePreview('event', scope, trackIdx, itemIdx, origT, origT);
               const selected = sel.kind === 'event' && sel.scope === scope && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
               const label = String(ev.$type ?? ev.type ?? 'Event');
@@ -1758,7 +1859,7 @@ export function TimelineSequencerPanel() {
                   key={itemIdx}
                   className={`tl-event-wrap${selected ? ' selected' : ''}${dragging ? ' dragging' : ''}`}
                   style={{ left: timeToX(t) }}
-                  title={`${label} @ ${t.toFixed(3)}s`}
+                  title={`${label} @ ${formatFrameWithSec(secToFrame(t))}`}
                   onClick={(e) => e.stopPropagation()}
                   onDoubleClick={(e) => e.stopPropagation()}
                   onPointerDown={(e) => {
@@ -1807,7 +1908,7 @@ export function TimelineSequencerPanel() {
                       <Badge size="xs" variant="light" color={isZeroSpeed ? 'yellow' : 'teal'} ff="monospace" style={{ flexShrink: 0 }}>
                         {isZeroSpeed
                           ? 'speed=0 · 冻结'
-                          : `speed=${info.timeTransform.speedScale}x${info.clip.clipIn ? ` · in=${info.clip.clipIn}s` : ''}`}
+                          : `speed=${info.timeTransform.speedScale}x${info.clip.clipIn ? ` · in=${formatFrame(secToSignedFrame(info.clip.clipIn))}` : ''}`}
                       </Badge>
                     )}
                     {!info.entry && (
@@ -1854,7 +1955,8 @@ export function TimelineSequencerPanel() {
                       >
                         <div className="tl-inline-window-band" style={{ left: windowLeft, width: windowWidth }} />
                         {(animTrack.curve?.keys ?? []).map((k, ki) => {
-                          const displayT = info.timeTransform.toDisplayTime(k.t);
+                          const keyFrame = secToFrame(k.t);
+                          const displayT = info.timeTransform.toDisplayTime(frameToSec(keyFrame));
                           if (!Number.isFinite(displayT)) return null;
                           const inside = isDisplayTimeInsideClip(displayT, info.clip, info.effectiveAnimDur);
                           const ref: KeyRef = { trackIndex: animTrackIdx, keyIndex: ki };
@@ -1864,7 +1966,7 @@ export function TimelineSequencerPanel() {
                               key={ki}
                               className={`anim-key-diamond${inside ? '' : ' tl-inline-key-outside'}`}
                               data-dragging={isKeySel && draggingInlineKey ? 'true' : undefined}
-                              title={`${animTrack.property} @ ${k.t.toFixed(3)}s (时间轴 ${displayT.toFixed(3)}s · ${toUiInterpMode(k)})${inside ? '' : ' · 有效播放区间外'}`}
+                              title={`${animTrack.property} @ ${formatFrameWithSec(keyFrame)} (时间轴 ${formatFrameWithSec(secToFrame(displayT))} · ${toUiInterpMode(k)})${inside ? '' : ' · 有效播放区间外'}`}
                               onClick={isZeroSpeed ? undefined : (e) => e.stopPropagation()}
                               onDoubleClick={isZeroSpeed ? undefined : (e) => e.stopPropagation()}
                               onPointerDown={isZeroSpeed ? undefined : (e) => {
@@ -1928,6 +2030,7 @@ export function TimelineSequencerPanel() {
                           customYRange={inlineCustomYRanges[curveKey] ?? null}
                           selectedKeys={clipSelectedKeys}
                           dimmed={Boolean(track.muted)}
+                          snapFrames={tl.snapEnabled ? tl.snapFrames : 1}
                           ownerTabKey={activeAssetPath ? canonicalDocKey(activeAssetPath) : undefined}
                           timeTransform={info.timeTransform}
                           onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
@@ -2006,27 +2109,20 @@ export function TimelineSequencerPanel() {
           </Tooltip>
         </Group>
 
-        <Group gap={3} wrap="nowrap" style={{ flexShrink: 0 }}>
-          <NumberInput
-            w={54}
-            min={0}
-            step={0.01}
-            decimalScale={2}
+        <Group gap={4} wrap="nowrap" style={{ flexShrink: 0 }}>
+          <FrameNumberInput
+            w={56}
             hideControls
-            value={Number(tl.currentTime.toFixed(2))}
-            styles={{ input: { fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', paddingLeft: 5, paddingRight: 5 } }}
-            onChange={(val) => {
-              if (val === '' || val === '-' || val === '.') return;
-              const n = typeof val === 'number' ? val : Number(val);
-              if (Number.isFinite(n)) {
-                tl.setPlaying(false);
-                tl.setCurrentTime(roundTime(n));
-              }
+            showSecHint={false}
+            valueSec={tl.currentTime}
+            onChangeSec={(sec) => {
+              tl.setPlaying(false);
+              tl.setCurrentTime(sec);
             }}
-            aria-label="当前时间"
+            ariaLabel="当前时间帧"
           />
           <Text size="xs" ff="monospace" c="dimmed" style={{ whiteSpace: 'nowrap', fontSize: 11 }}>
-            /{effectiveDuration.toFixed(2)}s
+            /{formatFrame(secToFrame(effectiveDuration))} ({formatSecShort(tl.currentTime)}/{formatSecShort(effectiveDuration)})
           </Text>
         </Group>
 
@@ -2060,7 +2156,7 @@ export function TimelineSequencerPanel() {
         <Divider orientation="vertical" h={14} style={{ flexShrink: 0 }} />
 
         <Group gap={3} wrap="nowrap" style={{ flexShrink: 0 }}>
-          <Tooltip label="磁吸对齐（网格 + 边缘吸附，拖动时按住 Alt 临时关闭）">
+          <Tooltip label="磁吸对齐（网格 + 边缘吸附，拖动时按住 Alt 临时切回 1f）">
             <Button
               variant={tl.snapEnabled ? 'light' : 'default'}
               color={tl.snapEnabled ? 'indigo' : undefined}
@@ -2071,22 +2167,19 @@ export function TimelineSequencerPanel() {
               吸附
             </Button>
           </Tooltip>
-          <Tooltip label="吸附网格步长">
+          <Tooltip label="吸附帧步长">
             <Select
-              w={86}
+              w={58}
               disabled={!tl.snapEnabled}
               allowDeselect={false}
               withCheckIcon={false}
               rightSectionWidth={18}
-              data={SNAP_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
-              value={snapStepToOptionValue(tl.snapStep)}
+              data={SNAP_OPTIONS}
+              value={String(tl.snapFrames)}
               styles={{ input: { fontFamily: 'var(--font-mono)', paddingLeft: 6, paddingRight: 18 } }}
-              comboboxProps={{ width: 108, zIndex: 1350, shadow: 'sm' }}
-              onChange={(val) => {
-                const found = SNAP_OPTIONS.find((o) => o.value === val);
-                if (found) tl.setSnapStep(found.step);
-              }}
-              aria-label="吸附步长"
+              comboboxProps={{ width: 72, zIndex: 1350, shadow: 'sm' }}
+              onChange={(val) => { if (val) tl.setSnapFrames(Number(val)); }}
+              aria-label="吸附帧步长"
             />
           </Tooltip>
         </Group>
@@ -2250,7 +2343,7 @@ export function TimelineSequencerPanel() {
               className="anim-duration-handle"
               data-dragging={draftDuration !== null ? 'true' : undefined}
               style={{ left: timeToX(effectiveDuration) - 5 }}
-              title={`拖动调整时间轴时长 (当前 ${effectiveDuration.toFixed(2)}s · ${Math.round(effectiveDuration * TIMELINE_FPS)}f)`}
+              title={`拖动调整时间轴时长 (当前 ${formatFrameWithSec(secToFrame(effectiveDuration))})`}
               onPointerDown={startDurationDrag}
             />
 
@@ -2259,7 +2352,7 @@ export function TimelineSequencerPanel() {
                 className="anim-duration-hud"
                 style={{ left: Math.max(8, Math.min(rulerWidth - 110, timeToX(effectiveDuration) + 10)) }}
               >
-                {effectiveDuration.toFixed(2)}s ({Math.round(effectiveDuration * TIMELINE_FPS)}f)
+                {formatFrameWithSec(secToFrame(effectiveDuration))}
               </div>
             )}
 
@@ -2580,7 +2673,7 @@ export function TimelineSequencerPanel() {
             <div
               className="tl-duration-line"
               style={{ left: timeToX(effectiveDuration) }}
-              title={`总时长 ${effectiveDuration.toFixed(2)}s`}
+              title={`总时长 ${formatFrameWithSec(secToFrame(effectiveDuration))}`}
             />
 
             {/* Live Magnet Snap Guide Line */}
@@ -2695,7 +2788,7 @@ export function TimelineSequencerPanel() {
               const track = getTrackAtScope(doc, target.scope, target.trackIdx);
               if (!track) return null;
 
-              const timeLabel = `${target.clickTime.toFixed(2)}s`;
+              const timeLabel = formatFrameWithSec(secToFrame(target.clickTime));
 
               if (track.kind === 'animation' && target.scope !== 'global') {
                 const inputIdx = target.scope;

@@ -1,12 +1,14 @@
 import { useMemo, type ReactNode } from 'react';
 import {
-  Badge, Button, Divider, Group, NumberInput, ScrollArea, SegmentedControl, Select, Stack, Text, Tooltip,
+  Badge, Button, Divider, Group, ScrollArea, SegmentedControl, Select, Stack, Text, Tooltip,
 } from '@mantine/core';
 import { KeyRound, Trash2 } from 'lucide-react';
 import { AnimValueInput } from '../../components/AnimValueInput';
+import { FrameNumberInput } from '../../components/FrameNumberInput';
 import type { AnimationClipData, EaseType, KeyframeData, KnownValueType } from '../../types/assets';
+import { secToFrame } from '../../utils/frameTime';
 import {
-  applyUiInterpMode, deleteKeyframes, EASE_TYPES, evaluateEase, roundTime, toUiInterpMode, trackColor,
+  applyUiInterpMode, deleteKeyframes, EASE_TYPES, evaluateEase, toUiInterpMode, trackColor,
   type KeyRef, type UiInterpMode,
 } from './animationEval';
 
@@ -78,21 +80,31 @@ export function AnimKeyframeDetailView({
       const tracks = [...(prev.tracks ?? [])];
       const tr = tracks[ti];
       if (!tr?.curve?.keys?.[ki]) return prev;
-      const tagged = tr.curve.keys.map((k, idx) => ({
-        origIdx: idx,
-        key: idx === ki ? updater(k) : k,
-      }));
-      const nextKey = tagged[ki].key;
+      const nextKey = updater(tr.curve.keys[ki]);
+      const targetFrame = secToFrame(nextKey.t);
+      // Overwrite any colliding key on targetFrame so a track keeps at most 1 key per integer frame.
+      const tagged = tr.curve.keys
+        .map((k, idx) => ({ origIdx: idx, key: idx === ki ? nextKey : k }))
+        .filter((item) => item.origIdx === ki || secToFrame(item.key.t) !== targetFrame);
       tagged.sort((a, b) => a.key.t - b.key.t);
       const indexMap = new Map<number, number>();
       tagged.forEach((item, newIdx) => indexMap.set(item.origIdx, newIdx));
-      remappedSelected = selectedKeys.map((r) => (
-        r.trackIndex === ti ? { trackIndex: ti, keyIndex: indexMap.get(r.keyIndex) ?? r.keyIndex } : r
-      ));
+      const nextSel: KeyRef[] = [];
+      for (const r of selectedKeys) {
+        if (r.trackIndex !== ti) { nextSel.push(r); continue; }
+        const mapped = indexMap.get(r.keyIndex);
+        if (mapped !== undefined) nextSel.push({ trackIndex: ti, keyIndex: mapped });
+      }
+      remappedSelected = nextSel;
       tracks[ti] = { ...tr, curve: { ...tr.curve, keys: tagged.map((x) => x.key) } };
-      return { ...prev, duration: Math.max(prev.duration || 0, nextKey.t), tracks };
+      const nextDuration = typeof prev.duration === 'number' && prev.duration > 0 ? Math.max(prev.duration, nextKey.t) : prev.duration;
+      return { ...prev, duration: nextDuration, tracks };
     });
-    if (remappedSelected && (remappedSelected as KeyRef[]).some((r, idx) => r.keyIndex !== selectedKeys[idx]?.keyIndex)) {
+    if (
+      remappedSelected
+      && ((remappedSelected as KeyRef[]).length !== selectedKeys.length
+        || (remappedSelected as KeyRef[]).some((r, idx) => r.keyIndex !== selectedKeys[idx]?.keyIndex))
+    ) {
       onSelectKeys(remappedSelected);
     }
     onAfterMutate?.();
@@ -169,19 +181,13 @@ export function AnimKeyframeDetailView({
                   <Text size="xs" ff="monospace" fw={500} truncate>{primaryTrack.property}</Text>
                 </Tooltip>
               </PropRow>
-              <PropRow label="时间 (s)">
-                <NumberInput
-                  value={Number(primaryKey.t.toFixed(4))}
-                  min={0}
-                  step={0.01}
-                  decimalScale={4}
+              <PropRow label="时间">
+                <FrameNumberInput
+                  valueSec={primaryKey.t}
+                  minFrames={0}
                   hideControls
-                  styles={{ input: { fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums' } }}
-                  onChange={(val) => {
-                    if (val === '' || val === '-' || val === '.') return;
-                    const n = typeof val === 'number' ? val : Number(val);
-                    if (Number.isFinite(n)) updateKey(primary.trackIndex, primary.keyIndex, (k) => ({ ...k, t: roundTime(n) }));
-                  }}
+                  ariaLabel="关键帧时间"
+                  onChangeSec={(t) => updateKey(primary.trackIndex, primary.keyIndex, (k) => ({ ...k, t }))}
                 />
               </PropRow>
               <PropRow label="数值" alignTop>

@@ -7,6 +7,7 @@ import type {
 } from '../../types/assets';
 import type { KeyRef } from '../animation/animationEval';
 import type { CurveTimeTransform } from '../animation/AnimationInlineCurveDrawer';
+import { EDITOR_FPS, frameToSec, secToFrame, secToSignedFrame, snapFrame } from '../../utils/frameTime';
 
 export type SafeWrapMode = 'Clamp' | 'Loop';
 export type TrackKind = TimelineTrackData['kind'];
@@ -108,17 +109,30 @@ export function toCanonicalAssetPath(path: string): string {
 }
 
 export const basenameOf = (path: string): string => { const n = normalizeAssetPath(path); const i = n.lastIndexOf('/'); return i >= 0 ? n.slice(i + 1) : n; };
-export const roundTime = (t: number): number => Math.round(t * 10000) / 10000;
-export const clampTime = (t: number, min = 0, max = Number.POSITIVE_INFINITY): number => (Number.isFinite(t) ? roundTime(Math.max(min, Math.min(max, t))) : min);
+export const clampTime = (t: number, min = 0, max = Number.POSITIVE_INFINITY): number => {
+  const minF = secToFrame(min);
+  const maxF = Number.isFinite(max) ? Math.max(minF, secToFrame(max)) : undefined;
+  if (!Number.isFinite(t)) return frameToSec(minF);
+  return frameToSec(snapFrame(t * EDITOR_FPS, 1, minF, maxF));
+};
 
-export function snapTime(t: number, enabled: boolean, step: number, targets: readonly number[], thresholdSec: number): { time: number; guide: number | null } {
-  const safe = Math.max(0, t);
-  if (!enabled) return { time: roundTime(safe), guide: null };
-  let best: number | null = null;
-  let dist = thresholdSec;
-  for (const cand of targets) { const d = Math.abs(safe - cand); if (d <= dist) { dist = d; best = cand; } }
-  if (best !== null) return { time: roundTime(best), guide: best };
-  return { time: step > 0 ? roundTime(Math.max(0, Math.round(safe / step) * step)) : roundTime(safe), guide: null };
+export function snapTime(t: number, enabled: boolean, snapFrames: number, targets: readonly number[], thresholdSec: number): { time: number; guide: number | null } {
+  const safeFrame = Number.isFinite(t) && t > 0 ? t * EDITOR_FPS : 0;
+  if (!enabled) return { time: frameToSec(Math.round(safeFrame)), guide: null };
+  const thresholdFrames = Number.isFinite(thresholdSec) && thresholdSec > 0 ? thresholdSec * EDITOR_FPS : 0;
+  let bestFrame: number | null = null;
+  let bestDist = thresholdFrames;
+  for (let i = 0; i < targets.length; i++) {
+    const candFrame = secToFrame(targets[i]);
+    const d = Math.abs(safeFrame - candFrame);
+    if (d <= bestDist) { bestDist = d; bestFrame = candFrame; }
+  }
+  if (bestFrame !== null) {
+    const sec = frameToSec(bestFrame);
+    return { time: sec, guide: sec };
+  }
+  const step = Number.isFinite(snapFrames) && snapFrames >= 1 ? Math.round(snapFrames) : 1;
+  return { time: frameToSec(snapFrame(safeFrame, step, 0)), guide: null };
 }
 
 export function ensureEnvelope(env?: Partial<BlendEnvelopeData> | null): BlendEnvelopeData {
@@ -205,7 +219,8 @@ export function createInput(
 }
 
 export const createAnimationClip = (start: number, duration = 0.5, clipPath = ''): TimelineAnimationClipData => ({
-  clip: toCanonicalAssetPath(clipPath), start: clampTime(start), duration: clampTime(duration, 0),
+  clip: toCanonicalAssetPath(clipPath), start: frameToSec(secToFrame(start)),
+  duration: duration > 0 ? frameToSec(Math.max(1, secToFrame(duration))) : 0,
   clipIn: 0, speed: 1, weight: 1, blend: 'Override', wrap: 'Clamp', envelope: ensureEnvelope(null),
 });
 
@@ -220,11 +235,21 @@ export function makeInlineCurveKey(clipKey: string, animProperty: string): strin
 /** Build bidirectional display<->anim time transform aligned with TimelineAnimationTrack.cs:32-78. */
 export function createInlineClipTimeTransform(clip: TimelineAnimationClipData): CurveTimeTransform {
   const speed = typeof clip.speed === 'number' && Number.isFinite(clip.speed) ? clip.speed : 1;
-  const clipIn = typeof clip.clipIn === 'number' && Number.isFinite(clip.clipIn) ? clip.clipIn : 0;
-  const start = typeof clip.start === 'number' && Number.isFinite(clip.start) ? clip.start : 0;
+  const startFrame = secToFrame(clip.start);
+  const clipInFrame = secToSignedFrame(clip.clipIn);
+  const startSec = frameToSec(startFrame);
+  // Compute displayFrame <-> animFrame directly in frame domain so speed != 1 avoids float-sec rounding drift.
+  const animFrameToDisplayFrame = (animFrame: number): number => (
+    speed === 0 ? startFrame : startFrame + (animFrame - clipInFrame) / speed
+  );
+  const displayFrameToAnimFrame = (displayFrame: number): number => (
+    clipInFrame + (displayFrame - startFrame) * speed
+  );
   return {
-    toDisplayTime: (animTime: number) => (speed === 0 ? start : start + (animTime - clipIn) / speed),
-    toAnimTime: (displayTime: number) => clipIn + (displayTime - start) * speed,
+    toDisplayTime: (animTime: number) => (speed === 0 ? startSec : animFrameToDisplayFrame(animTime * EDITOR_FPS) / EDITOR_FPS),
+    toAnimTime: (displayTime: number) => displayFrameToAnimFrame(displayTime * EDITOR_FPS) / EDITOR_FPS,
+    animFrameToDisplayFrame,
+    displayFrameToAnimFrame,
     speedScale: speed,
   };
 }
@@ -296,18 +321,18 @@ export function createEventNode(def: TimelinePolymorphicNodeSchema, t: number): 
   return {
     ...buildDefaultFieldsForNode(def),
     [TIMELINE_POLYMORPHIC_TYPE_KEY]: def.typeId,
-    t: clampTime(t),
+    t: frameToSec(secToFrame(t)),
   };
 }
 
 export function createWindowNode(def: TimelinePolymorphicNodeSchema, start: number, end?: number): TimelineWindowNodeData {
-  const s = clampTime(start);
-  const e = end !== undefined ? clampTime(Math.max(s, end), s) : clampTime(s + 0.4, s);
+  const startF = secToFrame(start);
+  const endF = end !== undefined ? Math.max(startF, secToFrame(end)) : startF + 24;
   return {
     ...buildDefaultFieldsForNode(def),
     [TIMELINE_POLYMORPHIC_TYPE_KEY]: def.typeId,
-    start: s,
-    end: e,
+    start: frameToSec(startF),
+    end: frameToSec(endF),
   };
 }
 
@@ -359,7 +384,7 @@ export function computeTimelineDuration(doc: TimelineData, animDurations?: Reado
           const clipDur = typeof c.duration === 'number' && Number.isFinite(c.duration) && c.duration > 0
             ? c.duration
             : (animDurations?.[canonical] ?? 0.5);
-          maxEnd = Math.max(maxEnd, (c.start || 0) + Math.max(0.05, clipDur));
+          maxEnd = Math.max(maxEnd, (c.start || 0) + Math.max(frameToSec(1), clipDur));
         }
       } else if (tr.kind === 'event') {
         for (const e of tr.events ?? []) maxEnd = Math.max(maxEnd, e.t || 0);

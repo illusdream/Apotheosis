@@ -9,6 +9,7 @@ import { getCompatibleLiveTargetsForInput, resolveInputLiveTargetId } from '../m
 import { useEditorStore } from '../store/editorStore';
 import { COMPOSITE_ARM_STRETCH_VALUES, type TimelineData } from '../types/assets';
 import type { LiveLinkPropertySchema } from '../types/livelink';
+import { formatFrameWithSec, secToFrame } from '../utils/frameTime';
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -424,7 +425,7 @@ export function LiveLinkPanel() {
             {liveLink.activePreview && liveLink.activePreview.mode !== 'none' && (
               <Alert color="indigo" variant="light" py={5} px={8}>
                 <Text size="xs" ff="monospace" c="indigo.8">
-                  预览中: {liveLink.activePreview.mode} · {liveLink.activePreview.target ?? '-'} · t={liveLink.activePreview.time.toFixed(2)}s · {liveLink.activePreview.playing ? '播放' : '暂停'} ({liveLink.activePreview.speed}x)
+                  预览中: {liveLink.activePreview.mode} · {liveLink.activePreview.target ?? '-'} · t={formatFrameWithSec(secToFrame(liveLink.activePreview.time))} · {liveLink.activePreview.playing ? '播放' : '暂停'} ({liveLink.activePreview.speed}x)
                 </Text>
               </Alert>
             )}

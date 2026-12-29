@@ -1,10 +1,11 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
 import { assetsApi, type BuiltinSkeletonEntry } from '../../api/rpcClient';
-import { useEditorStore } from '../../store/editorStore';
+import { canonicalDocKey, registerAnimKeysReindexedListener, useEditorStore } from '../../store/editorStore';
 import type { AnimationClipData, AssetTreeNode, SkeletonData } from '../../types/assets';
 import type { SetPreviewTimeParams } from '../../types/livelink';
-import { normalizeWrap, roundTime, type KeyRef } from './animationEval';
+import { frameToSec, quantizeAnimationClipTimes, secToFrame } from '../../utils/frameTime';
+import { normalizeWrap, type KeyRef } from './animationEval';
 
 export type AnimTool = 'select' | 'move' | 'rotate' | 'scale' | 'ik';
 export type CoordSpace = 'world' | 'local';
@@ -13,6 +14,7 @@ export const MAX_ZOOM_PX = 4200;
 
 interface AnimationEditorState {
   currentTime: number; playing: boolean; speed: number;
+  snapEnabled: boolean; snapFrames: number;
   workAreaEnabled: boolean; workStart: number; workEnd: number;
   showNormalizedCurves: boolean; zoomPxPerSec: number; scrollX: number;
   expandedTracks: Record<string, boolean>;
@@ -26,6 +28,7 @@ interface AnimationEditorState {
   stepFrame: (deltaFrames: number) => void;
   setPlaying: (playing: boolean) => void; togglePlay: () => void; resetToStart: () => void;
   setSpeed: (speed: number) => void;
+  setSnapEnabled: (enabled: boolean) => void; setSnapFrames: (frames: number) => void;
   setWorkArea: (patch: Partial<{ workAreaEnabled: boolean; workStart: number; workEnd: number }>) => void;
   setShowNormalizedCurves: (show: boolean) => void;
   setZoomPxPerSec: (px: number) => void; setScrollX: (x: number) => void;
@@ -58,10 +61,13 @@ const getActiveClip = (): AnimationClipData | null => {
   return s.activeKind === 'anim' && s.document ? (s.document as AnimationClipData) : null;
 };
 
-const buildLoopPayload = (st: AnimationEditorState, allowClear = false): Partial<SetPreviewTimeParams> =>
-  st.workAreaEnabled && st.workEnd > st.workStart
-    ? { loopStart: st.workStart, loopEnd: st.workEnd }
+const buildLoopPayload = (st: AnimationEditorState, allowClear = false): Partial<SetPreviewTimeParams> => {
+  const startF = secToFrame(st.workStart);
+  const endF = secToFrame(st.workEnd);
+  return st.workAreaEnabled && endF > startF
+    ? { loopStart: frameToSec(startF), loopEnd: frameToSec(endF) }
     : (allowClear ? { loopStart: null, loopEnd: null, clearLoopRange: true } : { loopStart: null, loopEnd: null });
+};
 
 let previewPushed = false;
 let pushSeq = 0;
@@ -89,11 +95,12 @@ async function pushFullAnimPreview(): Promise<void> {
   if (!canSyncAnim()) return;
   cancelPendingScrub();
   const ed = useEditorStore.getState(), clip = ed.document as AnimationClipData, st = useAnimationStore.getState();
+  const quantizedClip = quantizeAnimationClipTimes(clip);
   const seq = ++pushSeq;
   const res = await ed.pushAnimPreview({
     target: ed.liveLink.syncAnimTarget || 'player:anim',
-    anim: { ...clip, wrap: normalizeWrap(clip.wrap) },
-    time: st.currentTime, playing: st.playing, speed: st.speed, ...buildLoopPayload(st),
+    anim: { ...quantizedClip, wrap: normalizeWrap(quantizedClip.wrap) },
+    time: frameToSec(secToFrame(st.currentTime)), playing: st.playing, speed: st.speed, ...buildLoopPayload(st),
   });
   if (seq === pushSeq) previewPushed = res !== null && canSyncAnim();
 }
@@ -103,20 +110,22 @@ function pushPlaybackEdge(): void {
   if (!canSyncAnim()) return;
   if (!previewPushed) { void pushFullAnimPreview(); return; }
   const st = useAnimationStore.getState();
-  void useEditorStore.getState().pushPreviewTime({ time: st.currentTime, playing: st.playing, speed: st.speed, ...buildLoopPayload(st, true) });
+  void useEditorStore.getState().pushPreviewTime({
+    time: frameToSec(secToFrame(st.currentTime)), playing: st.playing, speed: st.speed, ...buildLoopPayload(st, true),
+  });
 }
 
 function pushScrubThrottled(t: number): void {
   if (!canSyncAnim()) return;
   if (!previewPushed) { void pushFullAnimPreview(); return; }
   if (useAnimationStore.getState().playing) { pushPlaybackEdge(); return; }
-  pendingScrubTime = t;
+  pendingScrubTime = frameToSec(secToFrame(t));
   if (scrubTimer !== null) return;
   scrubTimer = window.setTimeout(() => {
     scrubTimer = null;
     const cur = useAnimationStore.getState();
     if (pendingScrubTime === null || cur.playing || !previewPushed || !canSyncAnim()) { pendingScrubTime = null; return; }
-    const targetTime = pendingScrubTime;
+    const targetTime = frameToSec(secToFrame(pendingScrubTime));
     pendingScrubTime = null;
     void useEditorStore.getState().pushPreviewTime({ time: targetTime, playing: false, speed: cur.speed, ...buildLoopPayload(cur, true) });
   }, 33);
@@ -142,6 +151,7 @@ function stopSyncIfActive(sendRemoteStop = true): void {
 
 export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   currentTime: 0, playing: false, speed: 1,
+  snapEnabled: true, snapFrames: 1,
   workAreaEnabled: false, workStart: 0, workEnd: 1,
   showNormalizedCurves: true, zoomPxPerSec: 220, scrollX: 0, expandedTracks: {},
   selectedTrackIndex: null, selectedKeys: [], selectedBoneName: null, hoveredBoneName: null,
@@ -160,26 +170,29 @@ export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   stepFrame: (deltaFrames) => {
     if (!deltaFrames) return;
     const st = get();
-    const rawFrame = st.currentTime * 60;
-    const nearest = Math.round(rawFrame);
-    const onGrid = Math.abs(rawFrame - nearest) < 0.05;
-    const targetFrame = onGrid
-      ? nearest + deltaFrames
-      : (deltaFrames > 0 ? Math.ceil(rawFrame) + deltaFrames - 1 : Math.floor(rawFrame) + deltaFrames + 1);
-    const nextTime = roundTime(Math.max(0, targetFrame / 60));
-    set({ currentTime: nextTime, playing: false });
+    const nextFrame = Math.max(0, secToFrame(st.currentTime) + Math.round(deltaFrames));
+    set({ currentTime: frameToSec(nextFrame), playing: false });
     requestViewportRedraw();
     pushPlaybackEdge();
   },
 
   setPlaying: (playing) => {
     if (playing) cancelPendingScrub();
-    const st = get(), clip = getActiveClip(), dur = Math.max(0.01, clip?.duration ?? 1);
+    const st = get(), clip = getActiveClip();
+    const durFrame = Math.max(1, secToFrame(clip?.duration ?? 1));
     let nextTime = st.currentTime;
     if (playing) {
-      if (st.workAreaEnabled && st.workEnd > st.workStart) {
-        if (nextTime < st.workStart || nextTime >= st.workEnd) nextTime = st.workStart;
-      } else if (clip && normalizeWrap(clip.wrap) === 'Clamp' && nextTime >= dur - 1e-4) nextTime = 0;
+      const wsF = secToFrame(st.workStart);
+      const weF = secToFrame(st.workEnd);
+      const curF = secToFrame(nextTime);
+      if (st.workAreaEnabled && weF > wsF) {
+        if (curF < wsF || curF >= weF) nextTime = frameToSec(wsF);
+      } else if (clip && normalizeWrap(clip.wrap) === 'Clamp' && curF >= durFrame) {
+        nextTime = 0;
+      }
+    } else {
+      // Snap playhead to the nearest integer frame when pausing.
+      nextTime = frameToSec(secToFrame(nextTime));
     }
     set({ playing, currentTime: nextTime });
     requestViewportRedraw();
@@ -189,16 +202,19 @@ export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   togglePlay: () => get().setPlaying(!get().playing),
   resetToStart: () => {
     const st = get();
-    set({ currentTime: st.workAreaEnabled && st.workEnd > st.workStart ? st.workStart : 0 });
+    const startF = st.workAreaEnabled && secToFrame(st.workEnd) > secToFrame(st.workStart) ? secToFrame(st.workStart) : 0;
+    set({ currentTime: frameToSec(startF) });
     requestViewportRedraw();
     pushPlaybackEdge();
   },
   setSpeed: (speed) => { set({ speed }); pushPlaybackEdge(); },
+  setSnapEnabled: (snapEnabled) => set({ snapEnabled }),
+  setSnapFrames: (frames) => set({ snapFrames: Number.isFinite(frames) && frames >= 1 ? Math.round(frames) : 1 }),
   setWorkArea: (patch) => {
     set((s) => {
-      const workStart = roundTime(Math.max(0, patch.workStart ?? s.workStart));
-      const workEnd = roundTime(Math.max(workStart + 0.01, patch.workEnd ?? s.workEnd));
-      return { workAreaEnabled: patch.workAreaEnabled ?? s.workAreaEnabled, workStart, workEnd };
+      const startF = secToFrame(patch.workStart ?? s.workStart);
+      const endF = Math.max(startF + 1, secToFrame(patch.workEnd ?? s.workEnd));
+      return { workAreaEnabled: patch.workAreaEnabled ?? s.workAreaEnabled, workStart: frameToSec(startF), workEnd: frameToSec(endF) };
     });
     pushPlaybackEdge();
   },
@@ -289,6 +305,16 @@ export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   },
 }));
 
+// Clear selectedKeys if save-time quantization merged or reordered keyframes on the active .anim document.
+registerAnimKeysReindexedListener((animKey) => {
+  const ed = useEditorStore.getState();
+  if (ed.activeKind === 'anim' && ed.activeAssetPath && canonicalDocKey(ed.activeAssetPath) === animKey) {
+    if (useAnimationStore.getState().selectedKeys.length > 0) {
+      useAnimationStore.setState({ selectedKeys: [] });
+    }
+  }
+});
+
 let mountCount = 0;
 let rafId: number | null = null;
 let lastFrameMs = 0;
@@ -362,7 +388,7 @@ function tickPlayback(now: number): void {
   if (!st.playing || !clip) { if (st.playing) st.setPlaying(false); rafId = null; return; }
   const dt = lastFrameMs > 0 ? Math.min(0.1, (now - lastFrameMs) / 1000) * st.speed : 0;
   lastFrameMs = now;
-  const dur = Math.max(0.01, clip.duration || 1);
+  const dur = frameToSec(Math.max(1, secToFrame(clip.duration || 1)));
   let next = st.currentTime + dt;
 
   if (st.workAreaEnabled && st.workEnd > st.workStart) {
@@ -384,7 +410,7 @@ export function useAnimationLifecycle(): void {
     if (++mountCount === 1) {
       const initEd = useEditorStore.getState();
       if (initEd.activeKind === 'anim' && initEd.document) {
-        useAnimationStore.setState({ workStart: 0, workEnd: Math.max(0.1, (initEd.document as AnimationClipData).duration || 1) });
+        useAnimationStore.setState({ workStart: 0, workEnd: frameToSec(Math.max(1, secToFrame((initEd.document as AnimationClipData).duration || 1))) });
         void autoLoadSkeletonForAnim(initEd.activeAssetPath);
         if (canSyncAnim()) void pushFullAnimPreview();
       }
@@ -399,7 +425,7 @@ export function useAnimationLifecycle(): void {
             useAnimationStore.setState({
               currentTime: 0, playing: false, selectedKeys: [], hoveredBoneName: null, ikNotice: null, expandedTracks: {},
               selectedTrackIndex: clip.tracks?.length ? 0 : null,
-              workAreaEnabled: false, workStart: 0, workEnd: Math.max(0.1, clip.duration || 1),
+              workAreaEnabled: false, workStart: 0, workEnd: frameToSec(Math.max(1, secToFrame(clip.duration || 1))),
             });
             pushSeq++;
             cancelPendingScrub();
