@@ -15,11 +15,14 @@ import {
 } from './animationEval';
 import { EDITOR_FPS, formatFrameWithSec, frameToSec, secToFrame, snapFrame } from '../../utils/frameTime';
 
-export const DRAWER_H = 240;
-export const MIN_DRAWER_H = 160;
+export const DRAWER_H = 216;
+export const INLINE_DRAWER_H = 150;
+export const MIN_DRAWER_H = 96;
 export const MAX_DRAWER_H = 480;
 const CURVE_PAD_Y = 20;
+const COMPACT_CURVE_PAD_Y = 12;
 const DISCRETE_PAD_Y = 22;
+const COMPACT_DISCRETE_PAD_Y = 14;
 const TANGENT_HANDLE_PX = 38;
 const MIN_TANGENT_PX = 4;
 
@@ -47,6 +50,10 @@ const useDrawerUiStore = create<DrawerUiStore>((set) => ({
   setVisibleChannels: (key, mask) => set((s) => ({ visibleChannels: { ...s.visibleChannels, [key]: mask } })),
   setActiveChannel: (key, ch) => set((s) => (s.activeChannels[key] === ch ? s : { activeChannels: { ...s.activeChannels, [key]: ch } })),
 }));
+
+export function useDrawerHeights(): Readonly<Record<string, number>> {
+  return useDrawerUiStore((s) => s.heights);
+}
 
 const INTERP_SEG_DATA: Array<{ value: UiInterpMode; label: string }> = [
   { value: 'Linear', label: 'Linear' },
@@ -234,6 +241,7 @@ export interface InlineCurveHeaderProps {
   activeChannel: number;
   selectedKeys: KeyRef[];
   dimmed: boolean;
+  defaultHeight?: number;
   onMutateDoc: MutateAnimDocFn;
   onAfterMutate?: () => void;
   timeTransform?: CurveTimeTransform;
@@ -242,12 +250,14 @@ export interface InlineCurveHeaderProps {
 }
 
 export const InlineCurveHeader = memo(function InlineCurveHeader({
-  clipKey, track, trackIndex, currentTime, activeChannel: _activeChannel, selectedKeys, dimmed,
+  clipKey, track, trackIndex, currentTime, activeChannel: _activeChannel, selectedKeys, dimmed, defaultHeight,
   onMutateDoc, onAfterMutate, timeTransform, onSelectChannel, onFitY,
 }: InlineCurveHeaderProps) {
   const tx = timeTransform ?? IDENTITY_TIME_TRANSFORM;
   const drawerKey = `${clipKey}::${track.property}`;
-  const drawerH = useDrawerUiStore((s) => s.heights[drawerKey] ?? DRAWER_H);
+  const fallbackH = defaultHeight ?? DRAWER_H;
+  const drawerH = useDrawerUiStore((s) => s.heights[drawerKey] ?? fallbackH);
+  const isCompactDrawer = drawerH < 132;
   const isResizing = useDrawerUiStore((s) => s.resizingKey === drawerKey);
   const storedVisible = useDrawerUiStore((s) => s.visibleChannels[drawerKey]);
   const storedActive = useDrawerUiStore((s) => s.activeChannels[drawerKey]);
@@ -306,6 +316,7 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
         height: drawerH,
         borderLeftColor: trackColor(track.type),
         opacity: dimmed ? 0.45 : 1,
+        ...(isCompactDrawer ? { padding: '5px 6px 7px 8px', gap: 4 } : undefined),
       }}
     >
       {/* Row 1: Channel toggle pills + live value */}
@@ -369,17 +380,19 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
               onAfterMutate?.();
             }}
           />
-          <Text size="xs" c="dimmed" style={{ fontSize: 10, lineHeight: 1.3 }}>
-            {selOnTrack.length
-              ? (track.type === 'int' || track.type === 'color'
-                ? `已选 ${selOnTrack.length} 帧 · 该类型不支持切线`
-                : `已选 ${selOnTrack.length} 帧 · 拖手柄调切线 (Alt 断尖角)`)
-              : '拖圆点改时间与数值 · 选中可调切线'}
-          </Text>
+          {!isCompactDrawer && (
+            <Text size="xs" c="dimmed" style={{ fontSize: 10, lineHeight: 1.3 }}>
+              {selOnTrack.length
+                ? (track.type === 'int' || track.type === 'color'
+                  ? `已选 ${selOnTrack.length} 帧 · 该类型不支持切线`
+                  : `已选 ${selOnTrack.length} 帧 · 拖手柄调切线 (Alt 断尖角)`)
+                : '拖圆点改时间与数值 · 选中可调切线'}
+            </Text>
+          )}
         </div>
       ) : (
-        <Text size="xs" c="dimmed" style={{ fontSize: 10, lineHeight: 1.4 }}>
-          离散枚举 / 布尔轨道按阶跃切换状态，不支持连续切线。
+        <Text size="xs" c="dimmed" style={{ fontSize: 10, lineHeight: 1.35 }}>
+          {isCompactDrawer ? '离散阶跃，不支持连续切线。' : '离散枚举 / 布尔轨道按阶跃切换状态，不支持连续切线。'}
         </Text>
       )}
 
@@ -399,9 +412,11 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
                 Fit Y
               </Button>
             </Tooltip>
-            <Text size="xs" c="dimmed" style={{ fontSize: 9.5, whiteSpace: 'nowrap' }}>
-              Alt+左键拖Y · Alt+滚轮缩Y
-            </Text>
+            {!isCompactDrawer && (
+              <Text size="xs" c="dimmed" style={{ fontSize: 9.5, whiteSpace: 'nowrap' }}>
+                Alt+左键拖Y · Alt+滚轮缩Y
+              </Text>
+            )}
           </>
         ) : (
           <Text size="xs" c="dimmed" style={{ fontSize: 9.5 }}>
@@ -417,7 +432,7 @@ export const InlineCurveHeader = memo(function InlineCurveHeader({
         onPointerDown={(e) => startDrawerHeightResize(e, drawerKey, drawerH)}
         onDoubleClick={(e) => {
           e.stopPropagation();
-          useDrawerUiStore.getState().setHeight(drawerKey, DRAWER_H);
+          useDrawerUiStore.getState().setHeight(drawerKey, fallbackH);
         }}
       />
     </div>
@@ -438,6 +453,7 @@ export interface InlineCurveCanvasProps {
   customYRange: CurveYRange | null;
   selectedKeys: KeyRef[];
   dimmed: boolean;
+  defaultHeight?: number;
   snapFrames?: number;
   ownerTabKey?: string;
   onMutateDoc: MutateAnimDocFn;
@@ -450,7 +466,7 @@ export interface InlineCurveCanvasProps {
 
 export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   clipKey, doc, track, trackIndex, duration, currentTime, zoomPxPerSec, scrollX, width,
-  activeChannel: _activeChannel, customYRange, selectedKeys, dimmed, snapFrames = 1, ownerTabKey,
+  activeChannel: _activeChannel, customYRange, selectedKeys, dimmed, defaultHeight, snapFrames = 1, ownerTabKey,
   onMutateDoc, onAfterMutate, timeTransform,
   onChangeCustomYRange, onSelectTrack, onSelectKeys,
 }: InlineCurveCanvasProps) {
@@ -463,7 +479,10 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   const speedSign: 1 | -1 = speedScale < 0 ? -1 : 1;
   const absSpeedScale = Math.abs(speedScale);
   const drawerKey = `${clipKey}::${track.property}`;
-  const drawerH = useDrawerUiStore((s) => s.heights[drawerKey] ?? DRAWER_H);
+  const fallbackH = defaultHeight ?? DRAWER_H;
+  const drawerH = useDrawerUiStore((s) => s.heights[drawerKey] ?? fallbackH);
+  const curvePadY = drawerH < 120 ? COMPACT_CURVE_PAD_Y : CURVE_PAD_Y;
+  const discretePadY = drawerH < 120 ? COMPACT_DISCRETE_PAD_Y : DISCRETE_PAD_Y;
   const isResizing = useDrawerUiStore((s) => s.resizingKey === drawerKey);
   const storedVisible = useDrawerUiStore((s) => s.visibleChannels[drawerKey]);
   const storedActive = useDrawerUiStore((s) => s.activeChannels[drawerKey]);
@@ -504,22 +523,22 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   );
   const yBounds = frozenYRange ?? customYRange ?? autoYBounds;
 
-  const yWheelRef = useRef({ min: yBounds.min, max: yBounds.max, height: drawerH, onChange: onChangeCustomYRange });
-  yWheelRef.current = { min: yBounds.min, max: yBounds.max, height: drawerH, onChange: onChangeCustomYRange };
+  const yWheelRef = useRef({ min: yBounds.min, max: yBounds.max, height: drawerH, padY: curvePadY, onChange: onChangeCustomYRange });
+  yWheelRef.current = { min: yBounds.min, max: yBounds.max, height: drawerH, padY: curvePadY, onChange: onChangeCustomYRange };
 
-  // Non-passive Alt+wheel handler zooms only this drawer's Y axis; regular wheel bubbles to parent time zoom.
+  // Non-passive Alt+wheel handler zooms only this drawer's Y axis; regular/Ctrl/Shift wheel bubbles to parent scroll/zoom/pan.
   useEffect(() => {
     const el = hostRef.current;
     if (!el || !isNumeric) return;
     const onWheel = (e: WheelEvent) => {
-      if (!e.altKey) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey) return;
       e.preventDefault();
       e.stopPropagation();
       const rect = el.getBoundingClientRect();
-      const { min: curMin, max: curMax, height: curHeight, onChange } = yWheelRef.current;
-      const usableH = Math.max(1, curHeight - CURVE_PAD_Y * 2);
+      const { min: curMin, max: curMax, height: curHeight, padY: curPadY, onChange } = yWheelRef.current;
+      const usableH = Math.max(1, curHeight - curPadY * 2);
       const ly = e.clientY - rect.top;
-      const frac = Math.max(0, Math.min(1, (ly - CURVE_PAD_Y) / usableH));
+      const frac = Math.max(0, Math.min(1, (ly - curPadY) / usableH));
       const anchorV = curMax - frac * (curMax - curMin);
       const clampedDelta = Math.max(-180, Math.min(180, e.deltaY));
       const factor = Math.exp(clampedDelta * 0.0018);
@@ -558,7 +577,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
       onPointerDown={(e) => startDrawerHeightResize(e, drawerKey, drawerH)}
       onDoubleClick={(e) => {
         e.stopPropagation();
-        useDrawerUiStore.getState().setHeight(drawerKey, DRAWER_H);
+        useDrawerUiStore.getState().setHeight(drawerKey, fallbackH);
       }}
     />
   );
@@ -566,11 +585,11 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
   if (!isNumeric) {
     const levels = getDiscreteLevels(track);
     const maxIdx = Math.max(1, levels.length - 1);
-    const usableH = Math.max(1, drawerH - DISCRETE_PAD_Y * 2);
-    const levelToY = (idx: number) => (levels.length <= 1 ? drawerH * 0.5 : DISCRETE_PAD_Y + (1 - idx / maxIdx) * usableH);
+    const usableH = Math.max(1, drawerH - discretePadY * 2);
+    const levelToY = (idx: number) => (levels.length <= 1 ? drawerH * 0.5 : discretePadY + (1 - idx / maxIdx) * usableH);
     const yToLevel = (y: number): DiscreteLevel => {
       if (levels.length <= 1) return levels[0];
-      const frac = Math.max(0, Math.min(1, 1 - (y - DISCRETE_PAD_Y) / usableH));
+      const frac = Math.max(0, Math.min(1, 1 - (y - discretePadY) / usableH));
       return levels[Math.round(frac * maxIdx)] ?? levels[0];
     };
 
@@ -763,10 +782,10 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
 
   // Continuous / numeric inline curve editor
   const { min: minV, max: maxV } = yBounds;
-  const usableH = Math.max(1, drawerH - CURVE_PAD_Y * 2);
+  const usableH = Math.max(1, drawerH - curvePadY * 2);
   const valSpan = Math.max(1e-6, maxV - minV);
-  const valToY = (v: number) => CURVE_PAD_Y + (1 - (v - minV) / valSpan) * usableH;
-  const yToVal = (y: number) => minV + (1 - (y - CURVE_PAD_Y) / usableH) * valSpan;
+  const valToY = (v: number) => curvePadY + (1 - (v - minV) / valSpan) * usableH;
+  const yToVal = (y: number) => minV + (1 - (y - curvePadY) / usableH) * valSpan;
 
   const tangentHandleEnd = (kx: number, ky: number, slope: number, dir: -1 | 1): [number, number] => {
     // Flip horizontal handle direction when speedScale < 0 (reverse playback) while scaling vertical slope by |speedScale|.
@@ -862,7 +881,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
     onSelectKeys([{ trackIndex, keyIndex: ki }]);
     document.body.style.cursor = isZeroSpeed ? 'ns-resize' : 'move';
     document.body.style.userSelect = 'none';
-    const yToValDrag = (y: number) => dragMin + (1 - (y - CURVE_PAD_Y) / usableH) * (dragMax - dragMin);
+    const yToValDrag = (y: number) => dragMin + (1 - (y - curvePadY) / usableH) * (dragMax - dragMin);
     let recorded = false;
     let abortDrag: () => void = () => {};
     abortDrag = bindPointerDrag(
@@ -928,7 +947,7 @@ export const InlineCurveCanvas = memo(function InlineCurveCanvas({
     setFrozenYRange({ min: dragMin, max: dragMax });
     document.body.style.cursor = 'grabbing';
     document.body.style.userSelect = 'none';
-    const yToValDrag = (y: number) => dragMin + (1 - (y - CURVE_PAD_Y) / usableH) * (dragMax - dragMin);
+    const yToValDrag = (y: number) => dragMin + (1 - (y - curvePadY) / usableH) * (dragMax - dragMin);
     let recorded = false;
     let abortDrag: () => void = () => {};
     abortDrag = bindPointerDrag(

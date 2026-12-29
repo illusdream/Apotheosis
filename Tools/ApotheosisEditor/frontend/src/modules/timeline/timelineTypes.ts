@@ -232,6 +232,22 @@ export function makeInlineCurveKey(clipKey: string, animProperty: string): strin
   return `${clipKey}::${animProperty}`;
 }
 
+export function makePinnedTrackKey(scope: TrackScope, trackIdx: number): string {
+  return `${scope}:${trackIdx}`;
+}
+
+export function parsePinnedTrackKey(pinKey: string): { scope: TrackScope; trackIdx: number } | null {
+  const sep = pinKey.indexOf(':');
+  if (sep < 0) return null;
+  const rawScope = pinKey.slice(0, sep);
+  const trackIdx = Number(pinKey.slice(sep + 1));
+  if (!Number.isInteger(trackIdx) || trackIdx < 0) return null;
+  if (rawScope === 'global') return { scope: 'global', trackIdx };
+  const inputIdx = Number(rawScope);
+  if (!Number.isInteger(inputIdx) || inputIdx < 0) return null;
+  return { scope: inputIdx, trackIdx };
+}
+
 /** Build bidirectional display<->anim time transform aligned with TimelineAnimationTrack.cs:32-78. */
 export function createInlineClipTimeTransform(clip: TimelineAnimationClipData): CurveTimeTransform {
   const speed = typeof clip.speed === 'number' && Number.isFinite(clip.speed) ? clip.speed : 1;

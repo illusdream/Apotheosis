@@ -19,8 +19,10 @@ import type { AnimationClipData, SkeletonData, TimelineData } from './types/asse
 
 const LAYOUT_STORAGE_PREFIX = 'apotheosis.v2.layout.';
 const COLLAPSED_H = 29;
+const DEFAULT_EXPANDED_VIEWPORT_H = 340;
 const savedHeights = new WeakMap<IDockviewHeaderActionsProps['group'], number>();
 const TabContextMenuCtx = createContext<((e: React.MouseEvent, panelId: string) => void) | null>(null);
+const ViewportManualCollapseCtx = createContext<((collapsed: boolean) => void) | null>(null);
 
 function layoutStorageKey(kind: WorkspaceLayoutKey): string {
   return `${LAYOUT_STORAGE_PREFIX}${kind}`;
@@ -31,21 +33,59 @@ const APOTHEOSIS_THEME: DockviewTheme = {
   className: 'dockview-theme-apotheosis',
 };
 
+function allowViewportGroupCollapse(group: IDockviewHeaderActionsProps['group']): void {
+  // Dockview defaults group minimumHeight to 100px; relax it to 29px so viewport truly collapses to its title bar.
+  group.api.setConstraints({ minimumHeight: COLLAPSED_H });
+}
+
 function toggleGroupCollapse(group: IDockviewHeaderActionsProps['group']): boolean {
+  allowViewportGroupCollapse(group);
   const h = group.api.height;
-  if (h <= COLLAPSED_H + 8) { group.api.setSize({ height: savedHeights.get(group) ?? 380 }); return false; }
+  if (h <= COLLAPSED_H + 8) { group.api.setSize({ height: savedHeights.get(group) ?? DEFAULT_EXPANDED_VIEWPORT_H }); return false; }
   savedHeights.set(group, h);
   group.api.setSize({ height: COLLAPSED_H });
   return true;
 }
 
+function collapseViewportGroup(api: DockviewApi, hostHeight?: number): void {
+  const vp = api.getPanel('viewport');
+  const tl = api.getPanel('timeline');
+  if (!vp || !tl || vp.group === tl.group) return;
+  allowViewportGroupCollapse(vp.group);
+  const h = vp.group.api.height;
+  if (h > COLLAPSED_H + 8) {
+    savedHeights.set(vp.group, h);
+  } else if (!savedHeights.has(vp.group)) {
+    const totalH = Math.max(400, api.height || hostHeight || 720);
+    savedHeights.set(vp.group, Math.max(220, Math.min(380, Math.round(totalH * 0.36))));
+  }
+  vp.group.api.setSize({ height: COLLAPSED_H });
+}
+
+function expandViewportGroupIfCollapsed(api: DockviewApi, hostHeight?: number): void {
+  const vp = api.getPanel('viewport');
+  if (!vp) return;
+  const totalH = api.height || hostHeight || 0;
+  const h = vp.group.api.height;
+  if (totalH > 120 && h > 0 && h <= COLLAPSED_H + 8) {
+    const restoreH = savedHeights.get(vp.group) ?? Math.max(240, Math.min(420, Math.round(totalH * 0.56)));
+    vp.group.api.setSize({ height: restoreH });
+  }
+}
+
 function CustomTab(props: IDockviewPanelHeaderProps) {
   const openTabMenu = useContext(TabContextMenuCtx);
+  const onViewportManualCollapse = useContext(ViewportManualCollapseCtx);
   return (
     <DockviewDefaultTab
       {...props}
       hideClose
-      onDoubleClick={props.api.id === 'viewport' ? () => toggleGroupCollapse(props.api.group) : undefined}
+      onDoubleClick={props.api.id === 'viewport'
+        ? () => {
+          const nextCollapsed = toggleGroupCollapse(props.api.group);
+          onViewportManualCollapse?.(nextCollapsed);
+        }
+        : undefined}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -56,12 +96,34 @@ function CustomTab(props: IDockviewPanelHeaderProps) {
 }
 
 function RightHeaderActions(props: IDockviewHeaderActionsProps) {
-  const [collapsed, setCollapsed] = useState(false);
-  if (props.activePanel?.id !== 'viewport') return null;
+  const onViewportManualCollapse = useContext(ViewportManualCollapseCtx);
+  const isViewport = props.activePanel?.id === 'viewport';
+  const [collapsed, setCollapsed] = useState(() => props.group.api.height > 0 && props.group.api.height <= COLLAPSED_H + 8);
+  useEffect(() => {
+    if (isViewport) allowViewportGroupCollapse(props.group);
+    const syncHeight = (h: number) => {
+      if (h > 0) setCollapsed(h <= COLLAPSED_H + 8);
+    };
+    syncHeight(props.group.api.height);
+    const disposable = props.group.api.onDidDimensionsChange(({ height }) => syncHeight(height));
+    return () => disposable.dispose();
+  }, [props.group, isViewport]);
+  if (!isViewport) return null;
   return (
     <Group h="100%" pr={4} gap={2} align="center">
       <Tooltip label={collapsed ? '展开视口' : '折叠收起视口'}>
-        <ActionIcon variant="subtle" color="gray" w={20} h={20} onClick={() => setCollapsed(toggleGroupCollapse(props.group))} aria-label={collapsed ? '展开视口' : '折叠收起视口'}>
+        <ActionIcon
+          variant="subtle"
+          color="gray"
+          w={20}
+          h={20}
+          onClick={() => {
+            const nextCollapsed = toggleGroupCollapse(props.group);
+            setCollapsed(nextCollapsed);
+            onViewportManualCollapse?.(nextCollapsed);
+          }}
+          aria-label={collapsed ? '展开视口' : '折叠收起视口'}
+        >
           {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
         </ActionIcon>
       </Tooltip>
@@ -218,14 +280,15 @@ function addPanelToDefaultPosition(api: DockviewApi, id: string, layoutKey: Work
   } else if (id === 'viewport') {
     const timeline = get('timeline');
     if (timeline) {
-      panel = api.addPanel({ id, component: id, title, position: { referencePanel: timeline, direction: 'above' } });
+      panel = api.addPanel({ id, component: id, title, minimumHeight: COLLAPSED_H, position: { referencePanel: timeline, direction: 'above' } });
     } else {
       const leftRef = get('assets') ?? get('outline');
       const rightRef = get('detail') ?? get('livelink');
-      if (leftRef) panel = api.addPanel({ id, component: id, title, position: { referencePanel: leftRef, direction: 'right' } });
-      else if (rightRef) panel = api.addPanel({ id, component: id, title, position: { referencePanel: rightRef, direction: 'left' } });
-      else panel = api.addPanel({ id, component: id, title });
+      if (leftRef) panel = api.addPanel({ id, component: id, title, minimumHeight: COLLAPSED_H, position: { referencePanel: leftRef, direction: 'right' } });
+      else if (rightRef) panel = api.addPanel({ id, component: id, title, minimumHeight: COLLAPSED_H, position: { referencePanel: rightRef, direction: 'left' } });
+      else panel = api.addPanel({ id, component: id, title, minimumHeight: COLLAPSED_H });
     }
+    allowViewportGroupCollapse(panel.group);
   } else {
     panel = api.addPanel({ id, component: id, title });
   }
@@ -237,22 +300,32 @@ function buildDefaultLayout(api: DockviewApi, layoutKey: WorkspaceLayoutKey, hos
   const title = (id: EditorPanelId) => getPanelTitle(layoutKey, id);
 
   if (layoutKey === 'empty') {
-    api.addPanel({ id: 'viewport', component: 'viewport', title: title('viewport') });
+    const emptyVp = api.addPanel({ id: 'viewport', component: 'viewport', title: title('viewport'), minimumHeight: COLLAPSED_H });
+    allowViewportGroupCollapse(emptyVp.group);
     api.addPanel({ id: 'assets', component: 'assets', title: title('assets'), position: { direction: 'left' }, initialWidth: 250 });
     api.addPanel({ id: 'livelink', component: 'livelink', title: title('livelink'), position: { direction: 'right' }, initialWidth: 310 });
     return;
   }
 
-  const viewport = api.addPanel({ id: 'viewport', component: 'viewport', title: title('viewport') });
+  const viewport = api.addPanel({ id: 'viewport', component: 'viewport', title: title('viewport'), minimumHeight: COLLAPSED_H });
+  allowViewportGroupCollapse(viewport.group);
 
-  // Skeleton layout gives Viewport 100% center height; anim (~42%) and timeline (~64%) dock bottom track workspace
+  // Skeleton layout gives Viewport 100% center height; anim docks ~42% bottom tracks; timeline collapses empty Viewport to 29px title bar
   if (layoutKey === 'anim' || layoutKey === 'timeline') {
-    const timelineH = computeTimelineHeight(api, layoutKey, hostHeight);
+    const totalH = Math.max(400, api.height || hostHeight || 720);
+    const timelineH = layoutKey === 'timeline'
+      ? Math.max(200, totalH - COLLAPSED_H)
+      : computeTimelineHeight(api, layoutKey, hostHeight);
     const timeline = api.addPanel({
       id: 'timeline', component: 'timeline', title: title('timeline'),
       position: { referencePanel: viewport, direction: 'below' }, initialHeight: timelineH,
     });
     timeline.group.api.setSize({ height: timelineH });
+    if (layoutKey === 'timeline') {
+      allowViewportGroupCollapse(viewport.group);
+      savedHeights.set(viewport.group, Math.max(220, Math.min(380, Math.round(totalH * 0.36))));
+      viewport.group.api.setSize({ height: COLLAPSED_H });
+    }
   }
 
   const hasOutline = WORKSPACE_PANELS[layoutKey].some((p) => p.id === 'outline');
@@ -275,6 +348,9 @@ export function App() {
   const hostRef = useRef<HTMLElement | null>(null);
   const currentLayoutKeyRef = useRef<WorkspaceLayoutKey>('empty');
   const isSwitchingLayoutRef = useRef(false);
+  // Tracks whether the user manually expanded the Viewport in .timeline mode during this session.
+  const timelineViewportUserExpandedRef = useRef(false);
+  const lastTimelineViewportHeightRef = useRef<number | null>(null);
   const activeKind = useEditorStore((s) => s.activeKind);
   const initRpc = useEditorStore((s) => s.initRpc);
   const setLayoutHandlers = useEditorStore((s) => s.setLayoutHandlers);
@@ -284,6 +360,37 @@ export function App() {
   const openTabMenu = useCallback((e: React.MouseEvent, panelId: string) => {
     setTabCtx({ x: Math.max(1, e.clientX), y: Math.max(1, e.clientY), panelId });
   }, []);
+
+  const snapshotTimelineViewportHeight = useCallback((api: DockviewApi, layoutKey: WorkspaceLayoutKey) => {
+    if (layoutKey !== 'timeline') {
+      lastTimelineViewportHeightRef.current = null;
+      return;
+    }
+    const vp = api.getPanel('viewport');
+    const tl = api.getPanel('timeline');
+    lastTimelineViewportHeightRef.current = vp && tl && vp.group !== tl.group && vp.group.api.height > 0
+      ? vp.group.api.height
+      : null;
+  }, []);
+
+  const handleViewportManualCollapse = useCallback((collapsed: boolean) => {
+    if (currentLayoutKeyRef.current === 'timeline') {
+      timelineViewportUserExpandedRef.current = !collapsed;
+      const api = apiRef.current;
+      if (api) snapshotTimelineViewportHeight(api, 'timeline');
+    }
+  }, [snapshotTimelineViewportHeight]);
+
+  const syncViewportCollapseForKey = useCallback((api: DockviewApi, layoutKey: WorkspaceLayoutKey, hostHeight?: number) => {
+    const vp = api.getPanel('viewport');
+    if (vp) allowViewportGroupCollapse(vp.group);
+    if (layoutKey === 'timeline') {
+      if (!timelineViewportUserExpandedRef.current) collapseViewportGroup(api, hostHeight);
+    } else if (layoutKey === 'anim' || layoutKey === 'skel') {
+      expandViewportGroupIfCollapsed(api, hostHeight);
+    }
+    snapshotTimelineViewportHeight(api, layoutKey);
+  }, [snapshotTimelineViewportHeight]);
 
   const syncPanelTitles = useCallback((api: DockviewApi, layoutKey: WorkspaceLayoutKey) => {
     for (const panel of api.panels) {
@@ -320,12 +427,15 @@ export function App() {
         }
       }
       if (!restored) buildDefaultLayout(api, layoutKey, el?.clientHeight);
+      const vp = api.getPanel('viewport');
+      if (vp) allowViewportGroupCollapse(vp.group);
       if (el && el.clientWidth > 0 && el.clientHeight > 0) api.layout(el.clientWidth, el.clientHeight);
+      syncViewportCollapseForKey(api, layoutKey, el?.clientHeight);
     } finally {
       isSwitchingLayoutRef.current = false;
     }
     setOpenPanelIds(api.panels.map((p) => p.id));
-  }, [setOpenPanelIds, syncPanelTitles]);
+  }, [setOpenPanelIds, syncPanelTitles, syncViewportCollapseForKey]);
 
   useEffect(() => { initRpc(); }, [initRpc]);
 
@@ -392,7 +502,13 @@ export function App() {
     // Ensure layout matches settled container size after initial CSS/font pass
     requestAnimationFrame(() => {
       const el = hostRef.current;
-      if (el && el.clientWidth > 0 && el.clientHeight > 0) api.layout(el.clientWidth, el.clientHeight);
+      isSwitchingLayoutRef.current = true;
+      try {
+        if (el && el.clientWidth > 0 && el.clientHeight > 0) api.layout(el.clientWidth, el.clientHeight);
+        syncViewportCollapseForKey(api, currentLayoutKeyRef.current, el?.clientHeight);
+      } finally {
+        isSwitchingLayoutRef.current = false;
+      }
     });
 
     const syncPanels = () => {
@@ -404,6 +520,22 @@ export function App() {
     api.onDidLayoutChange(() => {
       if (isSwitchingLayoutRef.current) return;
       setOpenPanelIds(api.panels.map((p) => p.id));
+      if (currentLayoutKeyRef.current === 'timeline') {
+        const vp = api.getPanel('viewport');
+        const tl = api.getPanel('timeline');
+        if (vp && tl && vp.group !== tl.group && vp.group.api.height > 0) {
+          const prevH = lastTimelineViewportHeightRef.current;
+          const curH = vp.group.api.height;
+          lastTimelineViewportHeightRef.current = curH;
+          // Only treat as manual expand/collapse when viewport height actually crosses the collapse threshold.
+          if (prevH !== null && Math.abs(curH - prevH) > 2) {
+            const wasCollapsed = prevH <= COLLAPSED_H + 8;
+            const isCollapsed = curH <= COLLAPSED_H + 8;
+            if (wasCollapsed && !isCollapsed) timelineViewportUserExpandedRef.current = true;
+            else if (!wasCollapsed && isCollapsed) timelineViewportUserExpandedRef.current = false;
+          }
+        }
+      }
       if (api.panels.length > 0) {
         try { window.localStorage.setItem(layoutStorageKey(currentLayoutKeyRef.current), JSON.stringify(api.toJSON())); } catch { /* ignore */ }
       }
@@ -413,23 +545,37 @@ export function App() {
         const key = currentLayoutKeyRef.current;
         if (!WORKSPACE_PANELS[key].some((p) => p.id === id)) return;
         addPanelToDefaultPosition(api, id, key, hostRef.current?.clientHeight);
+        if (id === 'viewport' && key === 'timeline') {
+          timelineViewportUserExpandedRef.current = true;
+          expandViewportGroupIfCollapsed(api, hostRef.current?.clientHeight);
+          snapshotTimelineViewportHeight(api, 'timeline');
+        }
       },
       togglePanel: (id) => {
         const key = currentLayoutKeyRef.current;
         if (!WORKSPACE_PANELS[key].some((p) => p.id === id)) return;
         const existing = api.getPanel(id);
         if (existing) existing.api.close();
-        else addPanelToDefaultPosition(api, id, key, hostRef.current?.clientHeight);
+        else {
+          addPanelToDefaultPosition(api, id, key, hostRef.current?.clientHeight);
+          if (id === 'viewport' && key === 'timeline') {
+            timelineViewportUserExpandedRef.current = true;
+            expandViewportGroupIfCollapsed(api, hostRef.current?.clientHeight);
+            snapshotTimelineViewportHeight(api, 'timeline');
+          }
+        }
       },
       closePanel: (id) => { api.getPanel(id)?.api.close(); },
       resetLayout: () => {
         const key = currentLayoutKeyRef.current;
+        if (key === 'timeline') timelineViewportUserExpandedRef.current = false;
         window.localStorage.removeItem(layoutStorageKey(key));
         isSwitchingLayoutRef.current = true;
         try {
           const el = hostRef.current;
           if (el && el.clientWidth > 0 && el.clientHeight > 0) api.layout(el.clientWidth, el.clientHeight);
           buildDefaultLayout(api, key, el?.clientHeight);
+          syncViewportCollapseForKey(api, key, el?.clientHeight);
         } finally {
           isSwitchingLayoutRef.current = false;
         }
@@ -437,22 +583,24 @@ export function App() {
         try { window.localStorage.setItem(layoutStorageKey(key), JSON.stringify(api.toJSON())); } catch { /* ignore */ }
       },
     });
-  }, [applyLayoutForKey, setLayoutHandlers, setOpenPanelIds]);
+  }, [applyLayoutForKey, setLayoutHandlers, setOpenPanelIds, snapshotTimelineViewportHeight, syncViewportCollapseForKey]);
 
   return (
     <div className="app-shell">
       <TopBar />
       <DocumentTabBar />
       <main ref={hostRef} className="workspace-host">
-        <TabContextMenuCtx.Provider value={openTabMenu}>
-          <DockviewReact
-            theme={APOTHEOSIS_THEME}
-            components={PANEL_COMPONENTS}
-            defaultTabComponent={CustomTab}
-            rightHeaderActionsComponent={RightHeaderActions}
-            onReady={handleReady}
-          />
-        </TabContextMenuCtx.Provider>
+        <ViewportManualCollapseCtx.Provider value={handleViewportManualCollapse}>
+          <TabContextMenuCtx.Provider value={openTabMenu}>
+            <DockviewReact
+              theme={APOTHEOSIS_THEME}
+              components={PANEL_COMPONENTS}
+              defaultTabComponent={CustomTab}
+              rightHeaderActionsComponent={RightHeaderActions}
+              onReady={handleReady}
+            />
+          </TabContextMenuCtx.Provider>
+        </ViewportManualCollapseCtx.Provider>
       </main>
       <Menu
         opened={tabCtx !== null}

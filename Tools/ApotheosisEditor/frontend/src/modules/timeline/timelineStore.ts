@@ -9,14 +9,45 @@ import { deleteKeyframes } from '../animation/animationEval';
 import { EDITOR_FPS, FRAME_SEC, frameToSec, secToFrame } from '../../utils/frameTime';
 import {
   basenameOf, cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createWindowNode,
-  getNodeTypeId, getTrackAtScope, getTracksForScope, makeInlineClipKey, normalizeWrapMode,
-  snapTime, toCanonicalAssetPath, type TimelineSelection, type TrackScope,
+  getNodeTypeId, getTrackAtScope, getTracksForScope, makeInlineClipKey, makePinnedTrackKey, normalizeWrapMode,
+  parsePinnedTrackKey, snapTime, toCanonicalAssetPath, type TimelineSelection, type TrackScope,
 } from './timelineTypes';
 
 export const TIMELINE_FPS = EDITOR_FPS;
 export const TIMELINE_FRAME_SEC = FRAME_SEC;
 export const MIN_TIMELINE_ZOOM_PX = 10;
 export const MAX_TIMELINE_ZOOM_PX = 4200;
+export const DEFAULT_TIMELINE_HEADER_WIDTH = 240;
+export const MIN_TIMELINE_HEADER_WIDTH = 168;
+export const MAX_TIMELINE_HEADER_WIDTH = 380;
+
+export type TimelineViewFilter = 'all' | 'expandedInline' | 'pinned';
+
+const HEADER_WIDTH_STORAGE_KEY = 'apotheosis.v2.timeline.headerWidth';
+const COMPACT_MODE_STORAGE_KEY = 'apotheosis.v2.timeline.compactMode';
+
+const clampHeaderWidth = (w: number): number => Math.max(
+  MIN_TIMELINE_HEADER_WIDTH,
+  Math.min(MAX_TIMELINE_HEADER_WIDTH, Math.round(Number.isFinite(w) ? w : DEFAULT_TIMELINE_HEADER_WIDTH)),
+);
+
+function loadStoredHeaderWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(HEADER_WIDTH_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return clampHeaderWidth(parsed);
+    }
+  } catch { /* ignore */ }
+  return DEFAULT_TIMELINE_HEADER_WIDTH;
+}
+
+function loadStoredCompactMode(): boolean {
+  try {
+    return window.localStorage.getItem(COMPACT_MODE_STORAGE_KEY) === 'true';
+  } catch { /* ignore */ }
+  return false;
+}
 
 export interface PendingNodeCreateRequest {
   kind: 'event' | 'window';
@@ -42,11 +73,18 @@ interface TimelineModuleState {
   expandedInlineClips: Record<string, string>;
   expandedInlineCurves: Record<string, true>;
   inlineActiveChannels: Record<string, string>;
+  viewFilter: TimelineViewFilter;
+  searchQuery: string;
+  pinnedTrackKeys: Record<string, true>;
+  pinnedTrackRefs: Record<string, Set<TimelineTrackData>>;
+  headerWidth: number;
+  compactMode: boolean;
   pendingNodeCreate: PendingNodeCreateRequest | null;
   clipboard: TimelineClipboardEntry | null;
   setSelection: (sel: TimelineSelection) => void;
   validateSelection: (doc: TimelineData | null, clearItemSelection?: boolean) => void;
   reconcileExpandedInline: (doc: TimelineData | null) => void;
+  reconcilePinnedTracks: (nextDoc: TimelineData | null, prevDoc?: TimelineData | null, sameDocument?: boolean) => void;
   setClipboard: (entry: TimelineClipboardEntry | null) => void;
   setCurrentTime: (t: number) => void;
   finishPlaybackAt: (time: number) => void;
@@ -70,8 +108,14 @@ interface TimelineModuleState {
   toggleInlineCurveExpanded: (curveKey: string) => void;
   setInlineActiveChannel: (curveKey: string, channel: string) => void;
   pruneInlineAfterClipDelete: (inputIdx: number, trackIdx: number, deletedItemIdx: number) => void;
-  pruneInlineAfterTrackDelete: (inputIdx: number, deletedTrackIdx: number) => void;
+  pruneInlineAfterTrackDelete: (scope: TrackScope, deletedTrackIdx: number) => void;
   pruneInlineAfterInputDelete: (deletedInputIdx: number) => void;
+  togglePinTrack: (scope: TrackScope, trackIdx: number) => void;
+  clearPinnedTracks: () => void;
+  setViewFilter: (viewFilter: TimelineViewFilter) => void;
+  setSearchQuery: (searchQuery: string) => void;
+  setHeaderWidth: (width: number, persist?: boolean) => void;
+  toggleCompactMode: () => void;
   setPendingNodeCreate: (req: PendingNodeCreateRequest | null) => void;
   resetForDocument: () => void;
 }
@@ -117,6 +161,24 @@ function remapInlineMaps(
     if (nk) inlineActiveChannels[nk] = v;
   }
   return { expandedInlineClips, expandedInlineCurves, inlineActiveChannels };
+}
+
+function collectTrackLocations(doc: TimelineData | null | undefined): Map<TimelineTrackData, { scope: TrackScope; trackIdx: number }> {
+  const map = new Map<TimelineTrackData, { scope: TrackScope; trackIdx: number }>();
+  if (!doc) return map;
+  (doc.tracks ?? []).forEach((tr, trackIdx) => { map.set(tr, { scope: 'global', trackIdx }); });
+  (doc.inputs ?? []).forEach((inp, inputIdx) => {
+    (inp.tracks ?? []).forEach((tr, trackIdx) => { map.set(tr, { scope: inputIdx, trackIdx }); });
+  });
+  return map;
+}
+
+function samePinnedKeys(a: Record<string, true>, b: Record<string, true>): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const k of keysA) if (!(k in b)) return false;
+  return true;
 }
 
 function isSelectionValidForDoc(sel: TimelineSelection, doc: TimelineData | null): boolean {
@@ -174,6 +236,8 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   liveSyncNonce: 0, liveSyncFireEvents: false, liveSyncFromTime: null, scrubNonce: 0,
   globalCollapsed: false, collapsedInputs: {}, animDurations: {},
   expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
+  viewFilter: 'all', searchQuery: '', pinnedTrackKeys: {}, pinnedTrackRefs: {},
+  headerWidth: loadStoredHeaderWidth(), compactMode: loadStoredCompactMode(),
   pendingNodeCreate: null, clipboard: null,
   setSelection: (selection) => set({ selection }),
   validateSelection: (doc, clearItemSelection = false) => set((s) => {
@@ -255,6 +319,60 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
       expandedInlineCurves: nextCurves,
       inlineActiveChannels: nextChannels,
     };
+  }),
+  reconcilePinnedTracks: (nextDoc, prevDoc = null, sameDocument = true) => set((s) => {
+    const keys = Object.keys(s.pinnedTrackKeys);
+    if (keys.length === 0) return s;
+    if (!nextDoc || !sameDocument) {
+      return { pinnedTrackKeys: {}, pinnedTrackRefs: {} };
+    }
+    const nextLocs = collectTrackLocations(nextDoc);
+    const prevLocs = collectTrackLocations(prevDoc);
+    const nextKeys: Record<string, true> = {};
+    const nextRefs: Record<string, Set<TimelineTrackData>> = {};
+    let refsChanged = false;
+
+    for (const oldKey of keys) {
+      const refSet = s.pinnedTrackRefs[oldKey];
+      // 1) Exact object-reference match: immune to index shifts on track/input add/delete and Undo/Redo.
+      let matchedLoc: { scope: TrackScope; trackIdx: number } | undefined;
+      if (refSet) {
+        for (const ref of refSet) {
+          const loc = nextLocs.get(ref);
+          if (loc) {
+            matchedLoc = loc;
+            break;
+          }
+        }
+      }
+      if (matchedLoc) {
+        const resolvedKey = makePinnedTrackKey(matchedLoc.scope, matchedLoc.trackIdx);
+        nextKeys[resolvedKey] = true;
+        nextRefs[resolvedKey] = refSet!;
+        if (resolvedKey !== oldKey) refsChanged = true;
+        continue;
+      }
+
+      // 2) In-place immutable edit of the pinned track itself: brand-new object at same scope/index with unchanged track count.
+      const parsed = parsePinnedTrackKey(oldKey);
+      if (parsed) {
+        const candidate = getTrackAtScope(nextDoc, parsed.scope, parsed.trackIdx);
+        const sameLen = prevDoc !== null
+          && getTracksForScope(nextDoc, parsed.scope).length === getTracksForScope(prevDoc, parsed.scope).length;
+        if (candidate && sameLen && !prevLocs.has(candidate)) {
+          const mergedRefs = new Set<TimelineTrackData>(refSet ?? []);
+          mergedRefs.add(candidate);
+          nextKeys[oldKey] = true;
+          nextRefs[oldKey] = mergedRefs;
+          refsChanged = true;
+          continue;
+        }
+      }
+      refsChanged = true;
+    }
+
+    if (!refsChanged && samePinnedKeys(s.pinnedTrackKeys, nextKeys)) return s;
+    return { pinnedTrackKeys: nextKeys, pinnedTrackRefs: nextRefs };
   }),
   setClipboard: (clipboard) => set({ clipboard }),
   setCurrentTime: (t) => set((s) => ({
@@ -388,21 +506,61 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     if (p.itemIdx === deletedItemIdx) return null;
     return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx > deletedItemIdx ? p.itemIdx - 1 : p.itemIdx);
   })),
-  pruneInlineAfterTrackDelete: (inputIdx, deletedTrackIdx) => set((s) => remapInlineMaps(s, (p) => {
-    if (p.inputIdx !== inputIdx) return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx);
-    if (p.trackIdx === deletedTrackIdx) return null;
-    return makeInlineClipKey(p.inputIdx, p.trackIdx > deletedTrackIdx ? p.trackIdx - 1 : p.trackIdx, p.itemIdx);
-  })),
+  pruneInlineAfterTrackDelete: (scope, deletedTrackIdx) => set((s) => (
+    typeof scope === 'number'
+      ? remapInlineMaps(s, (p) => {
+        if (p.inputIdx !== scope) return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx);
+        if (p.trackIdx === deletedTrackIdx) return null;
+        return makeInlineClipKey(p.inputIdx, p.trackIdx > deletedTrackIdx ? p.trackIdx - 1 : p.trackIdx, p.itemIdx);
+      })
+      : s
+  )),
   pruneInlineAfterInputDelete: (deletedInputIdx) => set((s) => remapInlineMaps(s, (p) => {
     if (p.inputIdx === deletedInputIdx) return null;
     return makeInlineClipKey(p.inputIdx > deletedInputIdx ? p.inputIdx - 1 : p.inputIdx, p.trackIdx, p.itemIdx);
   })),
+  togglePinTrack: (scope, trackIdx) => set((s) => {
+    const key = makePinnedTrackKey(scope, trackIdx);
+    if (s.pinnedTrackKeys[key]) {
+      const nextKeys = { ...s.pinnedTrackKeys };
+      const nextRefs = { ...s.pinnedTrackRefs };
+      delete nextKeys[key];
+      delete nextRefs[key];
+      return { pinnedTrackKeys: nextKeys, pinnedTrackRefs: nextRefs };
+    }
+    const ed = useEditorStore.getState();
+    const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+    const track = getTrackAtScope(doc, scope, trackIdx);
+    if (!track) return s;
+    return {
+      pinnedTrackKeys: { ...s.pinnedTrackKeys, [key]: true },
+      pinnedTrackRefs: { ...s.pinnedTrackRefs, [key]: new Set([track]) },
+    };
+  }),
+  clearPinnedTracks: () => set((s) => (
+    Object.keys(s.pinnedTrackKeys).length === 0 ? s : { pinnedTrackKeys: {}, pinnedTrackRefs: {} }
+  )),
+  setViewFilter: (viewFilter) => set((s) => (s.viewFilter === viewFilter ? s : { viewFilter })),
+  setSearchQuery: (searchQuery) => set((s) => (s.searchQuery === searchQuery ? s : { searchQuery })),
+  setHeaderWidth: (width, persist = true) => {
+    const clamped = clampHeaderWidth(width);
+    if (persist) {
+      try { window.localStorage.setItem(HEADER_WIDTH_STORAGE_KEY, String(clamped)); } catch { /* ignore */ }
+    }
+    set((s) => (s.headerWidth === clamped ? s : { headerWidth: clamped }));
+  },
+  toggleCompactMode: () => set((s) => {
+    const next = !s.compactMode;
+    try { window.localStorage.setItem(COMPACT_MODE_STORAGE_KEY, String(next)); } catch { /* ignore */ }
+    return { compactMode: next };
+  }),
   setPendingNodeCreate: (pendingNodeCreate) => set({ pendingNodeCreate }),
   resetForDocument: () => set((s) => ({
     selection: { kind: 'timeline' }, currentTime: 0, playing: false,
     liveSyncFireEvents: false, liveSyncFromTime: null, liveSyncNonce: s.liveSyncNonce + 1,
     scrollX: 0, pendingNodeCreate: null,
     globalCollapsed: false, expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
+    viewFilter: 'all', searchQuery: '', pinnedTrackKeys: {}, pinnedTrackRefs: {},
   })),
 }));
 
@@ -929,15 +1087,23 @@ registerAnimKeysReindexedListener((animKey) => {
   }
 });
 
-// Clear item-level selection on Undo / Redo to prevent index-shift mis-deletion, and reconcile inline state on edits.
+// Clear item-level selection on Undo / Redo to prevent index-shift mis-deletion, and reconcile inline/pin state on edits.
 useEditorStore.subscribe((state, prev) => {
   if (state.activeKind !== 'timeline') return;
   const tlDoc = (state.document as TimelineData | null) ?? null;
+  const prevTlDoc = prev.activeKind === 'timeline' ? ((prev.document as TimelineData | null) ?? null) : null;
+  const sameDoc = state.activeAssetPath === prev.activeAssetPath && prev.activeKind === 'timeline';
   if (state.historyNonce !== prev.historyNonce) {
     useTimelineStore.getState().validateSelection(tlDoc, true);
     useTimelineStore.getState().reconcileExpandedInline(tlDoc);
+    if (state.document !== prev.document) {
+      useTimelineStore.getState().reconcilePinnedTracks(tlDoc, prevTlDoc, sameDoc);
+    }
   } else if (state.document !== prev.document || state.linkedDocs !== prev.linkedDocs || state.openTabs !== prev.openTabs) {
     useTimelineStore.getState().validateSelection(tlDoc, false);
     useTimelineStore.getState().reconcileExpandedInline(tlDoc);
+    if (state.document !== prev.document) {
+      useTimelineStore.getState().reconcilePinnedTracks(tlDoc, prevTlDoc, sameDoc);
+    }
   }
 });

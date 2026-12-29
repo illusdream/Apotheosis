@@ -22,7 +22,7 @@ import {
   type KeyRef,
 } from './animationEval';
 import {
-  DRAWER_H, InlineCurveCanvas, InlineCurveHeader, type CurveYRange,
+  DRAWER_H, InlineCurveCanvas, InlineCurveHeader, useDrawerHeights, type CurveYRange,
 } from './AnimationInlineCurveDrawer';
 import {
   MAX_ZOOM_PX, MIN_ZOOM_PX, requestViewportRedraw, useAnimationLifecycle, useAnimationStore,
@@ -345,6 +345,7 @@ export function AnimationTimelinePanel() {
   const [addOpen, setAddOpen] = useState(false);
   const [trackChannels, setTrackChannels] = useState<Record<string, number>>({});
   const [customYRanges, setCustomYRanges] = useState<Record<string, CurveYRange | null>>({});
+  const drawerHeights = useDrawerHeights();
 
   // Reset per-track local curve state when switching animation asset.
   useEffect(() => {
@@ -368,14 +369,16 @@ export function AnimationTimelinePanel() {
 
   const rowLayouts = useMemo(() => {
     let yCursor = 0;
+    const clipPrefix = `${activeAssetPath ?? ''}::`;
     return filteredTracks.map(({ tr, ti }) => {
       const expanded = Boolean(expandedTracks[tr.property]);
       const rowTop = yCursor;
       const rowCenterY = rowTop + ROW_H * 0.5;
-      yCursor += ROW_H + (expanded ? DRAWER_H : 0);
+      const drawerH = drawerHeights[`${clipPrefix}${tr.property}`] ?? DRAWER_H;
+      yCursor += ROW_H + (expanded ? drawerH : 0);
       return { tr, ti, expanded, rowTop, rowCenterY };
     });
-  }, [filteredTracks, expandedTracks]);
+  }, [filteredTracks, expandedTracks, activeAssetPath, drawerHeights]);
 
   const anyDisabled = useMemo(() => Object.values(mutedTracks).some(Boolean), [mutedTracks]);
   const emptyTrackCount = useMemo(
@@ -417,30 +420,33 @@ export function AnimationTimelinePanel() {
   const fitRef = useRef(fitTimelineView);
   fitRef.current = fitTimelineView;
 
-  // Non-passive wheel listeners: wheel zooms time around cursor X, Shift+wheel / deltaX pans horizontally.
+  // Non-passive wheel listeners: Ctrl+wheel zooms time around cursor X, Shift+wheel / deltaX pans horizontally; regular vertical wheel scrolls tracks natively.
   useEffect(() => {
     const onTimeWheel = (e: WheelEvent) => {
-      e.preventDefault();
       const target = e.currentTarget as HTMLElement | null;
       if (!target) return;
-      const rect = target.getBoundingClientRect();
       const st = useAnimationStore.getState();
 
-      if (e.shiftKey || (!e.ctrlKey && Math.abs(e.deltaX) > Math.abs(e.deltaY))) {
-        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-        st.setScrollX(st.scrollX + delta);
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const rect = target.getBoundingClientRect();
+        const lx = e.clientX - rect.left;
+        const curZoom = st.zoomPxPerSec;
+        const curScroll = st.scrollX;
+        const anchorT = (lx - 12 + curScroll) / curZoom;
+        const clampedDelta = Math.max(-180, Math.min(180, e.deltaY));
+        const factor = Math.exp(-clampedDelta * 0.0018);
+        const nextZoom = Math.max(MIN_ZOOM_PX, Math.min(MAX_ZOOM_PX, curZoom * factor));
+        const nextScroll = Math.max(0, anchorT * nextZoom - lx + 12);
+        useAnimationStore.setState({ zoomPxPerSec: nextZoom, scrollX: nextScroll });
         return;
       }
 
-      const lx = e.clientX - rect.left;
-      const curZoom = st.zoomPxPerSec;
-      const curScroll = st.scrollX;
-      const anchorT = (lx - 12 + curScroll) / curZoom;
-      const clampedDelta = Math.max(-180, Math.min(180, e.deltaY));
-      const factor = Math.exp(-clampedDelta * 0.0018);
-      const nextZoom = Math.max(MIN_ZOOM_PX, Math.min(MAX_ZOOM_PX, curZoom * factor));
-      const nextScroll = Math.max(0, anchorT * nextZoom - lx + 12);
-      useAnimationStore.setState({ zoomPxPerSec: nextZoom, scrollX: nextScroll });
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        e.preventDefault();
+        const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+        st.setScrollX(st.scrollX + delta);
+      }
     };
 
     const rulerEl = rulerHostRef.current;
