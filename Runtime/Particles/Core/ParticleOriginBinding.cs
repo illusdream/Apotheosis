@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Foundation.Transform;
 using Microsoft.Xna.Framework;
 
@@ -39,8 +40,7 @@ namespace Apotheosis.Runtime.Particles.Core
         public static ParticleOriginSnapshot FromTransform(in Transform3D transform, bool isAlive = true)
         {
             Matrix world = transform.ToMatrix();
-            float det = world.Determinant();
-            Matrix inverse = float.IsFinite(det) && MathF.Abs(det) > 1e-12f ? Matrix.Invert(world) : Matrix.Identity;
+            Matrix inverse = InvertSafe(in world);
             return new ParticleOriginSnapshot(in world, in inverse, transform.Position, isAlive);
         }
 
@@ -54,27 +54,41 @@ namespace Apotheosis.Runtime.Particles.Core
 
         /// <summary>保留上一帧有效变换矩阵，仅将存活标记置为失活（用于目标销毁时的脱钩烘焙）。</summary>
         public ParticleOriginSnapshot AsDead() => new(in WorldMatrix, in InverseWorldMatrix, Position, isAlive: false);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static Matrix InvertSafe(in Matrix matrix)
+        {
+            float det = matrix.Determinant();
+            return float.IsFinite(det) && MathF.Abs(det) > 1e-12f ? Matrix.Invert(matrix) : Matrix.Identity;
+        }
     }
 
     /// <summary>粒子子系统的原点绑定描述（支持静态变换、<see cref="TransformHandle"/> 或自定义采样委托）。</summary>
     public readonly struct ParticleOriginBinding
     {
         public readonly ParticleOriginKind Kind;
+        public readonly bool HasLocalOffset;
         public readonly Transform3D StaticTransform;
         public readonly TransformHandle TransformHandle;
         public readonly Func<ParticleOriginSnapshot, ParticleOriginSnapshot>? CustomSampler;
 
+        /// <summary>绑定到 <see cref="TransformHandle"/> 时的局部偏移变换（未配置或非节点绑定时返回单位变换）。</summary>
+        public Transform3D LocalOffset => Kind == ParticleOriginKind.TransformNode && HasLocalOffset ? StaticTransform : Transform3D.Identity;
+
         public ParticleOriginBinding()
         {
             Kind = ParticleOriginKind.Static;
+            HasLocalOffset = false;
             StaticTransform = Transform3D.Identity;
             TransformHandle = TransformHandle.Invalid;
             CustomSampler = null;
         }
 
-        private ParticleOriginBinding(ParticleOriginKind kind, in Transform3D staticTransform, TransformHandle transformHandle, Func<ParticleOriginSnapshot, ParticleOriginSnapshot>? customSampler)
+        private ParticleOriginBinding(ParticleOriginKind kind, bool hasLocalOffset, in Transform3D staticTransform, TransformHandle transformHandle,
+            Func<ParticleOriginSnapshot, ParticleOriginSnapshot>? customSampler)
         {
             Kind = kind;
+            HasLocalOffset = hasLocalOffset;
             StaticTransform = staticTransform;
             TransformHandle = transformHandle;
             CustomSampler = customSampler;
@@ -85,7 +99,7 @@ namespace Apotheosis.Runtime.Particles.Core
 
         /// <summary>绑定到固定 3D 变换。</summary>
         public static ParticleOriginBinding FromStatic(in Transform3D transform)
-            => new(ParticleOriginKind.Static, in transform, TransformHandle.Invalid, null);
+            => new(ParticleOriginKind.Static, false, in transform, TransformHandle.Invalid, null);
 
         /// <summary>绑定到固定 3D 坐标。</summary>
         public static ParticleOriginBinding FromPosition(Vector3 position)
@@ -97,20 +111,30 @@ namespace Apotheosis.Runtime.Particles.Core
 
         /// <summary>绑定到既有的 <see cref="TransformHandle"/> 节点。</summary>
         public static ParticleOriginBinding FromTransform(TransformHandle handle)
-            => new(ParticleOriginKind.TransformNode, Transform3D.Identity, handle, null);
+            => new(ParticleOriginKind.TransformNode, false, Transform3D.Identity, handle, null);
+
+        /// <summary>绑定到既有的 <see cref="TransformHandle"/> 节点并叠加局部空间偏移变换。</summary>
+        public static ParticleOriginBinding FromTransform(TransformHandle handle, in Transform3D localOffset)
+        {
+            if (IsDefaultZero(in localOffset) || localOffset.Equals(Transform3D.Identity))
+                return new(ParticleOriginKind.TransformNode, false, Transform3D.Identity, handle, null);
+
+            // 复用 StaticTransform 槽位保存节点局部偏移，保持结构体零膨胀
+            return new(ParticleOriginKind.TransformNode, true, in localOffset, handle, null);
+        }
 
         /// <summary>绑定到接收上一帧快照的自定义主线程采样委托。</summary>
         public static ParticleOriginBinding FromCustom(Func<ParticleOriginSnapshot, ParticleOriginSnapshot> sampler)
         {
             ArgumentNullException.ThrowIfNull(sampler);
-            return new(ParticleOriginKind.Custom, Transform3D.Identity, TransformHandle.Invalid, sampler);
+            return new(ParticleOriginKind.Custom, false, Transform3D.Identity, TransformHandle.Invalid, sampler);
         }
 
         /// <summary>绑定到无参自定义主线程采样委托。</summary>
         public static ParticleOriginBinding FromCustom(Func<ParticleOriginSnapshot> sampler)
         {
             ArgumentNullException.ThrowIfNull(sampler);
-            return new(ParticleOriginKind.Custom, Transform3D.Identity, TransformHandle.Invalid, _ => sampler());
+            return new(ParticleOriginKind.Custom, false, Transform3D.Identity, TransformHandle.Invalid, _ => sampler());
         }
 
         /// <summary>在主线程安全采样当前帧的原点世界矩阵快照；绑定目标失活或回调异常时保留上一帧有效矩阵。</summary>
@@ -119,17 +143,25 @@ namespace Apotheosis.Runtime.Particles.Core
             switch (Kind)
             {
                 case ParticleOriginKind.Static:
-                    // 防御绕过无参构造的 default(ParticleOriginBinding)（Scale 为 Zero 时回退单位变换）
-                    if (StaticTransform.Scale == Vector3.Zero && StaticTransform.Rotation == default && StaticTransform.Position == Vector3.Zero)
+                    // 防御绕过无参构造的 default(ParticleOriginBinding)（全部字段为零时回退单位变换）
+                    if (IsDefaultZero(in StaticTransform))
                         return ParticleOriginSnapshot.Identity;
                     return ParticleOriginSnapshot.FromTransform(in StaticTransform, isAlive: true);
 
                 case ParticleOriginKind.TransformNode:
                     if (TransformHandle.TryGetNode(out TransformNode? node))
                     {
-                        Matrix world = node.WorldMatrix;
-                        Matrix inv = node.WorldInverseMatrix;
-                        return new ParticleOriginSnapshot(in world, in inv, world.Translation, isAlive: true);
+                        if (!HasLocalOffset)
+                        {
+                            Matrix world = node.WorldMatrix;
+                            Matrix inv = node.WorldInverseMatrix;
+                            return new ParticleOriginSnapshot(in world, in inv, world.Translation, isAlive: true);
+                        }
+
+                        // FNA 行向量体系下局部偏移左乘节点世界矩阵：localMat * node.WorldMatrix
+                        Matrix offsetWorld = StaticTransform.ToMatrix() * node.WorldMatrix;
+                        Matrix offsetInv = ParticleOriginSnapshot.InvertSafe(in offsetWorld);
+                        return new ParticleOriginSnapshot(in offsetWorld, in offsetInv, offsetWorld.Translation, isAlive: true);
                     }
 
                     return previous.AsDead();
@@ -151,5 +183,9 @@ namespace Apotheosis.Runtime.Particles.Core
                     return previous.AsDead();
             }
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsDefaultZero(in Transform3D t)
+            => t.Scale == Vector3.Zero && t.Rotation == default && t.Position == Vector3.Zero;
     }
 }

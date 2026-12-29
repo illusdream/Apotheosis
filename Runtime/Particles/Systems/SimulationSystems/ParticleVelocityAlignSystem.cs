@@ -36,12 +36,15 @@ namespace Apotheosis.Runtime.Particles.Systems
                     if (!(speedSq >= minSq))
                         continue;
 
-                    poses[i].Rotation = MathF.Atan2(v.Y, v.X) + align.RotationOffset;
+                    ref ParticlePose2D pose = ref poses[i];
+                    // 负 Scale.X 时补偿 π 并反转偏移角，避免镜像粒子相对速度反指 180°
+                    float velAngle = MathF.Atan2(v.Y, v.X);
+                    pose.Rotation = pose.Scale.X < 0f ? velAngle + MathF.PI - align.RotationOffset : velAngle + align.RotationOffset;
                     if (align.LengthStretchFactor > 0f)
                     {
                         float stretch = 1f + MathF.Sqrt(speedSq) * align.LengthStretchFactor;
                         if (float.IsFinite(stretch))
-                            poses[i].Scale.X *= stretch;
+                            pose.Scale.X *= stretch;
                     }
                 }
             }
@@ -65,7 +68,9 @@ namespace Apotheosis.Runtime.Particles.Systems
                     float nextStretch = 1f;
                     if (speedSq >= minSq)
                     {
-                        poses[i].Rotation = MathF.Atan2(v.Y, v.X) + align.RotationOffset;
+                        ref ParticlePose2D pose = ref poses[i];
+                        float velAngle = MathF.Atan2(v.Y, v.X);
+                        pose.Rotation = pose.Scale.X < 0f ? velAngle + MathF.PI - align.RotationOffset : velAngle + align.RotationOffset;
                         if (align.LengthStretchFactor > 0f)
                         {
                             float candidate = 1f + MathF.Sqrt(speedSq) * align.LengthStretchFactor;

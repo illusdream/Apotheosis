@@ -30,7 +30,7 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
         /// <summary>初始 2D 角速度范围（弧度/秒）。</summary>
         public ParamValue<FloatRange> AngularVelocity { get; }
 
-        /// <summary>世界空间发射时是否累加宿主原点 2D 旋转角。</summary>
+        /// <summary>世界空间发射时是否继承宿主原点 2D 旋转角与镜像手性。</summary>
         public bool InheritOriginRotation { get; }
 
         public ParticleSpawnPhase Phase => ParticleSpawnPhase.Pose;
@@ -55,16 +55,40 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             FloatRange rotRange = Rotation.Resolve(in ctx.Params);
             bool randomRot = RandomRotation;
             FloatRange angRange = AngularVelocity.Resolve(in ctx.Params);
-            float originRot = !ctx.IsLocalSpace && InheritOriginRotation
-                ? MathF.Atan2(ctx.Origin.WorldMatrix.M12, ctx.Origin.WorldMatrix.M11)
-                : 0f;
 
-            for (int i = 0; i < poses.Length; i++)
+            float originRot = 0f;
+            bool mirror2D = false;
+            if (!ctx.IsLocalSpace && InheritOriginRotation)
             {
-                float s = scale.Sample(ref rng);
-                float rot = (randomRot ? rng.NextAngle() : rotRange.Sample(ref rng)) + originRot;
-                float angVel = angRange.Sample(ref rng);
-                poses[i] = new ParticlePose2D(rot, angVel, new Vector2(s * mul.X, s * mul.Y));
+                Matrix m = ctx.Origin.WorldMatrix;
+                bool hasAxisX = float.IsFinite(m.M11) && float.IsFinite(m.M12) && (m.M11 != 0f || m.M12 != 0f);
+                // 直接消费发射器在世界空间预判定的 2D 镜像真源：还原未翻转基准角并同步反转局部旋转、角速度与 X 缩放符号，防止倒翻 180°
+                mirror2D = ctx.OriginMirror2D;
+                if (mirror2D)
+                    originRot = hasAxisX ? MathF.Atan2(-m.M12, -m.M11) : 0f;
+                else
+                    originRot = hasAxisX ? MathF.Atan2(m.M12, m.M11) : 0f;
+            }
+
+            if (mirror2D)
+            {
+                for (int i = 0; i < poses.Length; i++)
+                {
+                    float s = scale.Sample(ref rng);
+                    float localRot = randomRot ? rng.NextAngle() : rotRange.Sample(ref rng);
+                    float angVel = -angRange.Sample(ref rng);
+                    poses[i] = new ParticlePose2D(originRot - localRot, angVel, new Vector2(-(s * mul.X), s * mul.Y));
+                }
+            }
+            else
+            {
+                for (int i = 0; i < poses.Length; i++)
+                {
+                    float s = scale.Sample(ref rng);
+                    float localRot = randomRot ? rng.NextAngle() : rotRange.Sample(ref rng);
+                    float angVel = angRange.Sample(ref rng);
+                    poses[i] = new ParticlePose2D(localRot + originRot, angVel, new Vector2(s * mul.X, s * mul.Y));
+                }
             }
         }
     }

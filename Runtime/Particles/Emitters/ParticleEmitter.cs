@@ -9,6 +9,7 @@ using Apotheosis.Runtime.Particles.Emitters.Modules;
 using Apotheosis.Runtime.Particles.Emitters.SpawnRules;
 using Apotheosis.Runtime.Particles.Fragments;
 using Friflo.Engine.ECS;
+using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Particles.Emitters
 {
@@ -29,6 +30,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
         private IParticleSpawnRule[] _rules = Array.Empty<IParticleSpawnRule>();
         private IParticleSpawnModule[] _modules = Array.Empty<IParticleSpawnModule>();
         private ParticleTemplate? _template;
+        private bool _inheritOriginRotation2D;
         private volatile bool _baked;
 
 #if DEBUG
@@ -145,10 +147,13 @@ namespace Apotheosis.Runtime.Particles.Emitters
             ComponentTypes mergedTypes = default;
             int moduleCount = _pendingModules.Count;
             var sortedModules = new IParticleSpawnModule[moduleCount];
+            bool inheritOriginRotation2D = false;
             for (int i = 0; i < moduleCount; i++)
             {
                 IParticleSpawnModule mod = _pendingModules[i];
                 sortedModules[i] = mod;
+                if (mod is InitPose2DModule { InheritOriginRotation: true })
+                    inheritOriginRotation2D = true;
                 ComponentTypes provided = mod.ProvidedComponents;
                 mergedTypes.Add(in provided);
             }
@@ -185,6 +190,7 @@ namespace Apotheosis.Runtime.Particles.Emitters
             _modules = sortedModules;
             _rules = _pendingRules.Count > 0 ? _pendingRules.ToArray() : Array.Empty<IParticleSpawnRule>();
             _template = ParticleTemplate.Bake(Name, new ParticleFragment(mergedTypes));
+            _inheritOriginRotation2D = inheritOriginRotation2D;
             _pendingModules.Clear();
             _pendingRules.Clear();
             _baked = true;
@@ -217,8 +223,26 @@ namespace Apotheosis.Runtime.Particles.Emitters
 
             ParticleSpawnBatch batch = ctx.Allocate(_template, count);
             IParticleSpawnModule[] modules = _modules;
-            for (int i = 0; i < modules.Length; i++)
-                modules[i].Initialize(in batch, in ctx, ref rng);
+
+            // 仅在世界空间且本蓝图开启 2D 宿主旋转继承时单次判定 2D 镜像，并透传给所有后置初始化模块作为统一真源
+            bool originMirror2D = false;
+            if (!ctx.IsLocalSpace && _inheritOriginRotation2D)
+            {
+                Matrix m = ctx.Origin.WorldMatrix;
+                originMirror2D = (m.M11 * m.M22 - m.M12 * m.M21) < 0f;
+            }
+
+            if (originMirror2D != ctx.OriginMirror2D)
+            {
+                ParticleEmitContext moduleCtx = ctx.WithOriginMirror2D(originMirror2D);
+                for (int i = 0; i < modules.Length; i++)
+                    modules[i].Initialize(in batch, in moduleCtx, ref rng);
+            }
+            else
+            {
+                for (int i = 0; i < modules.Length; i++)
+                    modules[i].Initialize(in batch, in ctx, ref rng);
+            }
         }
 
         private void EnsureMutable()

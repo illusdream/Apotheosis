@@ -56,7 +56,10 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
                 if (speedSq >= align.MinSpeedSq && speedSq > 1e-6f && float.IsFinite(speedSq))
                 {
                     ref ParticlePose2D pose = ref poses[i];
-                    pose.Rotation = MathF.Atan2(vel.Y, vel.X) + align.RotationOffset;
+                    // X 轴负缩放（含起始 0 缩放且来自镜像宿主）时补偿 π 并反转偏移角，使 diag(-a, b) * R(θ) 的 +X 仍对准速度方向
+                    bool mirroredX = pose.Scale.X < 0f || (pose.Scale.X == 0f && ctx.OriginMirror2D);
+                    float velAngle = MathF.Atan2(vel.Y, vel.X);
+                    pose.Rotation = mirroredX ? velAngle + MathF.PI - align.RotationOffset : velAngle + align.RotationOffset;
 
                     if (align.LengthStretchFactor > 0f && float.IsFinite(align.LengthStretchFactor))
                     {

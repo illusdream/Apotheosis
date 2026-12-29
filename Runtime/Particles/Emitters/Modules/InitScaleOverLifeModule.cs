@@ -49,18 +49,29 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
 
         public void Initialize(in ParticleSpawnBatch batch, in ParticleEmitContext ctx, ref ParticleRandom rng)
         {
+            Vector3 endScale = EndScale;
+            EaseType ease = Ease;
+
             if (StartScaleOverride is Vector3 fixedStart)
             {
-                batch.Fill(new ParticleScaleOverLife(fixedStart, EndScale, Ease));
-                // 同步回写基础姿态缩放，确保暂停帧或后置 VelocityAlign 基于覆盖后的起始缩放计算
                 if (batch.Has<ParticlePose2D>())
                 {
+                    // 按 ctx.OriginMirror2D 整批无分支分流，覆盖 2D 起止缩放与初始姿态时同步取反 X，防止插值穿零翻正或误判 -0f / 手配负缩放
+                    bool mirror2D = ctx.OriginMirror2D;
+                    Vector3 curveStart = mirror2D ? new Vector3(-fixedStart.X, fixedStart.Y, fixedStart.Z) : fixedStart;
+                    Vector3 curveEnd = mirror2D ? new Vector3(-endScale.X, endScale.Y, endScale.Z) : endScale;
+                    batch.Fill(new ParticleScaleOverLife(curveStart, curveEnd, ease));
+
                     Span<ParticlePose2D> poses = batch.GetSpan<ParticlePose2D>();
-                    var scale2D = new Vector2(fixedStart.X, fixedStart.Y);
+                    Vector2 start2D = new(curveStart.X, curveStart.Y);
                     for (int i = 0; i < poses.Length; i++)
-                        poses[i].Scale = scale2D;
+                        poses[i].Scale = start2D;
+                    return;
                 }
-                else if (batch.Has<ParticlePose3D>())
+
+                batch.Fill(new ParticleScaleOverLife(fixedStart, endScale, ease));
+                // 同步回写基础姿态缩放，确保暂停帧或后置系统基于覆盖后的起始缩放计算
+                if (batch.Has<ParticlePose3D>())
                 {
                     Span<ParticlePose3D> poses = batch.GetSpan<ParticlePose3D>();
                     for (int i = 0; i < poses.Length; i++)
@@ -71,15 +82,13 @@ namespace Apotheosis.Runtime.Particles.Emitters.Modules
             }
 
             Span<ParticleScaleOverLife> curves = batch.GetSpan<ParticleScaleOverLife>();
-            Vector3 endScale = EndScale;
-            EaseType ease = Ease;
-
             if (batch.Has<ParticlePose2D>())
             {
                 ReadOnlySpan<ParticlePose2D> poses = batch.GetSpan<ParticlePose2D>();
-                Vector2 end2D = new(endScale.X, endScale.Y);
+                // 按 ctx.OriginMirror2D 整批无分支分流，将目标缩放 X 同步取反以与宿主镜像后的起始缩放全程同号
+                Vector2 targetEnd = ctx.OriginMirror2D ? new Vector2(-endScale.X, endScale.Y) : new Vector2(endScale.X, endScale.Y);
                 for (int i = 0; i < curves.Length; i++)
-                    curves[i] = new ParticleScaleOverLife(poses[i].Scale, end2D, ease);
+                    curves[i] = new ParticleScaleOverLife(poses[i].Scale, targetEnd, ease);
             }
             else if (batch.Has<ParticlePose3D>())
             {

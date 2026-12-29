@@ -15,6 +15,9 @@ namespace Apotheosis.Runtime.Particles.Emitters
         /// <summary>目标粒子存储是否处于局部空间模式。</summary>
         public readonly bool IsLocalSpace;
 
+        /// <summary>仅在世界空间、本发射器开启 2D 宿主旋转继承且宿主 2D 行列式为负时为 <c>true</c>。</summary>
+        public readonly bool OriginMirror2D;
+
         /// <summary>本次发射关联的世界原点快照（局部空间下为宿主原点；世界空间或全局发射下为发射基准变换）。</summary>
         public readonly ParticleOriginSnapshot Origin;
 
@@ -27,14 +30,19 @@ namespace Apotheosis.Runtime.Particles.Emitters
         /// <summary>目标存储当前已存活的粒子实体数量。</summary>
         public int CurrentParticleCount => _slot.EntityCount;
 
-        internal ParticleEmitContext(ParticleStoreSlot slot, bool isLocalSpace, scoped in ParticleOriginSnapshot origin, float emissionRateScale = 1f, ParticleParamView paramsView = default)
+        internal ParticleEmitContext(ParticleStoreSlot slot, bool isLocalSpace, scoped in ParticleOriginSnapshot origin, float emissionRateScale = 1f,
+            ParticleParamView paramsView = default, bool originMirror2D = false)
         {
             _slot = slot;
             IsLocalSpace = isLocalSpace;
+            OriginMirror2D = originMirror2D;
             Origin = origin;
             EmissionRateScale = float.IsFinite(emissionRateScale) && emissionRateScale >= 0f ? emissionRateScale : 1f;
             Params = paramsView;
         }
+
+        internal ParticleEmitContext WithOriginMirror2D(bool originMirror2D)
+            => new(_slot, IsLocalSpace, in Origin, EmissionRateScale, Params, originMirror2D);
 
         /// <summary>构造指向指定小型独立粒子子系统的发射上下文。</summary>
         internal static ParticleEmitContext ForInstance(ParticleInstance instance, float emissionRateScale = 1f, ReadOnlySpan<byte> overrideParams = default)
