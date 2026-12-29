@@ -2,6 +2,7 @@
 
 using System;
 using Apotheosis.Runtime.Animation;
+using Apotheosis.Runtime.Foundation.Transform;
 using Apotheosis.Runtime.Timeline;
 
 namespace Apotheosis.Runtime.Actors.Items
@@ -23,6 +24,20 @@ namespace Apotheosis.Runtime.Actors.Items
         /// <summary>存活状态下暴露给时间轴的物品动画运行时叶目标。</summary>
         [TimelineTarget("anim")]
         public AnimationRuntime? Anim => Actor.IsAlive ? Actor.ItemAnimation : null;
+
+        /// <summary>尝试获取物品根变换节点句柄。</summary>
+        [TimelineTarget("transform")]
+        public bool TryGetTransform(out TransformHandle transform)
+        {
+            if (Actor.IsAlive && Actor.Transform is { NodeHandle.IsValid: true } transformComponent)
+            {
+                transform = transformComponent.NodeHandle;
+                return true;
+            }
+
+            transform = default;
+            return false;
+        }
     }
 
     /// <summary>向时间轴暴露单精灵手持物品 Actor 及其精灵动画能力的输入集合。</summary>

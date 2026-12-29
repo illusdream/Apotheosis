@@ -52,6 +52,8 @@ namespace Apotheosis.Runtime.Timeline
         void OnTick(TTarget target, in TimelineWindowContext context) { }
         /// <summary>离开窗口或中止时触发。</summary>
         void OnExit(TTarget target, in TimelineWindowContext context);
+        /// <summary>离开窗口或中止时若目标已失效则触发，用于释放不依赖目标的外部资源句柄。</summary>
+        void OnAbort() { }
     }
 
     /// <summary>逆变时间轴持续窗口配置契约。</summary>
@@ -177,6 +179,12 @@ namespace Apotheosis.Runtime.Timeline
                         TimelineWindowContext tick = new(segment.To, window.StartTime, window.EndTime, segment.Duration);
                         instance.OnTick(tickTarget, in tick);
                     }
+                    else
+                    {
+                        // 目标在活跃窗口内失效时当帧立刻中止并清活跃标记，防止外部资源句柄延迟释放或重复中止。
+                        _active[i] = false;
+                        instance.OnAbort();
+                    }
                 }
                 if (_track.Muted)
                     ExitAll(segment.To, segment.Duration);
@@ -187,7 +195,10 @@ namespace Apotheosis.Runtime.Timeline
                 // 无论目标是否仍有效，均先清零活跃标记，防止失效叶目标导致窗口永久卡在活跃态。
                 _active[index] = false;
                 if (!_getTarget(out TTarget target))
+                {
+                    _instances[index].OnAbort();
                     return;
+                }
                 ITimelineWindow<TTarget> window = _track._windows[index];
                 TimelineWindowContext context = new(time, window.StartTime, window.EndTime, duration);
                 _instances[index].OnExit(target, in context);
