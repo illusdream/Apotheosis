@@ -280,7 +280,7 @@ namespace Apotheosis.Runtime.Particles.Systems
             for (int i = 0; i < count; i++)
             {
                 BucketEntry entry = active[i];
-                if (!entry.Mesh.IsEmpty)
+                if (!entry.Mesh.IsEmpty && RenderManager.Targets.IsAlive(entry.Target))
                     SubmitBucket(entry.Target, entry.Material, entry.MeshHandle, entry.SubLayer, entry.SortOrder);
             }
         }

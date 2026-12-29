@@ -3,6 +3,7 @@
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Core;
+using Apotheosis.Runtime.Particles.Systems;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -13,7 +14,7 @@ using Microsoft.Xna.Framework.Graphics;
 using ReLogic.Content;
 using Terraria;
 
-namespace Apotheosis.Runtime.Particles.Systems
+namespace Apotheosis.Content.Particles
 {
     /// <summary>像素化色阶雾粒子硬件实例化渲染系统（对应 <c>FogParticle.fx / InstancedTech</c> 与 <c>UnitQuad2D</c>）。</summary>
     public sealed class FogRenderSystem : InstancedShaderRenderSystemBase<FogRenderData>

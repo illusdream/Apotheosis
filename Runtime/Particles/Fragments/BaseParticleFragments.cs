@@ -1,11 +1,6 @@
 #nullable enable
 
-using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Particles.Components;
-using Apotheosis.Runtime.Rendering.Geometry;
-using Apotheosis.Runtime.Rendering.Materials;
-using Apotheosis.Runtime.Rendering.Targets;
-using Microsoft.Xna.Framework;
 
 namespace Apotheosis.Runtime.Particles.Fragments
 {
@@ -26,18 +21,5 @@ namespace Apotheosis.Runtime.Particles.Fragments
 
         /// <summary>序列帧图集动画布局（<c>ParticleSheetAnim + QuadAtlasRenderData</c>）。</summary>
         public static readonly ParticleFragment SheetAnim = ParticleFragment.From<ParticleSheetAnim, QuadAtlasRenderData>();
-    }
-
-    /// <summary>面向发射器编写的无状态批次快捷填充助手（仅作单次 <c>Fill</c> 语法糖，不引入多余覆盖）。</summary>
-    public static class ParticleSpawnBatchExtensions
-    {
-        /// <summary>一次性填充基础图集面片的共享渲染路由与 UV 矩形。</summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void FillQuadRender(this in ParticleSpawnBatch batch, RenderTargetHandle target, MaterialHandle material, Vector2 baseSize,
-            Vector4? color = null, Vector4? uvRect = null, byte subLayer = 0, sbyte sortOrder = 0, Vector2 pivot = default)
-        {
-            batch.Fill(new ParticleRenderBase(target, material, baseSize, color, subLayer, sortOrder, pivot));
-            batch.Fill(new QuadAtlasRenderData(uvRect ?? InstanceData.FullUvRect));
-        }
     }
 }

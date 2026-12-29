@@ -3,6 +3,7 @@
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Core;
+using Apotheosis.Runtime.Particles.Systems;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -12,7 +13,7 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using Terraria;
 
-namespace Apotheosis.Runtime.Particles.Systems
+namespace Apotheosis.Content.Particles
 {
     /// <summary>终焉撕裂故障粒子硬件实例化渲染系统（支持同网格零拷贝附加提交至 <c>PostProcess.BloomMask</c>）。</summary>
     public sealed class EndGlitchRenderSystem : InstancedShaderRenderSystemBase<EndGlitchRenderData>
@@ -59,7 +60,7 @@ namespace Apotheosis.Runtime.Particles.Systems
 
         protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, sbyte sortOrder)
         {
-            if (!RenderManager.Targets.IsAlive(target) || !_baseMaterial.IsValid)
+            if (!_baseMaterial.IsValid)
                 return;
 
             RenderManager.Commands.Submit(target, _baseMaterial, instancedMesh, subLayer, sortOrder);

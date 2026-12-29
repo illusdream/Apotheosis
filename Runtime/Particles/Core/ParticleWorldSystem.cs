@@ -1,7 +1,9 @@
 #nullable enable
 
 using System;
+using System.Collections.Generic;
 using System.Threading;
+using Apotheosis.Runtime.Particles.Systems;
 using Apotheosis.Runtime.Rendering;
 using Microsoft.Xna.Framework;
 using Terraria;
@@ -19,20 +21,109 @@ namespace Apotheosis.Runtime.Particles.Core
         private static volatile bool _unloading;
         private static volatile ParticleRuntime? _runtime;
         private static volatile ParticlePipeline? _pipeline;
+        private static List<IParticleSimSystem>? _pendingSimSystems;
+        private static List<IParticleRenderSystem>? _pendingRenderSystems;
+        private static bool _renderSystemsInitialized;
         private static int _mainThreadId;
         private static int _activeTickCount;
 
         /// <summary>当前活跃粒子运行时（服务端或已卸载时为 <c>null</c>）。</summary>
         internal static ParticleRuntime? Runtime => _unloading ? null : _runtime;
 
-        /// <summary>当前活跃粒子管线装配器（供注册自定义模拟或 Shader 渲染系统）。</summary>
-        internal static ParticlePipeline? Pipeline => _unloading ? null : _pipeline;
-
         /// <summary>获取粒子运行时的最新统计快照。</summary>
         public static ParticleRuntimeStats GetStats()
         {
             ParticleRuntime? rt = Runtime;
             return rt is not null ? rt.GetStats() : default;
+        }
+
+        /// <summary>向粒子模拟管线注册自定义模拟系统（支持装载前暂存并在装载时刷入，按类型去重）。</summary>
+        public static void RegisterSimSystem(IParticleSimSystem system)
+        {
+            ArgumentNullException.ThrowIfNull(system);
+            if (Main.dedServ || _unloading)
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (_unloading)
+                    return;
+
+                ParticlePipeline? pipeline = _pipeline;
+                if (pipeline is null)
+                {
+                    _pendingSimSystems ??= new List<IParticleSimSystem>();
+                    Type systemType = system.GetType();
+                    for (int i = 0; i < _pendingSimSystems.Count; i++)
+                    {
+                        if (_pendingSimSystems[i].GetType() == systemType)
+                            return;
+                    }
+
+                    _pendingSimSystems.Add(system);
+                    return;
+                }
+
+                pipeline.RegisterSimSystem(system);
+            }
+        }
+
+        /// <summary>向粒子渲染管线注册自定义 Shader 粒度渲染系统（支持装载前暂存与后置注册主线程初始化后再入队，按类型去重）。</summary>
+        public static void RegisterRenderSystem(IParticleRenderSystem system)
+        {
+            ArgumentNullException.ThrowIfNull(system);
+            if (Main.dedServ || _unloading)
+                return;
+
+            Type systemType = system.GetType();
+            ParticlePipeline? targetPipeline;
+
+            lock (_lifecycleLock)
+            {
+                if (_unloading)
+                    return;
+
+                ParticlePipeline? pipeline = _pipeline;
+                if (pipeline is null)
+                {
+                    _pendingRenderSystems ??= new List<IParticleRenderSystem>();
+                    for (int i = 0; i < _pendingRenderSystems.Count; i++)
+                    {
+                        if (_pendingRenderSystems[i].GetType() == systemType)
+                            return;
+                    }
+
+                    _pendingRenderSystems.Add(system);
+                    return;
+                }
+
+                if (!_renderSystemsInitialized)
+                {
+                    pipeline.RegisterRenderSystem(system);
+                    return;
+                }
+
+                if (pipeline.ContainsRenderSystem(systemType))
+                    return;
+
+                targetPipeline = pipeline;
+            }
+
+            // 迟到注册：释放 _lifecycleLock 后派发至主线程先完成初始化，成功后再写入管线，避免未初始化即被打包或提交
+            Main.RunOnMainThread(() =>
+            {
+                if (_unloading || RenderManager.IsUnloading)
+                    return;
+
+                lock (_lifecycleLock)
+                {
+                    if (_unloading || RenderManager.IsUnloading || !ReferenceEquals(_pipeline, targetPipeline) || targetPipeline.ContainsRenderSystem(systemType))
+                        return;
+
+                    system.InitializeOnMainThread();
+                    targetPipeline.RegisterRenderSystem(system);
+                }
+            });
         }
 
 #if DEBUG
@@ -50,10 +141,25 @@ namespace Apotheosis.Runtime.Particles.Core
             lock (_lifecycleLock)
             {
                 _unloading = false;
+                _renderSystemsInitialized = false;
                 if (Main.dedServ)
                     return;
 
                 var pipeline = new ParticlePipeline();
+                if (_pendingSimSystems is not null)
+                {
+                    for (int i = 0; i < _pendingSimSystems.Count; i++)
+                        pipeline.RegisterSimSystem(_pendingSimSystems[i]);
+                    _pendingSimSystems = null;
+                }
+
+                if (_pendingRenderSystems is not null)
+                {
+                    for (int i = 0; i < _pendingRenderSystems.Count; i++)
+                        pipeline.RegisterRenderSystem(_pendingRenderSystems[i]);
+                    _pendingRenderSystems = null;
+                }
+
                 var rt = new ParticleRuntime();
                 rt.SetLogger(Mod.Logger);
                 rt.SetPipeline(pipeline);
@@ -74,7 +180,7 @@ namespace Apotheosis.Runtime.Particles.Core
             if (_unloading || Main.dedServ)
                 return;
 
-            // 主线程预热各粒子渲染系统的贴图与受保护材质，持 _lifecycleLock 与后台 Unload 严格串行化
+            // 主线程预热各粒子渲染系统的贴图与受保护材质，持 _lifecycleLock 与后台 Unload 及后置注册严格串行化
             Main.RunOnMainThread(static () =>
             {
                 if (_unloading || RenderManager.IsUnloading)
@@ -87,6 +193,7 @@ namespace Apotheosis.Runtime.Particles.Core
                         return;
 
                     pipeline.InitializeRenderSystemsOnMainThread();
+                    _renderSystemsInitialized = true;
                 }
             });
         }
@@ -139,10 +246,10 @@ namespace Apotheosis.Runtime.Particles.Core
 
         public override void Unload()
         {
-            // 先置位卸载标记并摘除渲染前提交事件，再持锁与可能运行中的 OnPreDrawSubmit / PostUpdateEverything 严格串行化
+            // 先置位卸载标记并安全退订渲染前提交事件，再持锁与可能运行中的 OnPreDrawSubmit / PostUpdateEverything 严格串行化
             _unloading = true;
             if (!Main.dedServ)
-                RenderManager.OnPreDrawSubmit -= OnPreDrawSubmit;
+                RenderManager.UnsubscribePreDrawSubmit(OnPreDrawSubmit);
 
             ParticleRuntime? toShutdown;
             lock (_lifecycleLock)
@@ -150,6 +257,9 @@ namespace Apotheosis.Runtime.Particles.Core
                 toShutdown = _runtime;
                 _runtime = null;
                 _pipeline = null;
+                _pendingSimSystems = null;
+                _pendingRenderSystems = null;
+                _renderSystemsInitialized = false;
                 Volatile.Write(ref _mainThreadId, 0);
             }
 

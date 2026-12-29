@@ -3,6 +3,7 @@
 using System.Runtime.CompilerServices;
 using Apotheosis.Runtime.Particles.Components;
 using Apotheosis.Runtime.Particles.Core;
+using Apotheosis.Runtime.Particles.Systems;
 using Apotheosis.Runtime.Rendering;
 using Apotheosis.Runtime.Rendering.Geometry;
 using Apotheosis.Runtime.Rendering.Materials;
@@ -13,7 +14,7 @@ using Microsoft.Xna.Framework.Graphics;
 using ReLogic.Content;
 using Terraria;
 
-namespace Apotheosis.Runtime.Particles.Systems
+namespace Apotheosis.Content.Particles
 {
     /// <summary>相位折跃空间切口粒子硬件实例化双 Pass 渲染系统（同网格零拷贝同步提交至主画面与 <c>PostProcess.BloomMask</c>）。</summary>
     public sealed class PhaseWarpRenderSystem : InstancedShaderRenderSystemBase<PhaseWarpRenderData>
@@ -67,7 +68,7 @@ namespace Apotheosis.Runtime.Particles.Systems
 
         protected override void SubmitBucket(RenderTargetHandle target, MaterialHandle material, MeshHandle instancedMesh, byte subLayer, sbyte sortOrder)
         {
-            if (!RenderManager.Targets.IsAlive(target) || !_baseMaterial.IsValid)
+            if (!_baseMaterial.IsValid)
                 return;
 
             RenderManager.Commands.Submit(target, _baseMaterial, instancedMesh, subLayer, sortOrder);

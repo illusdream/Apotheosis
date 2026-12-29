@@ -354,7 +354,7 @@ namespace Apotheosis.Runtime.Particles.Components
         [DebugField(Hidden = true)]
         public float FrameTimer;
 
-        // 标记首帧是否已将当前帧格写入 QuadAtlasRenderData.UvRect，避免配合 FillQuadRender 时首帧显示整张大图
+        // 标记首帧是否已将当前帧格写入 QuadAtlasRenderData.UvRect，避免配合 InitQuadRenderModule 时首帧显示整张大图
         internal bool UvSynced;
 
         public ParticleSheetAnim(ushort columns, ushort rows, ushort frameCount = 0, float frameRate = 0f, ushort startFrame = 0)

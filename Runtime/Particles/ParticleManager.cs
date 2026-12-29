@@ -433,18 +433,10 @@ namespace Apotheosis.Runtime.Particles
 
         // ==================== 管线扩展注册 ====================
 
-        /// <summary>向粒子模拟管线追加注册自定义模拟系统。</summary>
-        public static void RegisterSimSystem(IParticleSimSystem system)
-        {
-            ArgumentNullException.ThrowIfNull(system);
-            ParticleWorldSystem.Pipeline?.RegisterSimSystem(system);
-        }
+        /// <summary>向粒子模拟管线追加注册自定义模拟系统（按具体类型去重，同类型重复注册跳过）。</summary>
+        public static void RegisterSimSystem(IParticleSimSystem system) => ParticleWorldSystem.RegisterSimSystem(system);
 
-        /// <summary>向粒子渲染管线追加注册自定义 Shader 粒度渲染系统。</summary>
-        public static void RegisterRenderSystem(IParticleRenderSystem system)
-        {
-            ArgumentNullException.ThrowIfNull(system);
-            ParticleWorldSystem.Pipeline?.RegisterRenderSystem(system);
-        }
+        /// <summary>向粒子渲染管线追加注册自定义 Shader 粒度渲染系统（按具体类型去重，同类型重复注册跳过）。</summary>
+        public static void RegisterRenderSystem(IParticleRenderSystem system) => ParticleWorldSystem.RegisterRenderSystem(system);
     }
 }

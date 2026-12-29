@@ -3,13 +3,15 @@
 using System;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Particles.Components;
+using Apotheosis.Runtime.Particles.Emitters;
+using Apotheosis.Runtime.Particles.Emitters.Modules;
 using Apotheosis.Runtime.Particles.Fragments;
 using Apotheosis.Runtime.Rendering.Materials;
 using Apotheosis.Runtime.Rendering.Targets;
 using Friflo.Engine.ECS;
 using Microsoft.Xna.Framework;
 
-namespace Apotheosis.Runtime.Particles.Emitters.Modules
+namespace Apotheosis.Content.Particles
 {
     /// <summary>相位折跃空间切口粒子渲染初始化模块（提供并初始化 <see cref="ParticleRenderBase"/> 与 <see cref="PhaseWarpRenderData"/>）。</summary>
     [ProvidesComponents(typeof(ParticleRenderBase), typeof(PhaseWarpRenderData))]

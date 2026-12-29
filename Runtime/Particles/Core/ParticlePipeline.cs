@@ -39,38 +39,67 @@ namespace Apotheosis.Runtime.Particles.Core
             _renderSystems = new IParticleRenderSystem[]
             {
                 new BasicQuadRenderSystem(),
-                new FogRenderSystem(),
-                new EndGlitchRenderSystem(),
-                new PhaseWarpRenderSystem(),
-                new ARealmPearlRenderSystem(),
             };
         }
 
-        /// <summary>追加注册自定义模拟系统（写时复制替换不可变数组，保证工作线程零锁安全读取）。</summary>
-        public void RegisterSimSystem(IParticleSimSystem system)
+        /// <summary>追加注册自定义模拟系统（按类型去重并写时复制替换不可变数组，保证工作线程零锁安全读取）。</summary>
+        public bool RegisterSimSystem(IParticleSimSystem system)
         {
             ArgumentNullException.ThrowIfNull(system);
+            Type systemType = system.GetType();
             lock (_registerLock)
             {
                 IParticleSimSystem[] prev = _simSystems;
+                for (int i = 0; i < prev.Length; i++)
+                {
+                    if (prev[i].GetType() == systemType)
+                        return false;
+                }
+
                 var next = new IParticleSimSystem[prev.Length + 1];
                 Array.Copy(prev, next, prev.Length);
                 next[prev.Length] = system;
                 Volatile.Write(ref _simSystems, next);
+                return true;
             }
         }
 
-        /// <summary>追加注册自定义 Shader 粒度渲染系统（写时复制替换不可变数组，保证主线程与工作线程零锁安全读取）。</summary>
-        public void RegisterRenderSystem(IParticleRenderSystem system)
+        /// <summary>检查渲染管线中是否已注册指定类型的渲染系统。</summary>
+        public bool ContainsRenderSystem(Type systemType)
+        {
+            ArgumentNullException.ThrowIfNull(systemType);
+            lock (_registerLock)
+            {
+                IParticleRenderSystem[] current = _renderSystems;
+                for (int i = 0; i < current.Length; i++)
+                {
+                    if (current[i].GetType() == systemType)
+                        return true;
+                }
+
+                return false;
+            }
+        }
+
+        /// <summary>追加注册自定义 Shader 粒度渲染系统（按类型去重并写时复制替换不可变数组，保证主线程与工作线程零锁安全读取）。</summary>
+        public bool RegisterRenderSystem(IParticleRenderSystem system)
         {
             ArgumentNullException.ThrowIfNull(system);
+            Type systemType = system.GetType();
             lock (_registerLock)
             {
                 IParticleRenderSystem[] prev = _renderSystems;
+                for (int i = 0; i < prev.Length; i++)
+                {
+                    if (prev[i].GetType() == systemType)
+                        return false;
+                }
+
                 var next = new IParticleRenderSystem[prev.Length + 1];
                 Array.Copy(prev, next, prev.Length);
                 next[prev.Length] = system;
                 Volatile.Write(ref _renderSystems, next);
+                return true;
             }
         }
 

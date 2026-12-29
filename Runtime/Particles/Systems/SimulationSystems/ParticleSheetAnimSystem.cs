@@ -61,7 +61,7 @@ namespace Apotheosis.Runtime.Particles.Systems
                         }
                     }
 
-                    // 首帧强制同步一次，避免配合 FillQuadRender 默认 FullUvRect 显示整张序列帧大图
+                    // 首帧强制同步一次，避免配合 InitQuadRenderModule 默认 FullUvRect 显示整张序列帧大图
                     if (!anim.UvSynced || nextFrame != anim.CurrentFrame)
                     {
                         anim.CurrentFrame = nextFrame;

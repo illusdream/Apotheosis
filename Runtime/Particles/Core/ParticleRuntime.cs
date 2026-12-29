@@ -83,38 +83,36 @@ namespace Apotheosis.Runtime.Particles.Core
             StopInstance = 1,
             /// <summary>按指定策略销毁实例并处理残留粒子。</summary>
             DestroyInstance = 2,
-            /// <summary>在粒子工作线程执行自定义回调。</summary>
-            CustomWorkerAction = 3,
             /// <summary>向实例挂载发射器。</summary>
-            AttachEmitter = 4,
+            AttachEmitter = 3,
             /// <summary>清除实例挂载的全部发射器。</summary>
-            ClearEmitters = 5,
+            ClearEmitters = 4,
             /// <summary>向全局世界粒子存储发射粒子。</summary>
-            EmitGlobal = 6,
+            EmitGlobal = 5,
             /// <summary>向指定实例发射粒子。</summary>
-            EmitToInstance = 7,
+            EmitToInstance = 6,
             /// <summary>设置发射器的发射速率倍率。</summary>
-            SetEmitterRateScale = 8,
+            SetEmitterRateScale = 7,
             /// <summary>设置发射器是否启用。</summary>
-            SetEmitterEnabled = 9,
+            SetEmitterEnabled = 8,
             /// <summary>从实例移除指定发射器。</summary>
-            DetachEmitter = 10,
+            DetachEmitter = 9,
             /// <summary>触发指定发射器的突发发射。</summary>
-            TriggerEmitterBurst = 11,
+            TriggerEmitterBurst = 10,
             /// <summary>设置实例的模拟时间倍率。</summary>
-            SetInstanceTimeScale = 12,
+            SetInstanceTimeScale = 11,
             /// <summary>添加全局力场或实例局部力场。</summary>
-            AddForceField = 13,
+            AddForceField = 12,
             /// <summary>更新指定全局或局部力场的参数。</summary>
-            UpdateForceField = 14,
+            UpdateForceField = 13,
             /// <summary>移除指定的全局或局部力场。</summary>
-            RemoveForceField = 15,
+            RemoveForceField = 14,
             /// <summary>清除全部全局力场。</summary>
-            ClearGlobalForceFields = 16,
+            ClearGlobalForceFields = 15,
             /// <summary>向运行中实例增量写入或覆写动态参数。</summary>
-            SetInstanceParams = 17,
+            SetInstanceParams = 16,
             /// <summary>清空运行中实例的全部动态参数。</summary>
-            ClearInstanceParams = 18,
+            ClearInstanceParams = 17,
         }
 
         private struct ControlCommand
@@ -135,7 +133,6 @@ namespace Apotheosis.Runtime.Particles.Core
             public IParticleEmitter? Emitter;
             public ParticleTemplate? Template;
             public ParticleBatchInitializer? Initializer;
-            public Action<ParticleRuntime>? CustomAction;
             public int ParamOffset;
             public int ParamLength;
         }
@@ -242,7 +239,7 @@ namespace Apotheosis.Runtime.Particles.Core
         private ulong _workerSteps;
         private double _lastStepMs;
 
-        /// <summary>工作线程独占的常驻全局世界存储槽（仅限工作线程内部或自定义工作线程指令访问）。</summary>
+        /// <summary>工作线程独占的常驻全局世界存储槽（仅限工作线程内部访问）。</summary>
         internal ParticleStoreSlot GlobalWorldSlot => _globalWorldSlot;
 
         /// <summary>配置日志输出接口（可选）。</summary>
@@ -785,21 +782,6 @@ namespace Apotheosis.Runtime.Particles.Core
             {
                 Kind = ControlCommandKind.ClearGlobalForceFields,
                 Domain = ParticleUpdateDomain.World,
-            });
-        }
-
-        /// <summary>投递一个将在粒子工作线程独占执行的自定义操作（用于后续发射与迁移指令扩展）。</summary>
-        internal void EnqueueWorkerAction(Action<ParticleRuntime> action, ParticleUpdateDomain domain = ParticleUpdateDomain.World)
-        {
-            ArgumentNullException.ThrowIfNull(action);
-            if (!_started || _stopRequested || _disposed)
-                return;
-
-            EnqueueControlCommand(new ControlCommand
-            {
-                Kind = ControlCommandKind.CustomWorkerAction,
-                Domain = domain,
-                CustomAction = action,
             });
         }
 
@@ -1406,21 +1388,6 @@ namespace Apotheosis.Runtime.Particles.Core
                                 && inst.StoreSlot is not null)
                             {
                                 ExecuteEmitToInstanceOnWorker(inst, in cmd);
-                            }
-
-                            break;
-                        }
-
-                        case ControlCommandKind.CustomWorkerAction:
-                        {
-                            // 单条隔离异常，避免业务回调抛错中断同批 CreateInstance 或击穿世界重置流程
-                            try
-                            {
-                                cmd.CustomAction?.Invoke(this);
-                            }
-                            catch (Exception ex)
-                            {
-                                LogWorkerException("CustomWorkerAction", ex);
                             }
 
                             break;

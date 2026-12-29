@@ -25,7 +25,6 @@ namespace Apotheosis.Runtime.Particles.Systems
 
         private static readonly ParticleQuerySlot StepSlot = ParticleQuerySlot.Allocate();
         private static readonly ParticleQuerySlot DiscreteScaleSlot = ParticleQuerySlot.Allocate();
-        private static readonly ParticleQuerySlot PearlFlickerSlot = ParticleQuerySlot.Allocate();
 
         public void Execute(ParticleStoreSlot slot, in ParticleSimContext ctx)
         {
@@ -132,20 +131,6 @@ namespace Apotheosis.Runtime.Particles.Systems
                     else
                         tier = 0.38f;
                     pose.Scale = st.BaseScale * tier;
-                }
-            }
-
-            // 3. 将轻度细胞闪烁同步至 ARealmPearlRenderData.Brightness
-            var flickerQuery = slot.GetOrCreateQuery(PearlFlickerSlot, static s => s.Query<ParticleCellularStep, ARealmPearlRenderData>());
-            foreach (var (stepChunk, pearlChunk, _) in flickerQuery.Chunks)
-            {
-                ReadOnlySpan<ParticleCellularStep> steps = stepChunk.Span;
-                Span<ARealmPearlRenderData> pearls = pearlChunk.Span;
-
-                for (int i = 0; i < steps.Length; i++)
-                {
-                    if (steps[i].EnableDiscreteStepFade)
-                        pearls[i].Brightness = steps[i].CurrentFlicker;
                 }
             }
         }
