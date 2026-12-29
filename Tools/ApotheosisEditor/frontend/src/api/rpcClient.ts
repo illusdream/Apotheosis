@@ -1,4 +1,4 @@
-import { inferAssetKind, type AssetKind, type AssetTemplate, type AssetTreeNode, type SkeletonData, type TimelineSchemaSnapshot, type WorkspaceInfo } from '../types/assets';
+import { inferAssetKind, type AssetKind, type AssetTemplate, type AssetTreeNode, type ContentRefCatalog, type SkeletonData, type TimelineSchemaSnapshot, type WorkspaceInfo } from '../types/assets';
 import {
   normalizeConnectionState, type LiveLinkPreviewState, type LiveLinkReadPropsResult,
   type LiveLinkStateSnapshot, type LiveLinkWriteResult, type PreviewAnimParams,
@@ -151,6 +151,7 @@ export const assetsApi = {
         && Boolean(data && typeof data.Name === 'string' && Array.isArray(data.Bones));
     });
   },
+  getContentRefs: (): Promise<ContentRefCatalog> => rpcClient.call<ContentRefCatalog>('assets.getContentRefs'),
   readFile: async <T = unknown>(path: string): Promise<T> => {
     const res = await rpcClient.call<unknown>('assets.readFile', { path });
     if (typeof res === 'string') return JSON.parse(res) as T;

@@ -169,6 +169,7 @@ export function defaultValueForType(vt: KnownValueType): unknown {
   if (vt === 'color') return [255, 255, 255, 255];
   if (vt === 'CompositeArmStretchAmount') return 'Full';
   if (vt === 'transform3d') return { pos: [0, 0, 0], rot: [0, 0, 0, 1], scale: [1, 1, 1] };
+  if (vt === 'soundRef' || vt === 'projectileRef') return '';
   return vt === 'string' ? '' : 0;
 }
 
@@ -312,6 +313,7 @@ export function defaultValueForField(field: TimelineFieldSchema): unknown {
   if (field.defaultValue !== undefined) return cloneJsonValue(field.defaultValue);
   if (field.nullable) return null;
   if (field.valueType === 'enum') return field.enumValues?.[0] ?? '';
+  if (field.valueType === 'soundRef' || field.valueType === 'projectileRef') return '';
   if (field.valueType === 'byte' || field.valueType === 'short' || field.valueType === 'ushort') return 0;
   if (field.valueType === 'json') return undefined;
   return defaultValueForType(field.valueType as KnownValueType);
@@ -322,6 +324,7 @@ export function restoreNonNullDefaultForField(field: TimelineFieldSchema): unkno
     return cloneJsonValue(field.defaultValue);
   }
   if (field.valueType === 'enum') return field.enumValues?.[0] ?? '';
+  if (field.valueType === 'soundRef' || field.valueType === 'projectileRef') return '';
   if (field.valueType === 'byte' || field.valueType === 'short' || field.valueType === 'ushort') return 0;
   if (field.valueType === 'json') return {};
   return defaultValueForType(field.valueType as KnownValueType);

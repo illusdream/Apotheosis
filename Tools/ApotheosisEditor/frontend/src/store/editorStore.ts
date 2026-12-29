@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { assetsApi, fetchTimelineSchema, liveLinkApi, rpcClient } from '../api/rpcClient';
 import {
   inferAssetKind, type AnimationClipData, type AssetDocument, type AssetKind, type AssetTemplate, type AssetTreeNode,
-  type TimelineData, type TimelineSchemaSnapshot, type WorkspaceInfo,
+  type ContentRefCatalog, type TimelineData, type TimelineSchemaSnapshot, type WorkspaceInfo,
 } from '../types/assets';
 import { quantizeAnimationClipTimes, quantizeTimelineTimes } from '../utils/frameTime';
 import type {
@@ -92,6 +92,7 @@ interface EditorState extends ActiveDocMirror {
   historyNonce: number;
   viewport: ViewportState; liveLink: LiveLinkStoreState;
   timelineSchema: TimelineSchemaStoreState;
+  contentRefs: ContentRefCatalog | null;
   cachedSchemas: LiveLinkTypeSchema[];
   openPanelIds: string[];
   _focusPanel?: (panelId: string) => void;
@@ -108,6 +109,7 @@ interface EditorState extends ActiveDocMirror {
   }) => void;
   focusPanel: (panelId: string) => void; togglePanel: (panelId: string) => void; closePanel: (panelId: string) => void; resetLayout: () => void; setStatus: (msg: string | null) => void;
   initRpc: () => void; refreshTree: () => Promise<void>;
+  refreshContentRefs: () => Promise<void>;
   loadTimelineSchema: () => Promise<void>;
   refreshTimelineSchema: () => Promise<void>;
   openAsset: (path: string, opts?: { skipDirtyConfirm?: boolean }) => Promise<void>;
@@ -652,6 +654,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     undoStack: [], redoStack: [], canUndo: false, canRedo: false, statusMessage: null, historyNonce: 0,
     viewport: { ...DEFAULT_VIEWPORT }, liveLink: { ...DEFAULT_LIVELINK },
     timelineSchema: { ...DEFAULT_TIMELINE_SCHEMA },
+    contentRefs: null,
     cachedSchemas: initialSchemaCache.schemas,
     openPanelIds: EDITOR_PANELS.map((p) => p.id),
 
@@ -693,12 +696,22 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }
     },
 
+    refreshContentRefs: async () => {
+      try {
+        const contentRefs = await assetsApi.getContentRefs();
+        set({ contentRefs });
+      } catch {
+        // Ignore catalog load failure so editing remains non-blocking.
+      }
+    },
+
     refreshTimelineSchema: async () => {
-      await get().loadTimelineSchema();
+      await Promise.all([get().loadTimelineSchema(), get().refreshContentRefs()]);
     },
 
     refreshTree: async () => {
       set({ treeLoading: true });
+      void get().refreshContentRefs();
       try { set({ assetTree: await assetsApi.listTree(), treeLoading: false }); }
       catch (err) { set({ treeLoading: false, statusMessage: errMsg(err) }); }
     },

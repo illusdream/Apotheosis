@@ -5,9 +5,11 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using System.Xml.Linq;
+using Apotheosis.Runtime.Audio;
 using Apotheosis.Runtime.Foundation;
 using Apotheosis.Runtime.Foundation.Binding;
 using Apotheosis.Runtime.Foundation.Serialization;
+using Apotheosis.Runtime.Projectiles;
 using Apotheosis.Runtime.Timeline;
 using Apotheosis.Runtime.Timeline.Serialization;
 using Microsoft.Xna.Framework;
@@ -573,6 +575,8 @@ public sealed class TimelineSchemaService
         if (underlying == typeof(Vector3)) { valueType = "vec3"; return; }
         if (underlying == typeof(Vector4)) { valueType = "vec4"; return; }
         if (underlying == typeof(Color)) { valueType = "color"; return; }
+        if (underlying == typeof(SoundRef)) { valueType = "soundRef"; return; }
+        if (underlying == typeof(ProjectileRef)) { valueType = "projectileRef"; return; }
 
         if (underlying.IsEnum)
         {
@@ -680,6 +684,12 @@ public sealed class TimelineSchemaService
                 return true;
             case "color" when raw is Color c:
                 result = JsonSerializer.SerializeToElement(new int[] { c.R, c.G, c.B, c.A });
+                return true;
+            case "soundRef" when raw is SoundRef sr:
+                result = JsonSerializer.SerializeToElement(sr.Value);
+                return true;
+            case "projectileRef" when raw is ProjectileRef pr:
+                result = JsonSerializer.SerializeToElement(pr.Value);
                 return true;
             case "enum":
                 string? name = Enum.GetName(underlying, raw);

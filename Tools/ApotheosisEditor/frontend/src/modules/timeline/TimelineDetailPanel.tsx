@@ -15,6 +15,7 @@ import {
 import { formatFrameWithSec, frameToSec, secToFrame, secToSignedFrame } from '../../utils/frameTime';
 import { AnimKeyframeDetailView } from '../animation/AnimKeyframeDetailView';
 import { evaluateTrack, trackColor, upsertTrackKeyframe } from '../animation/animationEval';
+import { ContentRefField } from './ContentRefField';
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import {
   addItemToTrack, deleteInlineAnimTrack, deleteSelectedItem, mutateInlineAnimDoc, mutateInput, mutatePolymorphicNodeIfMatched,
@@ -408,6 +409,19 @@ function SchemaFieldControl({
     );
   }
 
+  if (vt === 'soundRef' || vt === 'projectileRef') {
+    const refKind = vt === 'soundRef' ? 'soundRef' : 'projectileRef';
+    return wrapNullable(
+      <ContentRefField
+        key={fieldKey}
+        kind={refKind}
+        value={value == null ? '' : String(value)}
+        nullable={field.nullable}
+        onChange={(next) => onChange(next)}
+      />,
+    );
+  }
+
   return wrapNullable(
     <JsonFieldEditor
       key={fieldKey}
@@ -607,7 +621,11 @@ function PolymorphicNodeDetail<T extends TimelineEventNodeData | TimelineWindowN
                 const rawVal = isPresent
                   ? node[field.name]
                   : (hasFieldDefault(field) ? defaultValueForField(field) : undefined);
-                const tallControl = field.valueType === 'color' || field.valueType === 'json' || Boolean(field.summary);
+                const tallControl = field.valueType === 'color'
+                  || field.valueType === 'json'
+                  || field.valueType === 'soundRef'
+                  || field.valueType === 'projectileRef'
+                  || Boolean(field.summary);
                 return (
                   <Row
                     key={field.name}

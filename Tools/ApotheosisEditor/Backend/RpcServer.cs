@@ -37,6 +37,7 @@ public sealed class RpcServer : IAsyncDisposable
     private readonly AssetService _assets;
     private readonly LiveLinkBridge _liveLink;
     private readonly TimelineSchemaService _timelineSchema;
+    private readonly ContentRefService _contentRefs;
     private readonly string _wwwrootPath;
     private readonly int _preferredPort;
     private readonly ConcurrentDictionary<Guid, ClientConnection> _clients = new();
@@ -49,11 +50,13 @@ public sealed class RpcServer : IAsyncDisposable
     public string RpcUrl => $"ws://127.0.0.1:{Port}/rpc";
 
     /// <summary>创建本地环回静态资源与 JSON-RPC 服务器。</summary>
-    public RpcServer(AssetService assets, LiveLinkBridge liveLink, string? wwwrootPath = null, int preferredPort = DefaultPort, TimelineSchemaService? timelineSchema = null)
+    public RpcServer(AssetService assets, LiveLinkBridge liveLink, string? wwwrootPath = null, int preferredPort = DefaultPort,
+        TimelineSchemaService? timelineSchema = null, ContentRefService? contentRefs = null)
     {
         _assets = assets ?? throw new ArgumentNullException(nameof(assets));
         _liveLink = liveLink ?? throw new ArgumentNullException(nameof(liveLink));
         _timelineSchema = timelineSchema ?? _assets.TimelineSchema;
+        _contentRefs = contentRefs ?? new ContentRefService(_assets.AssetsRoot);
         _wwwrootPath = string.IsNullOrWhiteSpace(wwwrootPath) ? Path.Combine(AppContext.BaseDirectory, "wwwroot") : Path.GetFullPath(wwwrootPath);
         _preferredPort = preferredPort;
         _liveLink.StateChanged += OnLiveLinkStateChanged;
@@ -253,6 +256,7 @@ public sealed class RpcServer : IAsyncDisposable
         "assets.getWorkspaceInfo" => _assets.GetWorkspaceInfo(),
         "assets.listTree" => _assets.ListTree(),
         "assets.listBuiltinSkeletons" => _assets.ListBuiltinSkeletons(),
+        "assets.getContentRefs" => _contentRefs.GetCatalog(),
         "assets.readFile" => _assets.ReadFile(ReqStr(p, "path")),
         "assets.writeFile" => _assets.WriteFile(ReqStr(p, "path"), ReqProp(p, "json")),
         "assets.createAsset" => _assets.CreateAsset(ReqStr(p, "path"), ReqStr(p, "kind"), OptStr(p, "template")),
