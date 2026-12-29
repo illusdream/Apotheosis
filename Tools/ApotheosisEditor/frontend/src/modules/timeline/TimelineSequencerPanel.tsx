@@ -4,7 +4,7 @@ import {
   ActionIcon, Alert, Badge, Button, Divider, Group, Menu, Portal, Select, Text, TextInput, Tooltip,
 } from '@mantine/core';
 import {
-  AlertTriangle, ChevronDown, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, ExternalLink, Eye, EyeOff, Globe, Layers, Magnet, Maximize2, Pause, Pencil, Pin, Play, Plus, RefreshCw, Repeat,
+  AlertTriangle, ChevronDown, ChevronRight, ChevronUp, ChevronsDownUp, ChevronsUpDown, ExternalLink, Eye, EyeOff, Globe, GripVertical, Layers, Magnet, Maximize2, Pause, Pencil, Pin, Play, Plus, RefreshCw, Repeat,
   Save, Search, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { FrameNumberInput } from '../../components/FrameNumberInput';
@@ -23,22 +23,22 @@ import {
   toUiInterpMode, trackColor, upsertTrackKeyframe, type KeyRef,
 } from '../animation/animationEval';
 import {
-  INLINE_DRAWER_H, InlineCurveCanvas, InlineCurveHeader, type CurveTimeTransform, type CurveYRange,
+  INLINE_DRAWER_H, InlineCurveCanvas, InlineCurveHeader, type CurveTimeTransform,
 } from '../animation/AnimationInlineCurveDrawer';
 import { TimelineAddInputModal } from './TimelineAddInputModal';
 import { TimelineAddNodeModal } from './TimelineAddNodeModal';
 import {
   addAnimationClip, addItemToTrack, copySelectedItem, DEFAULT_TIMELINE_HEADER_WIDTH, deleteInlineAnimTrack, deleteSelectedItem, deleteTrackItem,
   MAX_TIMELINE_HEADER_WIDTH, MAX_TIMELINE_ZOOM_PX, MIN_TIMELINE_HEADER_WIDTH, MIN_TIMELINE_ZOOM_PX, mutateInlineAnimDoc, mutateInput, mutateTrack,
-  pasteClipboardAtPlayhead, preserveOrphanDirtyLinkedAnims, TIMELINE_FPS, TIMELINE_FRAME_SEC,
-  updateTimelineDoc, useTimelineStore, type TimelineViewFilter,
+  pasteClipboardAtPlayhead, preserveOrphanDirtyLinkedAnims, reorderInlineAnimTracks, reorderTimelineInputs, reorderTimelineTracks,
+  TIMELINE_FPS, TIMELINE_FRAME_SEC, updateTimelineDoc, useTimelineStore, type TimelineViewFilter,
 } from './timelineStore';
 import {
   basenameOf, collectAnimNodes, computeTimelineDuration,
   createInlineClipTimeTransform, createInput, createTrack, ensureEnvelope, findInputSchema,
   getInputValidationIssue, getNodeTypeId, getTrackAtScope, getTrackHashColor, getTrackTargetIssue,
   getWindowHashColor, isDisplayTimeInsideClip, makeInlineClipKey, makeInlineCurveKey, makePinnedTrackKey, normalizeWrapMode,
-  PLAYBACK_SPEEDS, resolveInlineClipDuration, snapTime, toCanonicalAssetPath,
+  PLAYBACK_SPEEDS, resolveInlineClipDuration, resolveVisibleReorderSlot, snapTime, toCanonicalAssetPath,
   TRACK_META, type TimelineHashColor, type TrackKind, type TrackScope,
 } from './timelineTypes';
 import { resolveInputLiveTargetId, useTimelineLiveLink } from './useTimelineLiveLink';
@@ -208,7 +208,61 @@ interface LaneContextMenuState {
 }
 
 const RIGHT_DRAG_THRESHOLD_PX = 4;
+const REORDER_DRAG_THRESHOLD_PX = 4;
 const CTX_MENU_LIST_MAX_HEIGHT = 'min(60vh, 360px)';
+
+type ReorderDragTarget =
+  | { kind: 'track'; scope: TrackScope; fromRawIdx: number }
+  | { kind: 'input'; fromInputIdx: number }
+  | { kind: 'inlineAnimTrack'; inputIdx: number; trackIdx: number; itemIdx: number; clipKey: string; animPath: string; fromAnimIdx: number };
+
+interface ReorderDragState {
+  target: ReorderDragTarget;
+  rawInsertSlot: number | null;
+  indicatorY: number | null;
+}
+
+function computeReorderPlacement(
+  target: ReorderDragTarget,
+  clientY: number,
+  container: HTMLElement,
+): { rawInsertSlot: number | null; indicatorY: number | null } {
+  const selector = target.kind === 'input'
+    ? '[data-reorder-input]'
+    : target.kind === 'track'
+      ? `[data-reorder-track-scope="${String(target.scope)}"]`
+      : `[data-reorder-inline-clip="${target.clipKey}"]`;
+  const nodes = Array.from(container.querySelectorAll<HTMLElement>(selector));
+  if (nodes.length <= 1) return { rawInsertSlot: null, indicatorY: null };
+
+  const containerTop = container.getBoundingClientRect().top;
+  const rects = nodes.map((el) => el.getBoundingClientRect());
+  let visualSlot = rects.length;
+  for (let i = 0; i < rects.length; i++) {
+    if (clientY < (rects[i].top + rects[i].bottom) * 0.5) {
+      visualSlot = i;
+      break;
+    }
+  }
+
+  let rawInsertSlot: number | null = null;
+  if (target.kind === 'track') {
+    const liveRawIndices = nodes.map((el) => Number(el.dataset.reorderTrackRaw));
+    rawInsertSlot = resolveVisibleReorderSlot(liveRawIndices, target.fromRawIdx, visualSlot);
+  } else if (target.kind === 'input') {
+    if (visualSlot !== target.fromInputIdx && visualSlot !== target.fromInputIdx + 1) rawInsertSlot = visualSlot;
+  } else if (visualSlot !== target.fromAnimIdx && visualSlot !== target.fromAnimIdx + 1) {
+    rawInsertSlot = visualSlot;
+  }
+
+  if (rawInsertSlot === null) return { rawInsertSlot: null, indicatorY: null };
+  const rawY = visualSlot === 0
+    ? rects[0].top - containerTop
+    : visualSlot >= rects.length
+      ? rects[rects.length - 1].bottom - containerTop
+      : rects[visualSlot].top - containerTop;
+  return { rawInsertSlot, indicatorY: Math.max(0, Math.round(rawY) - 1) };
+}
 
 interface DragPreview {
   kind: DragItemKind;
@@ -256,6 +310,8 @@ export function TimelineSequencerPanel() {
   const seqHostRef = useRef<HTMLDivElement | null>(null);
   const rulerHostRef = useRef<HTMLDivElement | null>(null);
   const lanesHostRef = useRef<HTMLDivElement | null>(null);
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const scrollInnerRef = useRef<HTMLDivElement | null>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const isMountedRef = useRef(true);
 
@@ -282,8 +338,8 @@ export function TimelineSequencerPanel() {
   const ctxMenuRef = useRef(ctxMenu);
   ctxMenuRef.current = ctxMenu;
   const [inlineAddTrackTarget, setInlineAddTrackTarget] = useState<{ inputIdx: number; trackIdx: number; itemIdx: number; animPath: string } | null>(null);
-  const [inlineCustomYRanges, setInlineCustomYRanges] = useState<Record<string, CurveYRange | null>>({});
   const [draggingInlineKey, setDraggingInlineKey] = useState(false);
+  const [reorderDrag, setReorderDrag] = useState<ReorderDragState | null>(null);
 
   const doc = activeKind === 'timeline' && document ? (document as TimelineData) : null;
   const hasDoc = doc !== null;
@@ -555,8 +611,8 @@ export function TimelineSequencerPanel() {
     setAddInputPopup(null);
     setCtxMenu(null);
     setInlineAddTrackTarget(null);
-    setInlineCustomYRanges({});
     setDraggingInlineKey(false);
+    setReorderDrag(null);
   }, [activeAssetPath]);
 
   // Keep expanded inline clips synced with shared document store; react to deletions/renames so deleted files never stick on loading.
@@ -1191,6 +1247,136 @@ export function TimelineSequencerPanel() {
     activeDragCleanupRef.current = cleanup;
   }, [blurActiveEditable, collectSnapTargets, commitItemBounds]);
 
+  const startReorderDrag = useCallback((e: React.PointerEvent, target: ReorderDragTarget) => {
+    if (e.button !== 0) return;
+    blurActiveEditable(e.target);
+    e.stopPropagation();
+    e.preventDefault();
+    activeDragCleanupRef.current?.();
+
+    const initEd = useEditorStore.getState();
+    const lockedActivePath = initEd.activeAssetPath;
+    const lockedHistoryNonce = initEd.historyNonce;
+    const lockedOwnerTabKey = lockedActivePath ? canonicalDocKey(lockedActivePath) : undefined;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let latestClientY = startY;
+    let activated = false;
+    let cancelled = false;
+    let latestRawInsertSlot: number | null = null;
+    let hasRenderedDrag = false;
+    let lastRenderedSlot: number | null = null;
+    let lastRenderedIndicatorY: number | null = null;
+
+    let abortDrag: () => void = () => {};
+    const onEscKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelled = true;
+      abortDrag();
+    };
+    window.addEventListener('keydown', onEscKeyDown, true);
+
+    const recomputePlacement = (clientY: number) => {
+      const container = scrollInnerRef.current;
+      if (!container) return;
+      const placement = computeReorderPlacement(target, clientY, container);
+      latestRawInsertSlot = placement.rawInsertSlot;
+      if (
+        !hasRenderedDrag
+        || placement.rawInsertSlot !== lastRenderedSlot
+        || placement.indicatorY !== lastRenderedIndicatorY
+      ) {
+        hasRenderedDrag = true;
+        lastRenderedSlot = placement.rawInsertSlot;
+        lastRenderedIndicatorY = placement.indicatorY;
+        if (isMountedRef.current) {
+          setReorderDrag({ target, rawInsertSlot: placement.rawInsertSlot, indicatorY: placement.indicatorY });
+        }
+      }
+    };
+
+    const scrollEl = scrollBodyRef.current;
+    const onScroll = () => {
+      if (!activated || cancelled) return;
+      recomputePlacement(latestClientY);
+    };
+    scrollEl?.addEventListener('scroll', onScroll, { passive: true });
+
+    const commitReorder = (insertSlot: number) => {
+      const curEd = useEditorStore.getState();
+      if (curEd.historyNonce !== lockedHistoryNonce || curEd.activeAssetPath !== lockedActivePath) return;
+
+      if (target.kind === 'track') {
+        reorderTimelineTracks(target.scope, target.fromRawIdx, insertSlot);
+        return;
+      }
+
+      if (target.kind === 'input') {
+        reorderTimelineInputs(target.fromInputIdx, insertSlot);
+        return;
+      }
+
+      reorderInlineAnimTracks(
+        target.inputIdx, target.trackIdx, target.itemIdx, target.animPath, target.fromAnimIdx, insertSlot, lockedOwnerTabKey,
+      );
+    };
+
+    abortDrag = bindDrag(
+      (ev) => {
+        const liveEd = useEditorStore.getState();
+        if (liveEd.historyNonce !== lockedHistoryNonce || liveEd.activeAssetPath !== lockedActivePath) {
+          cancelled = true;
+          abortDrag();
+          return;
+        }
+        latestClientY = ev.clientY;
+        if (!activated) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= REORDER_DRAG_THRESHOLD_PX) return;
+          activated = true;
+          setRenamingInput(null);
+          setRenamingTrack(null);
+          setAddMenuScope(null);
+          setAddInputPopup(null);
+          setCtxMenu(null);
+          setInlineAddTrackTarget(null);
+          useTimelineStore.getState().setPendingNodeCreate(null);
+          window.document.body.style.cursor = 'grabbing';
+          window.document.body.style.userSelect = 'none';
+        }
+        const curScrollEl = scrollBodyRef.current;
+        if (curScrollEl) {
+          const sr = curScrollEl.getBoundingClientRect();
+          if (latestClientY < sr.top + 24) curScrollEl.scrollTop = Math.max(0, curScrollEl.scrollTop - 12);
+          else if (latestClientY > sr.bottom - 24) curScrollEl.scrollTop += 12;
+        }
+        recomputePlacement(latestClientY);
+      },
+      (ev) => {
+        window.removeEventListener('keydown', onEscKeyDown, true);
+        scrollEl?.removeEventListener('scroll', onScroll);
+        if (activeDragCleanupRef.current === abortDrag) activeDragCleanupRef.current = null;
+        if (activated) {
+          window.document.body.style.cursor = '';
+          window.document.body.style.userSelect = '';
+        }
+        if (activated && !cancelled && ev !== null && ev.type === 'pointerup') {
+          latestClientY = ev.clientY;
+          const container = scrollInnerRef.current;
+          if (container) {
+            latestRawInsertSlot = computeReorderPlacement(target, latestClientY, container).rawInsertSlot;
+          }
+        }
+        if (isMountedRef.current) setReorderDrag(null);
+        if (activated && !cancelled && ev !== null && ev.type === 'pointerup' && latestRawInsertSlot !== null) {
+          commitReorder(latestRawInsertSlot);
+        }
+      },
+    );
+    activeDragCleanupRef.current = abortDrag;
+  }, [blurActiveEditable]);
+
   // Input & Track CRUD handlers
   const handleAddInput = (schema: TimelineInputSchema) => {
     const newInput = createInput(schema, inputs);
@@ -1737,13 +1923,16 @@ export function TimelineSequencerPanel() {
   })();
   const showSchemaBanner = Boolean(timelineSchema.error || (schemaSnap && (schemaSnap.status === 'not_built' || schemaSnap.status === 'error')));
 
+  const isMainReorderBlocked = tl.viewFilter !== 'all' || tl.searchQuery.trim().length > 0;
+  const mainReorderBlockedTip = '切回「全部」视图且清空搜索后可拖拽排序';
+
   const isTrackSelected = (scope: TrackScope, trackIdx: number): boolean => {
     if ('scope' in sel && sel.scope === scope && 'trackIdx' in sel && sel.trackIdx === trackIdx) return true;
     if ('inputIdx' in sel && typeof scope === 'number' && sel.inputIdx === scope && 'trackIdx' in sel && sel.trackIdx === trackIdx) return true;
     return false;
   };
 
-  const renderTrackHeaderPlan = (plan: VisibleTrackPlan, showOriginBadge: boolean) => {
+  const renderTrackHeaderPlan = (plan: VisibleTrackPlan, showOriginBadge: boolean, scopeVisibleCount = 0) => {
     const { scope, scopeKey, originLabel, originTitle, inputSchema, trackIdx, track, isPinned, visibleInlineClips } = plan;
     const meta = TRACK_META[track.kind];
     const trackHashColor = getTrackHashColor(scopeKey, track);
@@ -1752,15 +1941,35 @@ export function TimelineSequencerPanel() {
     headerTrackOrdinal++;
     const label = track.name || meta.label;
     const targetIssue = getTrackTargetIssue(track, scope, inputSchema, Boolean(editorSchema));
+    const scopeTotalCount = scope === 'global' ? globalTracks.length : (inputs[scope]?.tracks?.length ?? 0);
+    const showTrackGrip = !showOriginBadge && (isMainReorderBlocked ? scopeTotalCount > 1 : scopeVisibleCount > 1);
+    const isTrackDragSource = !showOriginBadge
+      && reorderDrag?.target.kind === 'track'
+      && reorderDrag.target.scope === scope
+      && reorderDrag.target.fromRawIdx === trackIdx;
 
-    return (
-      <Fragment key={`${showOriginBadge ? 'pin' : 'main'}-${scope}-${track.kind}-${trackIdx}`}>
+    const trackContent = (
+      <>
         <div
-          className={`tl-hdr-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+          className={`tl-hdr-track${showTrackGrip ? ' has-grip' : ''}${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}${isTrackDragSource ? ' tl-reorder-source' : ''}`}
           style={makeTrackColorVars(trackHashColor, rowH)}
           onClick={() => tl.setSelection({ kind: 'track', scope, trackIdx })}
           title={`${meta.label}: ${label}${scope !== 'global' ? ` [target=${track.target ?? '<空>'}]` : ' [Global]'}`}
         >
+          {showTrackGrip && (
+            <span
+              className={`tl-drag-handle${isMainReorderBlocked ? ' disabled' : ''}${isTrackDragSource ? ' dragging' : ''}`}
+              title={isMainReorderBlocked ? mainReorderBlockedTip : '上下拖拽调整同组轨道顺序'}
+              onClick={(e) => e.stopPropagation()}
+              onDoubleClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                if (!isMainReorderBlocked) startReorderDrag(e, { kind: 'track', scope, fromRawIdx: trackIdx });
+              }}
+            >
+              <GripVertical size={11} />
+            </span>
+          )}
           <span className="tl-badge">
             {meta.badge}
           </span>
@@ -1982,11 +2191,24 @@ export function TimelineSequencerPanel() {
                   && sel.animTrackIdx === animTrackIdx
                 ) || clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx);
                 const activeCh = Number(tl.inlineActiveChannels[curveKey] ?? '0') || 0;
+                const inPinnedSection = showOriginBadge;
+                const totalAnimCount = info.animDoc?.tracks?.length ?? 0;
+                const hasHiddenAnimTracks = clipFilter.animTrackIndices !== null || animTracks.length !== totalAnimCount;
+                const isInlineReorderBlocked = inPinnedSection || hasHiddenAnimTracks;
+                const showInlineGrip = !inPinnedSection && (hasHiddenAnimTracks ? totalAnimCount > 1 : animTracks.length > 1);
+                const isInlineDragSource = !inPinnedSection
+                  && reorderDrag?.target.kind === 'inlineAnimTrack'
+                  && reorderDrag.target.clipKey === info.clipKey
+                  && reorderDrag.target.fromAnimIdx === animTrackIdx;
 
                 return (
-                  <Fragment key={`inline-tr-hdr-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}>
+                  <div
+                    key={`inline-tr-hdr-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}
+                    data-reorder-inline-clip={inPinnedSection ? undefined : info.clipKey}
+                    data-reorder-anim-idx={inPinnedSection ? undefined : animTrackIdx}
+                  >
                     <div
-                      className={`tl-hdr-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+                      className={`tl-hdr-inline-track${showInlineGrip ? ' has-grip' : ''}${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}${isInlineDragSource ? ' tl-reorder-source' : ''}`}
                       style={{ height: inlineRowH }}
                       onClick={(e) => {
                         blurActiveEditable(e.target);
@@ -2002,6 +2224,30 @@ export function TimelineSequencerPanel() {
                       onDoubleClick={() => tl.toggleInlineCurveExpanded(curveKey)}
                       title={`${animTrack.property} (${animTrack.type}) · ${animTrack.curve?.keys?.length ?? 0} 帧 · 双击展开曲线`}
                     >
+                      {showInlineGrip && (
+                        <span
+                          className={`tl-drag-handle${isInlineReorderBlocked ? ' disabled' : ''}${isInlineDragSource ? ' dragging' : ''}`}
+                          title={isInlineReorderBlocked ? '清空搜索过滤后可拖拽排序' : '上下拖拽调整属性轨顺序'}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            if (!isInlineReorderBlocked) {
+                              startReorderDrag(e, {
+                                kind: 'inlineAnimTrack',
+                                inputIdx: info.inputIdx,
+                                trackIdx: info.trackIdx,
+                                itemIdx: info.itemIdx,
+                                clipKey: info.clipKey,
+                                animPath: info.animPath,
+                                fromAnimIdx: animTrackIdx,
+                              });
+                            }
+                          }}
+                        >
+                          <GripVertical size={10.5} />
+                        </span>
+                      )}
                       <ActionIcon
                         variant="subtle"
                         color={curveExpanded ? 'indigo' : 'gray'}
@@ -2055,18 +2301,31 @@ export function TimelineSequencerPanel() {
                         onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
                         onSelectChannel={(ch) => {
                           tl.setInlineActiveChannel(curveKey, String(ch));
-                          setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: null }));
+                          tl.setInlineCustomYRange(curveKey, null);
                         }}
-                        onFitY={() => setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: null }))}
+                        onFitY={() => tl.setInlineCustomYRange(curveKey, null)}
                       />
                     )}
-                  </Fragment>
+                  </div>
                 );
               })}
             </Fragment>
           );
         })}
-      </Fragment>
+      </>
+    );
+
+    if (showOriginBadge) {
+      return <Fragment key={`pin-${scope}-${track.kind}-${trackIdx}`}>{trackContent}</Fragment>;
+    }
+    return (
+      <div
+        key={`main-${scope}-${track.kind}-${trackIdx}`}
+        data-reorder-track-scope={String(scope)}
+        data-reorder-track-raw={trackIdx}
+      >
+        {trackContent}
+      </div>
     );
   };
 
@@ -2076,11 +2335,15 @@ export function TimelineSequencerPanel() {
     const isTrSel = isTrackSelected(scope, trackIdx);
     const isAlt = laneTrackOrdinal % 2 === 1;
     laneTrackOrdinal++;
+    const isTrackLaneDragSource = !showOriginPrefix
+      && reorderDrag?.target.kind === 'track'
+      && reorderDrag.target.scope === scope
+      && reorderDrag.target.fromRawIdx === trackIdx;
 
     return (
       <Fragment key={`${showOriginPrefix ? 'pin' : 'main'}-${scope}-${track.kind}-${trackIdx}`}>
         <div
-          className={`tl-lane-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+          className={`tl-lane-track${isAlt ? ' alt' : ''}${isTrSel ? ' active' : ''}${track.muted ? ' muted' : ''}${isTrackLaneDragSource ? ' tl-reorder-source' : ''}`}
           style={makeTrackColorVars(trackHashColor, rowH)}
           onClick={() => tl.setSelection({ kind: 'track', scope, trackIdx })}
           onDoubleClick={(e) => onTrackDoubleClick(e, scope, trackIdx, track)}
@@ -2284,11 +2547,15 @@ export function TimelineSequencerPanel() {
                   && sel.animTrackIdx === animTrackIdx
                 ) || clipSelectedKeys.some((r) => r.trackIndex === animTrackIdx);
                 const activeCh = Number(tl.inlineActiveChannels[curveKey] ?? '0') || 0;
+                const isInlineLaneDragSource = !showOriginPrefix
+                  && reorderDrag?.target.kind === 'inlineAnimTrack'
+                  && reorderDrag.target.clipKey === info.clipKey
+                  && reorderDrag.target.fromAnimIdx === animTrackIdx;
 
                 return (
                   <Fragment key={`inline-tr-lane-${info.clipKey}-${animTrack.property}-${animTrackIdx}`}>
                     <div
-                      className={`tl-lane-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}`}
+                      className={`tl-lane-inline-track${isInlineTrackSel ? ' active' : ''}${track.muted ? ' muted' : ''}${isInlineLaneDragSource ? ' tl-reorder-source' : ''}`}
                       style={{ height: inlineRowH }}
                       onClick={(e) => {
                         blurActiveEditable(e.target);
@@ -2377,7 +2644,7 @@ export function TimelineSequencerPanel() {
                         scrollX={tl.scrollX}
                         width={lanesWidth}
                         activeChannel={activeCh}
-                        customYRange={inlineCustomYRanges[curveKey] ?? null}
+                        customYRange={tl.inlineCustomYRanges[curveKey] ?? null}
                         selectedKeys={clipSelectedKeys}
                         dimmed={Boolean(track.muted)}
                         defaultHeight={INLINE_DRAWER_H}
@@ -2385,7 +2652,7 @@ export function TimelineSequencerPanel() {
                         ownerTabKey={activeAssetPath ? canonicalDocKey(activeAssetPath) : undefined}
                         timeTransform={info.timeTransform}
                         onMutateDoc={(updater, opts) => mutateInlineAnimDoc(info.animPath, updater, opts)}
-                        onChangeCustomYRange={(range) => setInlineCustomYRanges((prev) => ({ ...prev, [curveKey]: range }))}
+                        onChangeCustomYRange={(range) => tl.setInlineCustomYRange(curveKey, range)}
                         onSelectTrack={(ti) => tl.setSelection({
                           kind: 'inlineAnimTrack',
                           inputIdx: info.inputIdx,
@@ -2795,7 +3062,7 @@ export function TimelineSequencerPanel() {
       </div>
 
       {/* Single Unified Vertical Scroll Area — guarantees 0px horizontal line alignment */}
-      <div className="tl-scroll-body" onScroll={() => { if (ctxMenu) setCtxMenu(null); }}>
+      <div ref={scrollBodyRef} className="tl-scroll-body" onScroll={() => { if (ctxMenu) setCtxMenu(null); }}>
         {isEmptyView ? (
           <div className="panel-empty" style={{ minHeight: 140 }}>
             {tl.searchQuery.trim() ? (
@@ -2821,7 +3088,7 @@ export function TimelineSequencerPanel() {
             )}
           </div>
         ) : (
-          <div className="tl-scroll-inner" onPointerDownCapture={(e) => blurActiveEditable(e.target)}>
+          <div ref={scrollInnerRef} className="tl-scroll-inner" onPointerDownCapture={(e) => blurActiveEditable(e.target)}>
             {/* Left Column: Pinned Joint Area + Global + Inputs & Track Header Rows */}
             <div
               className="tl-left-col"
@@ -2920,7 +3187,7 @@ export function TimelineSequencerPanel() {
                           </Menu>
                         </Group>
                       </div>
-                      {!group.collapsed && group.tracks.map((plan) => renderTrackHeaderPlan(plan, false))}
+                      {!group.collapsed && group.tracks.map((plan) => renderTrackHeaderPlan(plan, false, group.tracks.length))}
                     </Fragment>
                   );
                 }
@@ -2931,15 +3198,31 @@ export function TimelineSequencerPanel() {
                 const inputSchema = group.inputSchema;
                 const inputIssue = getInputValidationIssue(input, inputIdx, inputs, editorSchema);
                 const liveTargetId = liveTargetsByInputIdx[inputIdx];
+                const showInputGrip = inputs.length > 1;
+                const isInputDragSource = reorderDrag?.target.kind === 'input' && reorderDrag.target.fromInputIdx === inputIdx;
 
                 return (
-                  <Fragment key={`${input.id}-${inputIdx}`}>
+                  <div key={`${input.id}-${inputIdx}`} data-reorder-input={inputIdx}>
                     <div
-                      className={`tl-hdr-slot${isInputSel ? ' active' : ''}`}
+                      className={`tl-hdr-slot${isInputSel ? ' active' : ''}${isInputDragSource ? ' tl-reorder-source' : ''}`}
                       style={{ height: rowH }}
                       onClick={() => tl.setSelection({ kind: 'input', inputIdx })}
                       onDoubleClick={() => startRenameInput(inputIdx, input.id)}
                     >
+                      {showInputGrip && (
+                        <span
+                          className={`tl-drag-handle${isMainReorderBlocked ? ' disabled' : ''}${isInputDragSource ? ' dragging' : ''}`}
+                          title={isMainReorderBlocked ? mainReorderBlockedTip : '上下拖拽调整 Input 分组顺序'}
+                          onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => {
+                            e.stopPropagation();
+                            if (!isMainReorderBlocked) startReorderDrag(e, { kind: 'input', fromInputIdx: inputIdx });
+                          }}
+                        >
+                          <GripVertical size={11} />
+                        </span>
+                      )}
                       <Tooltip label={isGroupExpandForced ? '过滤视图下分组自动展开' : (group.collapsed ? '展开输入' : '折叠输入')}>
                         <ActionIcon
                           variant="subtle"
@@ -3124,8 +3407,8 @@ export function TimelineSequencerPanel() {
                       )}
                     </div>
 
-                    {!group.collapsed && group.tracks.map((plan) => renderTrackHeaderPlan(plan, false))}
-                  </Fragment>
+                    {!group.collapsed && group.tracks.map((plan) => renderTrackHeaderPlan(plan, false, group.tracks.length))}
+                  </div>
                 );
               })}
 
@@ -3212,11 +3495,12 @@ export function TimelineSequencerPanel() {
                 const input = group.input!;
                 const inputIdx = group.inputIdx!;
                 const isInputSel = sel.kind === 'input' && sel.inputIdx === inputIdx;
+                const isInputLaneDragSource = reorderDrag?.target.kind === 'input' && reorderDrag.target.fromInputIdx === inputIdx;
 
                 return (
                   <Fragment key={`${input.id}-${inputIdx}`}>
                     <div
-                      className={`tl-lane-slot${isInputSel ? ' active' : ''}`}
+                      className={`tl-lane-slot${isInputSel ? ' active' : ''}${isInputLaneDragSource ? ' tl-reorder-source' : ''}`}
                       style={{ height: rowH }}
                       onClick={() => tl.setSelection({ kind: 'input', inputIdx })}
                     />
@@ -3233,6 +3517,10 @@ export function TimelineSequencerPanel() {
                 }}
               />
             </div>
+
+            {reorderDrag !== null && reorderDrag.indicatorY !== null && (
+              <div className="tl-reorder-indicator" style={{ top: reorderDrag.indicatorY }} />
+            )}
           </div>
         )}
       </div>

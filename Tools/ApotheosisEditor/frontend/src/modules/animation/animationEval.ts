@@ -6,6 +6,7 @@ import {
   IDENTITY_MAT4, mulMat4, normalizeTransform, quatFromEuler, quatNormalize, quatToEuler, transformToMatrix, type Mat4,
 } from '../skeleton/skeletonMath';
 import { frameToSec, secToFrame } from '../../utils/frameTime';
+import { reorderArray } from '../../utils/reorder';
 
 export type SafeWrapMode = 'Clamp' | 'Loop';
 export type UiInterpMode = 'Linear' | 'Step' | 'Cubic' | 'Ease';
@@ -447,4 +448,33 @@ export function deleteKeyframes(clip: AnimationClipData, refs: KeyRef[]): Animat
       return set ? { ...tr, curve: { ...tr.curve, keys: (tr.curve?.keys ?? []).filter((_, ki) => !set.has(ki)) } } : tr;
     }),
   };
+}
+
+/** Reorder property tracks within an AnimationClipData using standard insertSlot (0..tracks.length) semantics. */
+export function reorderAnimationTracks(
+  clip: AnimationClipData,
+  fromIdx: number,
+  insertSlot: number,
+): { nextClip: AnimationClipData; finalIdx: number; indexMap: number[] } | null {
+  const res = reorderArray(clip.tracks ?? [], fromIdx, insertSlot);
+  if (!res) return null;
+  return {
+    nextClip: { ...clip, tracks: res.next },
+    finalIdx: res.finalIdx,
+    indexMap: res.indexMap,
+  };
+}
+
+/** Remap keyframe references after animation track reordering via bijective `indexMap[oldTrackIdx] = newTrackIdx`. */
+export function remapKeyRefsByTrackMap(refs: readonly KeyRef[], indexMap: readonly number[]): KeyRef[] {
+  let changed = false;
+  const next = refs.map((r) => {
+    const mapped = r.trackIndex >= 0 && r.trackIndex < indexMap.length ? indexMap[r.trackIndex] : undefined;
+    if (mapped !== undefined && mapped !== r.trackIndex) {
+      changed = true;
+      return { ...r, trackIndex: mapped };
+    }
+    return r;
+  });
+  return changed ? next : refs.slice();
 }

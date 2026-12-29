@@ -5,7 +5,7 @@ import { canonicalDocKey, registerAnimKeysReindexedListener, useEditorStore } fr
 import type { AnimationClipData, AssetTreeNode, SkeletonData } from '../../types/assets';
 import type { SetPreviewTimeParams } from '../../types/livelink';
 import { frameToSec, quantizeAnimationClipTimes, secToFrame } from '../../utils/frameTime';
-import { normalizeWrap, type KeyRef } from './animationEval';
+import { normalizeWrap, remapKeyRefsByTrackMap, type KeyRef } from './animationEval';
 
 export type AnimTool = 'select' | 'move' | 'rotate' | 'scale' | 'ik';
 export type CoordSpace = 'world' | 'local';
@@ -34,6 +34,8 @@ interface AnimationEditorState {
   setZoomPxPerSec: (px: number) => void; setScrollX: (x: number) => void;
   toggleExpandTrack: (prop: string) => void;
   setSelectedTrackIndex: (idx: number | null) => void; setSelectedKeys: (keys: KeyRef[]) => void;
+  remapStateAfterTrackMove: (indexMap: readonly number[], nextTrackProps?: readonly string[]) => void;
+  reconcileWithAnimDoc: (animPath: string | null, clip: AnimationClipData | null) => void;
   setSelectedBoneName: (name: string | null) => void; setHoveredBoneName: (name: string | null) => void;
   toggleMuteTrack: (prop: string) => void; toggleSoloTrack: (prop: string) => void; setSearchQuery: (q: string) => void;
   setTool: (tool: AnimTool) => void; toggleCoordSpace: () => void; toggleOnionSkin: () => void;
@@ -77,6 +79,16 @@ let docPushTimer: number | null = null;
 let builtinSkeletonsInflight: Promise<BuiltinSkeletonEntry[]> | null = null;
 let skeletonLoadSeq = 0;
 let autoLoadGen = 0;
+let trackedAnimKey: string | null = null;
+let trackedTrackProps: string[] = [];
+
+function syncTrackedAnimFromActive(): void {
+  const ed = useEditorStore.getState();
+  if (ed.activeKind === 'anim' && ed.activeAssetPath && ed.document) {
+    trackedAnimKey = canonicalDocKey(ed.activeAssetPath);
+    trackedTrackProps = ((ed.document as AnimationClipData).tracks ?? []).map((t) => t.property);
+  }
+}
 
 function cancelPendingScrub(): void {
   if (scrubTimer !== null) { window.clearTimeout(scrubTimer); scrubTimer = null; }
@@ -224,12 +236,109 @@ export const useAnimationStore = create<AnimationEditorState>((set, get) => ({
   setScrollX: (x) => set({ scrollX: Math.max(0, x) }),
   toggleExpandTrack: (prop) => set((s) => ({ expandedTracks: { ...s.expandedTracks, [prop]: !s.expandedTracks[prop] } })),
   setSelectedTrackIndex: (idx) => {
+    syncTrackedAnimFromActive();
     const tr = idx !== null ? getActiveClip()?.tracks?.[idx] : null;
     const m = tr?.property.match(/^([^.]+)\.(Position|Rotation|Scale)$/);
     set({ selectedTrackIndex: idx, ...(m ? { selectedBoneName: m[1] } : {}) });
     requestViewportRedraw();
   },
-  setSelectedKeys: (selectedKeys) => set({ selectedKeys }),
+  setSelectedKeys: (selectedKeys) => {
+    syncTrackedAnimFromActive();
+    set({ selectedKeys });
+  },
+  remapStateAfterTrackMove: (indexMap, nextTrackProps) => {
+    const ed = useEditorStore.getState();
+    const activeKey = ed.activeKind === 'anim' && ed.activeAssetPath ? canonicalDocKey(ed.activeAssetPath) : null;
+    if (nextTrackProps) {
+      if (activeKey) trackedAnimKey = activeKey;
+      trackedTrackProps = nextTrackProps.slice();
+    } else if (trackedTrackProps.length === indexMap.length) {
+      const permuted = new Array<string>(indexMap.length);
+      for (let oldIdx = 0; oldIdx < indexMap.length; oldIdx++) {
+        const newIdx = indexMap[oldIdx];
+        if (newIdx >= 0 && newIdx < indexMap.length) permuted[newIdx] = trackedTrackProps[oldIdx];
+      }
+      trackedTrackProps = permuted;
+    }
+    set((s) => {
+      const nextTrackIdx = s.selectedTrackIndex !== null && s.selectedTrackIndex >= 0 && s.selectedTrackIndex < indexMap.length
+        ? indexMap[s.selectedTrackIndex]
+        : s.selectedTrackIndex;
+      const nextKeys = s.selectedKeys.length > 0 ? remapKeyRefsByTrackMap(s.selectedKeys, indexMap) : s.selectedKeys;
+      const keysChanged = nextKeys !== s.selectedKeys
+        && (nextKeys.length !== s.selectedKeys.length || nextKeys.some((r, i) => r.trackIndex !== s.selectedKeys[i].trackIndex));
+      if (nextTrackIdx === s.selectedTrackIndex && !keysChanged) return s;
+      return { selectedTrackIndex: nextTrackIdx, selectedKeys: nextKeys };
+    });
+  },
+  reconcileWithAnimDoc: (animPath, clip) => {
+    const nextKey = animPath ? canonicalDocKey(animPath) : null;
+    if (!nextKey || !clip) return;
+    const nextTracks = clip.tracks ?? [];
+    const nextProps = nextTracks.map((t) => t.property);
+
+    if (trackedAnimKey !== nextKey) {
+      trackedAnimKey = nextKey;
+      trackedTrackProps = nextProps;
+      return;
+    }
+
+    const prevProps = trackedTrackProps;
+    const sameOrder = prevProps.length === nextProps.length && prevProps.every((p, i) => p === nextProps[i]);
+    trackedTrackProps = nextProps;
+
+    set((s) => {
+      let nextSelectedTrackIndex = s.selectedTrackIndex;
+      let nextSelectedKeys = s.selectedKeys;
+
+      if (!sameOrder) {
+        // Remap selection by unique track.property across Undo/Redo and cross-tab inline reorders.
+        const propToNewIdx = new Map<string, number>();
+        nextProps.forEach((prop, idx) => {
+          if (!propToNewIdx.has(prop)) propToNewIdx.set(prop, idx);
+        });
+
+        if (s.selectedTrackIndex !== null) {
+          const oldProp = prevProps[s.selectedTrackIndex];
+          const mapped = oldProp !== undefined ? propToNewIdx.get(oldProp) : undefined;
+          nextSelectedTrackIndex = mapped !== undefined ? mapped : null;
+        }
+
+        if (s.selectedKeys.length > 0) {
+          const mappedKeys: KeyRef[] = [];
+          for (const r of s.selectedKeys) {
+            const oldProp = prevProps[r.trackIndex];
+            const mappedTi = oldProp !== undefined ? propToNewIdx.get(oldProp) : undefined;
+            if (mappedTi === undefined) continue;
+            const keyCount = nextTracks[mappedTi]?.curve?.keys?.length ?? 0;
+            if (r.keyIndex >= 0 && r.keyIndex < keyCount) {
+              mappedKeys.push({ trackIndex: mappedTi, keyIndex: r.keyIndex });
+            }
+          }
+          nextSelectedKeys = mappedKeys;
+        }
+      } else {
+        if (nextSelectedTrackIndex !== null && (nextSelectedTrackIndex < 0 || nextSelectedTrackIndex >= nextTracks.length)) {
+          nextSelectedTrackIndex = null;
+        }
+        if (s.selectedKeys.length > 0) {
+          const validKeys = s.selectedKeys.filter((r) => (
+            r.trackIndex >= 0
+            && r.trackIndex < nextTracks.length
+            && r.keyIndex >= 0
+            && r.keyIndex < (nextTracks[r.trackIndex]?.curve?.keys?.length ?? 0)
+          ));
+          if (validKeys.length !== s.selectedKeys.length) nextSelectedKeys = validKeys;
+        }
+      }
+
+      const keysChanged = nextSelectedKeys !== s.selectedKeys
+        && (nextSelectedKeys.length !== s.selectedKeys.length
+          || nextSelectedKeys.some((r, i) => r.trackIndex !== s.selectedKeys[i]?.trackIndex || r.keyIndex !== s.selectedKeys[i]?.keyIndex));
+      if (nextSelectedTrackIndex === s.selectedTrackIndex && !keysChanged) return s;
+      return { selectedTrackIndex: nextSelectedTrackIndex, selectedKeys: nextSelectedKeys };
+    });
+  },
   setSelectedBoneName: (selectedBoneName) => { set({ selectedBoneName }); requestViewportRedraw(); },
   setHoveredBoneName: (hoveredBoneName) => {
     if (get().hoveredBoneName === hoveredBoneName) return;
@@ -312,6 +421,38 @@ registerAnimKeysReindexedListener((animKey) => {
     if (useAnimationStore.getState().selectedKeys.length > 0) {
       useAnimationStore.setState({ selectedKeys: [] });
     }
+  }
+});
+
+// Always track .anim track property order across Undo/Redo and cross-tab switches even when AnimationTimelinePanel is unmounted.
+useEditorStore.subscribe((ed, prev) => {
+  if (trackedAnimKey && ed.openTabs !== prev.openTabs) {
+    const wasOpen = prev.openTabs.some((t) => canonicalDocKey(t.path) === trackedAnimKey);
+    const stillOpen = ed.openTabs.some((t) => canonicalDocKey(t.path) === trackedAnimKey);
+    const isActive = ed.activeKind === 'anim' && ed.activeAssetPath !== null && canonicalDocKey(ed.activeAssetPath) === trackedAnimKey;
+    if (wasOpen && !stillOpen && !isActive) {
+      trackedAnimKey = null;
+      trackedTrackProps = [];
+    }
+  }
+
+  if (ed.activeKind !== 'anim' || !ed.document || !ed.activeAssetPath) return;
+  const clip = ed.document as AnimationClipData;
+  const nextKey = canonicalDocKey(ed.activeAssetPath);
+  const switchedToDifferentAnim = trackedAnimKey !== null && trackedAnimKey !== nextKey;
+
+  if (switchedToDifferentAnim) {
+    trackedAnimKey = nextKey;
+    trackedTrackProps = (clip.tracks ?? []).map((t) => t.property);
+    useAnimationStore.setState({
+      selectedKeys: [],
+      selectedTrackIndex: clip.tracks?.length ? 0 : null,
+    });
+    return;
+  }
+
+  if (ed.document !== prev.document || ed.activeAssetPath !== prev.activeAssetPath || ed.activeKind !== prev.activeKind) {
+    useAnimationStore.getState().reconcileWithAnimDoc(ed.activeAssetPath, clip);
   }
 });
 
@@ -410,7 +551,9 @@ export function useAnimationLifecycle(): void {
     if (++mountCount === 1) {
       const initEd = useEditorStore.getState();
       if (initEd.activeKind === 'anim' && initEd.document) {
-        useAnimationStore.setState({ workStart: 0, workEnd: frameToSec(Math.max(1, secToFrame((initEd.document as AnimationClipData).duration || 1))) });
+        const initClip = initEd.document as AnimationClipData;
+        useAnimationStore.getState().reconcileWithAnimDoc(initEd.activeAssetPath, initClip);
+        useAnimationStore.setState({ workStart: 0, workEnd: frameToSec(Math.max(1, secToFrame(initClip.duration || 1))) });
         void autoLoadSkeletonForAnim(initEd.activeAssetPath);
         if (canSyncAnim()) void pushFullAnimPreview();
       }
@@ -422,11 +565,23 @@ export function useAnimationLifecycle(): void {
           if (ed.activeKind !== 'anim') { useAnimationStore.setState({ playing: false, hoveredBoneName: null, ikNotice: null }); stopSyncIfActive(true); }
           else if (ed.document) {
             const clip = ed.document as AnimationClipData;
-            useAnimationStore.setState({
-              currentTime: 0, playing: false, selectedKeys: [], hoveredBoneName: null, ikNotice: null, expandedTracks: {},
-              selectedTrackIndex: clip.tracks?.length ? 0 : null,
-              workAreaEnabled: false, workStart: 0, workEnd: frameToSec(Math.max(1, secToFrame(clip.duration || 1))),
-            });
+            const nextKey = ed.activeAssetPath ? canonicalDocKey(ed.activeAssetPath) : null;
+            const returningToSameAnim = nextKey !== null && trackedAnimKey === nextKey;
+            if (returningToSameAnim) {
+              useAnimationStore.getState().reconcileWithAnimDoc(ed.activeAssetPath, clip);
+              useAnimationStore.setState({
+                playing: false, hoveredBoneName: null, ikNotice: null,
+                workEnd: frameToSec(Math.max(1, secToFrame(clip.duration || 1))),
+              });
+            } else {
+              trackedAnimKey = nextKey;
+              trackedTrackProps = (clip.tracks ?? []).map((t) => t.property);
+              useAnimationStore.setState({
+                currentTime: 0, playing: false, selectedKeys: [], hoveredBoneName: null, ikNotice: null, expandedTracks: {},
+                selectedTrackIndex: clip.tracks?.length ? 0 : null,
+                workAreaEnabled: false, workStart: 0, workEnd: frameToSec(Math.max(1, secToFrame(clip.duration || 1))),
+              });
+            }
             pushSeq++;
             cancelPendingScrub();
             previewPushed = false;

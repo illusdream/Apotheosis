@@ -1037,6 +1037,94 @@
   white-space: nowrap;
 }
 
+.tl-hdr-track.has-grip {
+  padding-left: 5px;
+}
+.tl-hdr-inline-track.has-grip {
+  padding-left: 16px;
+}
+.tl-seq.compact .tl-hdr-track.has-grip {
+  padding-left: 3px;
+}
+.tl-seq.compact .tl-hdr-inline-track.has-grip {
+  padding-left: 12px;
+}
+
+/* Native pointer drag-and-drop reorder handle, source highlight & 2px insertion line */
+.tl-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 18px;
+  margin-left: -1px;
+  border-radius: 2px;
+  color: var(--text-dim);
+  opacity: 0;
+  cursor: grab;
+  flex-shrink: 0;
+  transition: opacity 100ms ease, color 100ms ease, background-color 100ms ease;
+}
+.tl-hdr-slot:hover .tl-drag-handle,
+.tl-hdr-slot.active .tl-drag-handle,
+.tl-hdr-slot:focus-within .tl-drag-handle,
+.tl-hdr-track:hover .tl-drag-handle,
+.tl-hdr-track.active .tl-drag-handle,
+.tl-hdr-track:focus-within .tl-drag-handle,
+.tl-hdr-inline-track:hover .tl-drag-handle,
+.tl-hdr-inline-track.active .tl-drag-handle,
+.tl-hdr-inline-track:focus-within .tl-drag-handle,
+.tl-drag-handle.dragging {
+  opacity: 0.72;
+}
+.tl-drag-handle:hover {
+  opacity: 1;
+  color: var(--text);
+  background: rgba(15, 23, 42, 0.06);
+}
+.tl-drag-handle.dragging {
+  opacity: 1;
+  cursor: grabbing;
+  color: #2563EB;
+}
+.tl-drag-handle.disabled {
+  cursor: not-allowed;
+  opacity: 0;
+}
+.tl-hdr-slot:hover .tl-drag-handle.disabled,
+.tl-hdr-track:hover .tl-drag-handle.disabled,
+.tl-hdr-inline-track:hover .tl-drag-handle.disabled {
+  opacity: 0.3;
+  color: var(--text-dim);
+  background: transparent;
+}
+
+.tl-reorder-source {
+  opacity: 0.48 !important;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.45);
+}
+
+.tl-reorder-indicator {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: #2563EB;
+  pointer-events: none;
+  z-index: 20;
+  box-shadow: 0 0 4px rgba(37, 99, 235, 0.45);
+}
+.tl-reorder-indicator::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563EB;
+}
+
 .tl-picker-empty {
   padding: 18px 10px;
   text-align: center;

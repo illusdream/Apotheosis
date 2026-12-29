@@ -5,12 +5,15 @@ import type {
   TimelineEventNodeData, TimelineInputData, TimelinePolymorphicNodeSchema,
   TimelineTrackData, TimelineWindowNodeData,
 } from '../../types/assets';
-import { deleteKeyframes } from '../animation/animationEval';
+import { deleteKeyframes, remapKeyRefsByTrackMap, reorderAnimationTracks } from '../animation/animationEval';
+import { useDrawerUiStore, type CurveYRange } from '../animation/AnimationInlineCurveDrawer';
 import { EDITOR_FPS, FRAME_SEC, frameToSec, secToFrame } from '../../utils/frameTime';
+import { computeKeyPermutation, computeReferencePermutation, reorderArray } from '../../utils/reorder';
 import {
   basenameOf, cloneJsonValue, computeTimelineDuration, createAnimationClip, createEventNode, createWindowNode,
   getNodeTypeId, getTrackAtScope, getTracksForScope, makeInlineClipKey, makePinnedTrackKey, normalizeWrapMode,
-  parsePinnedTrackKey, snapTime, toCanonicalAssetPath, type TimelineSelection, type TrackScope,
+  parsePinnedTrackKey, remapInlineCurveKeyAfterInputMove, remapInlineCurveKeyAfterTrackMove, snapTime,
+  toCanonicalAssetPath, type TimelineSelection, type TrackScope,
 } from './timelineTypes';
 
 export const TIMELINE_FPS = EDITOR_FPS;
@@ -73,6 +76,7 @@ interface TimelineModuleState {
   expandedInlineClips: Record<string, string>;
   expandedInlineCurves: Record<string, true>;
   inlineActiveChannels: Record<string, string>;
+  inlineCustomYRanges: Record<string, CurveYRange | null>;
   viewFilter: TimelineViewFilter;
   searchQuery: string;
   pinnedTrackKeys: Record<string, true>;
@@ -107,9 +111,13 @@ interface TimelineModuleState {
   collapseInlineClip: (clipKey: string) => void;
   toggleInlineCurveExpanded: (curveKey: string) => void;
   setInlineActiveChannel: (curveKey: string, channel: string) => void;
+  setInlineCustomYRange: (curveKey: string, range: CurveYRange | null) => void;
   pruneInlineAfterClipDelete: (inputIdx: number, trackIdx: number, deletedItemIdx: number) => void;
   pruneInlineAfterTrackDelete: (scope: TrackScope, deletedTrackIdx: number) => void;
   pruneInlineAfterInputDelete: (deletedInputIdx: number) => void;
+  remapStateAfterTrackMove: (scope: TrackScope, indexMap: readonly number[]) => void;
+  remapStateAfterInputMove: (indexMap: readonly number[]) => void;
+  remapInlineSelectionAfterAnimTrackMove: (inputIdx: number, trackIdx: number, itemIdx: number, trackIndexMap: readonly number[], animPath?: string) => void;
   togglePinTrack: (scope: TrackScope, trackIdx: number) => void;
   clearPinnedTracks: () => void;
   setViewFilter: (viewFilter: TimelineViewFilter) => void;
@@ -134,9 +142,9 @@ function parseInlineClipKey(clipKey: string): { inputIdx: number; trackIdx: numb
 }
 
 function remapInlineMaps(
-  state: Pick<TimelineModuleState, 'expandedInlineClips' | 'expandedInlineCurves' | 'inlineActiveChannels'>,
+  state: Pick<TimelineModuleState, 'expandedInlineClips' | 'expandedInlineCurves' | 'inlineActiveChannels' | 'inlineCustomYRanges'>,
   remapClipKey: (parsed: { inputIdx: number; trackIdx: number; itemIdx: number }) => string | null,
-): Pick<TimelineModuleState, 'expandedInlineClips' | 'expandedInlineCurves' | 'inlineActiveChannels'> {
+): Pick<TimelineModuleState, 'expandedInlineClips' | 'expandedInlineCurves' | 'inlineActiveChannels' | 'inlineCustomYRanges'> {
   const expandedInlineClips: Record<string, string> = {};
   for (const [ck, animKey] of Object.entries(state.expandedInlineClips)) {
     const p = parseInlineClipKey(ck);
@@ -160,7 +168,12 @@ function remapInlineMaps(
     const nk = remapCurveKey(k);
     if (nk) inlineActiveChannels[nk] = v;
   }
-  return { expandedInlineClips, expandedInlineCurves, inlineActiveChannels };
+  const inlineCustomYRanges: Record<string, CurveYRange | null> = {};
+  for (const [k, v] of Object.entries(state.inlineCustomYRanges)) {
+    const nk = remapCurveKey(k);
+    if (nk) inlineCustomYRanges[nk] = v;
+  }
+  return { expandedInlineClips, expandedInlineCurves, inlineActiveChannels, inlineCustomYRanges };
 }
 
 function collectTrackLocations(doc: TimelineData | null | undefined): Map<TimelineTrackData, { scope: TrackScope; trackIdx: number }> {
@@ -235,7 +248,7 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   snapEnabled: true, snapFrames: 1, pxPerSec: 160, scrollX: 0,
   liveSyncNonce: 0, liveSyncFireEvents: false, liveSyncFromTime: null, scrubNonce: 0,
   globalCollapsed: false, collapsedInputs: {}, animDurations: {},
-  expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
+  expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {}, inlineCustomYRanges: {},
   viewFilter: 'all', searchQuery: '', pinnedTrackKeys: {}, pinnedTrackRefs: {},
   headerWidth: loadStoredHeaderWidth(), compactMode: loadStoredCompactMode(),
   pendingNodeCreate: null, clipboard: null,
@@ -313,11 +326,29 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
       nextChannels[curveKey] = ch;
     }
 
+    const nextYRanges: Record<string, CurveYRange | null> = {};
+    for (const [curveKey, range] of Object.entries(s.inlineCustomYRanges)) {
+      const sep = curveKey.indexOf('::');
+      const ck = sep >= 0 ? curveKey.slice(0, sep) : '';
+      const prop = sep >= 0 ? curveKey.slice(sep + 2) : '';
+      if (!ck || !(ck in nextClips)) {
+        changed = true;
+        continue;
+      }
+      const validProps = validPropsByClip.get(ck);
+      if (validProps && !validProps.has(prop)) {
+        changed = true;
+        continue;
+      }
+      nextYRanges[curveKey] = range;
+    }
+
     if (!changed) return s;
     return {
       expandedInlineClips: nextClips,
       expandedInlineCurves: nextCurves,
       inlineActiveChannels: nextChannels,
+      inlineCustomYRanges: nextYRanges,
     };
   }),
   reconcilePinnedTracks: (nextDoc, prevDoc = null, sameDocument = true) => set((s) => {
@@ -472,6 +503,14 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
         curvesChanged = true;
       }
     }
+    let yRangesChanged = false;
+    const nextYRanges = { ...s.inlineCustomYRanges };
+    for (const k of Object.keys(nextYRanges)) {
+      if (k.startsWith(prefix)) {
+        delete nextYRanges[k];
+        yRangesChanged = true;
+      }
+    }
     let nextSel = s.selection;
     if (
       (s.selection.kind === 'inlineAnimTrack' || s.selection.kind === 'inlineAnimKeys')
@@ -487,6 +526,7 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     return {
       expandedInlineClips: nextClips,
       ...(curvesChanged ? { expandedInlineCurves: nextCurves } : {}),
+      ...(yRangesChanged ? { inlineCustomYRanges: nextYRanges } : {}),
       selection: nextSel,
     };
   }),
@@ -500,6 +540,9 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
   }),
   setInlineActiveChannel: (curveKey, channel) => set((s) => (
     s.inlineActiveChannels[curveKey] === channel ? s : { inlineActiveChannels: { ...s.inlineActiveChannels, [curveKey]: channel } }
+  )),
+  setInlineCustomYRange: (curveKey, range) => set((s) => (
+    s.inlineCustomYRanges[curveKey] === range ? s : { inlineCustomYRanges: { ...s.inlineCustomYRanges, [curveKey]: range } }
   )),
   pruneInlineAfterClipDelete: (inputIdx, trackIdx, deletedItemIdx) => set((s) => remapInlineMaps(s, (p) => {
     if (p.inputIdx !== inputIdx || p.trackIdx !== trackIdx) return makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx);
@@ -519,6 +562,120 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     if (p.inputIdx === deletedInputIdx) return null;
     return makeInlineClipKey(p.inputIdx > deletedInputIdx ? p.inputIdx - 1 : p.inputIdx, p.trackIdx, p.itemIdx);
   })),
+  remapStateAfterTrackMove: (scope, indexMap) => {
+    set((s) => {
+      const mapIdx = (idx: number) => (idx >= 0 && idx < indexMap.length ? indexMap[idx] : idx);
+
+      let nextSel = s.selection;
+      if ((nextSel.kind === 'track' || nextSel.kind === 'event' || nextSel.kind === 'window') && nextSel.scope === scope) {
+        const mapped = mapIdx(nextSel.trackIdx);
+        if (mapped !== nextSel.trackIdx) nextSel = { ...nextSel, trackIdx: mapped };
+      } else if (
+        typeof scope === 'number'
+        && (nextSel.kind === 'animationClip' || nextSel.kind === 'inlineAnimTrack' || nextSel.kind === 'inlineAnimKeys')
+        && nextSel.inputIdx === scope
+      ) {
+        const mapped = mapIdx(nextSel.trackIdx);
+        if (mapped !== nextSel.trackIdx) nextSel = { ...nextSel, trackIdx: mapped };
+      }
+
+      const inlinePatch = typeof scope === 'number'
+        ? remapInlineMaps(s, (p) => (
+          p.inputIdx === scope
+            ? makeInlineClipKey(p.inputIdx, mapIdx(p.trackIdx), p.itemIdx)
+            : makeInlineClipKey(p.inputIdx, p.trackIdx, p.itemIdx)
+        ))
+        : null;
+
+      // Remap pinned track keys atomically alongside their object reference sets so reconcilePinnedTracks never drops them.
+      let pinnedChanged = false;
+      const nextPinnedKeys: Record<string, true> = {};
+      const nextPinnedRefs: Record<string, Set<TimelineTrackData>> = {};
+      for (const oldKey of Object.keys(s.pinnedTrackKeys)) {
+        const parsed = parsePinnedTrackKey(oldKey);
+        const nextKey = parsed && parsed.scope === scope ? makePinnedTrackKey(scope, mapIdx(parsed.trackIdx)) : oldKey;
+        if (nextKey !== oldKey) pinnedChanged = true;
+        nextPinnedKeys[nextKey] = true;
+        if (s.pinnedTrackRefs[oldKey]) nextPinnedRefs[nextKey] = s.pinnedTrackRefs[oldKey];
+      }
+
+      return {
+        ...(nextSel !== s.selection ? { selection: nextSel } : {}),
+        ...(inlinePatch ?? {}),
+        ...(pinnedChanged ? { pinnedTrackKeys: nextPinnedKeys, pinnedTrackRefs: nextPinnedRefs } : {}),
+      };
+    });
+    if (typeof scope === 'number') {
+      useDrawerUiStore.getState().remapDrawerKeys((k) => remapInlineCurveKeyAfterTrackMove(k, scope, indexMap));
+    }
+  },
+  remapStateAfterInputMove: (indexMap) => {
+    set((s) => {
+      const mapIdx = (idx: number) => (idx >= 0 && idx < indexMap.length ? indexMap[idx] : idx);
+
+      let nextSel = s.selection;
+      if (nextSel.kind === 'input' || nextSel.kind === 'animationClip' || nextSel.kind === 'inlineAnimTrack' || nextSel.kind === 'inlineAnimKeys') {
+        const mapped = mapIdx(nextSel.inputIdx);
+        if (mapped !== nextSel.inputIdx) nextSel = { ...nextSel, inputIdx: mapped };
+      } else if ((nextSel.kind === 'track' || nextSel.kind === 'event' || nextSel.kind === 'window') && typeof nextSel.scope === 'number') {
+        const mapped = mapIdx(nextSel.scope);
+        if (mapped !== nextSel.scope) nextSel = { ...nextSel, scope: mapped };
+      }
+
+      const inlinePatch = remapInlineMaps(s, (p) => makeInlineClipKey(mapIdx(p.inputIdx), p.trackIdx, p.itemIdx));
+
+      let nextClipboard = s.clipboard;
+      const activeDocPath = useEditorStore.getState().activeAssetPath;
+      if (nextClipboard && nextClipboard.sourceDocPath === activeDocPath) {
+        if (nextClipboard.kind === 'animationClip') {
+          const mapped = mapIdx(nextClipboard.sourceInputIdx);
+          if (mapped !== nextClipboard.sourceInputIdx) nextClipboard = { ...nextClipboard, sourceInputIdx: mapped };
+        } else if (typeof nextClipboard.sourceScope === 'number') {
+          const mapped = mapIdx(nextClipboard.sourceScope);
+          if (mapped !== nextClipboard.sourceScope) nextClipboard = { ...nextClipboard, sourceScope: mapped };
+        }
+      }
+
+      let pinnedChanged = false;
+      const nextPinnedKeys: Record<string, true> = {};
+      const nextPinnedRefs: Record<string, Set<TimelineTrackData>> = {};
+      for (const oldKey of Object.keys(s.pinnedTrackKeys)) {
+        const parsed = parsePinnedTrackKey(oldKey);
+        const nextKey = parsed && typeof parsed.scope === 'number'
+          ? makePinnedTrackKey(mapIdx(parsed.scope), parsed.trackIdx)
+          : oldKey;
+        if (nextKey !== oldKey) pinnedChanged = true;
+        nextPinnedKeys[nextKey] = true;
+        if (s.pinnedTrackRefs[oldKey]) nextPinnedRefs[nextKey] = s.pinnedTrackRefs[oldKey];
+      }
+
+      return {
+        ...(nextSel !== s.selection ? { selection: nextSel } : {}),
+        ...inlinePatch,
+        ...(nextClipboard !== s.clipboard ? { clipboard: nextClipboard } : {}),
+        ...(pinnedChanged ? { pinnedTrackKeys: nextPinnedKeys, pinnedTrackRefs: nextPinnedRefs } : {}),
+      };
+    });
+    useDrawerUiStore.getState().remapDrawerKeys((k) => remapInlineCurveKeyAfterInputMove(k, indexMap));
+  },
+  remapInlineSelectionAfterAnimTrackMove: (inputIdx, trackIdx, itemIdx, trackIndexMap, animPath) => set((s) => {
+    const sel = s.selection;
+    if (sel.kind !== 'inlineAnimTrack' && sel.kind !== 'inlineAnimKeys') return s;
+    const matchesClip = sel.inputIdx === inputIdx && sel.trackIdx === trackIdx && sel.itemIdx === itemIdx;
+    const matchesSharedAnim = Boolean(animPath && canonicalDocKey(sel.animPath) === canonicalDocKey(animPath));
+    if (!matchesClip && !matchesSharedAnim) return s;
+
+    if (sel.kind === 'inlineAnimTrack') {
+      const mapped = sel.animTrackIdx >= 0 && sel.animTrackIdx < trackIndexMap.length
+        ? trackIndexMap[sel.animTrackIdx]
+        : sel.animTrackIdx;
+      return mapped !== sel.animTrackIdx ? { selection: { ...sel, animTrackIdx: mapped } } : s;
+    }
+
+    const nextKeys = remapKeyRefsByTrackMap(sel.selectedKeys, trackIndexMap);
+    const changed = nextKeys.some((r, i) => r.trackIndex !== sel.selectedKeys[i]?.trackIndex);
+    return changed ? { selection: { ...sel, selectedKeys: nextKeys } } : s;
+  }),
   togglePinTrack: (scope, trackIdx) => set((s) => {
     const key = makePinnedTrackKey(scope, trackIdx);
     if (s.pinnedTrackKeys[key]) {
@@ -559,7 +716,7 @@ export const useTimelineStore = create<TimelineModuleState>((set, get) => ({
     selection: { kind: 'timeline' }, currentTime: 0, playing: false,
     liveSyncFireEvents: false, liveSyncFromTime: null, liveSyncNonce: s.liveSyncNonce + 1,
     scrollX: 0, pendingNodeCreate: null,
-    globalCollapsed: false, expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {},
+    globalCollapsed: false, expandedInlineClips: {}, expandedInlineCurves: {}, inlineActiveChannels: {}, inlineCustomYRanges: {},
     viewFilter: 'all', searchQuery: '', pinnedTrackKeys: {}, pinnedTrackRefs: {},
   })),
 }));
@@ -670,6 +827,7 @@ export function deleteInlineAnimTrack(animPath: string, animTrackIdx: number): b
       let changed = false;
       const nextCurves = { ...s.expandedInlineCurves };
       const nextChannels = { ...s.inlineActiveChannels };
+      const nextYRanges = { ...s.inlineCustomYRanges };
       for (const [ck, clipAnimKey] of Object.entries(s.expandedInlineClips)) {
         if (clipAnimKey !== targetAnimKey) continue;
         const curveKey = `${ck}::${deletedProp}`;
@@ -681,8 +839,12 @@ export function deleteInlineAnimTrack(animPath: string, animTrackIdx: number): b
           delete nextChannels[curveKey];
           changed = true;
         }
+        if (curveKey in nextYRanges) {
+          delete nextYRanges[curveKey];
+          changed = true;
+        }
       }
-      return changed ? { expandedInlineCurves: nextCurves, inlineActiveChannels: nextChannels } : s;
+      return changed ? { expandedInlineCurves: nextCurves, inlineActiveChannels: nextChannels, inlineCustomYRanges: nextYRanges } : s;
     });
   }
   return true;
@@ -1087,14 +1249,189 @@ registerAnimKeysReindexedListener((animKey) => {
   }
 });
 
-// Clear item-level selection on Undo / Redo to prevent index-shift mis-deletion, and reconcile inline/pin state on edits.
+// Guard flag so forward drag reorders do not trigger duplicate reference-permutation remapping inside the store subscriber.
+let suppressDocPermutationRemap = false;
+
+/** Reorder tracks within a single Timeline scope, atomically remapping UI/drawer state and recording one Undo entry. */
+export function reorderTimelineTracks(scope: TrackScope, fromRawIdx: number, insertSlot: number): boolean {
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  if (!doc) return false;
+  const tracks = scope === 'global' ? (doc.tracks ?? []) : (doc.inputs?.[scope]?.tracks ?? []);
+  const res = reorderArray(tracks, fromRawIdx, insertSlot);
+  if (!res) return false;
+
+  suppressDocPermutationRemap = true;
+  try {
+    useTimelineStore.getState().remapStateAfterTrackMove(scope, res.indexMap);
+    if (scope === 'global') {
+      updateTimelineDoc((prev) => {
+        const r = reorderArray(prev.tracks ?? [], fromRawIdx, insertSlot);
+        return r ? { ...prev, tracks: r.next } : prev;
+      }, true);
+    } else {
+      mutateInput(scope, (inp) => {
+        const r = reorderArray(inp.tracks ?? [], fromRawIdx, insertSlot);
+        return r ? { ...inp, tracks: r.next } : inp;
+      }, true);
+    }
+  } finally {
+    suppressDocPermutationRemap = false;
+  }
+  return true;
+}
+
+/** Reorder Timeline Input groups, atomically remapping UI/drawer/clipboard state and recording one Undo entry. */
+export function reorderTimelineInputs(fromInputIdx: number, insertSlot: number): boolean {
+  const ed = useEditorStore.getState();
+  const doc = ed.activeKind === 'timeline' && ed.document ? (ed.document as TimelineData) : null;
+  if (!doc) return false;
+  const res = reorderArray(doc.inputs ?? [], fromInputIdx, insertSlot);
+  if (!res) return false;
+
+  suppressDocPermutationRemap = true;
+  try {
+    useTimelineStore.getState().remapStateAfterInputMove(res.indexMap);
+    updateTimelineDoc((prev) => {
+      const r = reorderArray(prev.inputs ?? [], fromInputIdx, insertSlot);
+      return r ? { ...prev, inputs: r.next } : prev;
+    }, true);
+  } finally {
+    suppressDocPermutationRemap = false;
+  }
+  return true;
+}
+
+/** Reorder property sub-tracks of an inline-expanded .anim clip, remapping inline selection atomically. */
+export function reorderInlineAnimTracks(
+  inputIdx: number,
+  trackIdx: number,
+  itemIdx: number,
+  animPath: string,
+  fromAnimIdx: number,
+  insertSlot: number,
+  ownerTabKey?: string,
+): boolean {
+  const ed = useEditorStore.getState();
+  const entry = ed.getDocumentEntry(animPath);
+  const animDoc = entry?.kind === 'anim' ? (entry.document as AnimationClipData | null) : null;
+  if (!animDoc) return false;
+  const res = reorderAnimationTracks(animDoc, fromAnimIdx, insertSlot);
+  if (!res) return false;
+
+  suppressDocPermutationRemap = true;
+  try {
+    useTimelineStore.getState().remapInlineSelectionAfterAnimTrackMove(
+      inputIdx, trackIdx, itemIdx, res.indexMap, animPath,
+    );
+    return mutateInlineAnimDoc(animPath, (prev) => {
+      const r = reorderAnimationTracks(prev, fromAnimIdx, insertSlot);
+      return r ? r.nextClip : prev;
+    }, { recordUndo: true, ownerTabKey });
+  } finally {
+    suppressDocPermutationRemap = false;
+  }
+}
+
+function detectAndApplyTimelinePermutation(prevDoc: TimelineData, nextDoc: TimelineData): boolean {
+  const tl = useTimelineStore.getState();
+  let remapped = false;
+
+  const prevInputs = prevDoc.inputs ?? [];
+  const nextInputs = nextDoc.inputs ?? [];
+  const inputPerm = computeReferencePermutation(prevInputs, nextInputs);
+  if (inputPerm) {
+    tl.remapStateAfterInputMove(inputPerm);
+    remapped = true;
+  }
+
+  const prevGlobal = prevDoc.tracks ?? [];
+  const nextGlobal = nextDoc.tracks ?? [];
+  if (prevGlobal !== nextGlobal) {
+    const globalPerm = computeReferencePermutation(prevGlobal, nextGlobal);
+    if (globalPerm) {
+      tl.remapStateAfterTrackMove('global', globalPerm);
+      remapped = true;
+    }
+  }
+
+  if (inputPerm) {
+    for (let oldIdx = 0; oldIdx < prevInputs.length; oldIdx++) {
+      const newIdx = inputPerm[oldIdx];
+      const pTracks = prevInputs[oldIdx]?.tracks ?? [];
+      const nTracks = nextInputs[newIdx]?.tracks ?? [];
+      if (pTracks !== nTracks) {
+        const trackPerm = computeReferencePermutation(pTracks, nTracks);
+        if (trackPerm) {
+          tl.remapStateAfterTrackMove(newIdx, trackPerm);
+          remapped = true;
+        }
+      }
+    }
+  } else if (prevInputs.length === nextInputs.length) {
+    for (let i = 0; i < prevInputs.length; i++) {
+      const pTracks = prevInputs[i]?.tracks ?? [];
+      const nTracks = nextInputs[i]?.tracks ?? [];
+      if (pTracks !== nTracks) {
+        const trackPerm = computeReferencePermutation(pTracks, nTracks);
+        if (trackPerm) {
+          tl.remapStateAfterTrackMove(i, trackPerm);
+          remapped = true;
+        }
+      }
+    }
+  }
+
+  return remapped;
+}
+
+function findAnimDocInSnapshot(
+  state: ReturnType<typeof useEditorStore.getState>,
+  animPath: string,
+): AnimationClipData | null {
+  const key = canonicalDocKey(animPath);
+  if (!key) return null;
+  const tab = state.openTabs.find((t) => canonicalDocKey(t.path) === key);
+  if (tab) return tab.kind === 'anim' ? (tab.document as AnimationClipData | null) : null;
+  const linked = state.linkedDocs[key];
+  return linked && linked.kind === 'anim' ? (linked.document as AnimationClipData | null) : null;
+}
+
+function detectAndApplyInlineAnimPermutation(
+  state: ReturnType<typeof useEditorStore.getState>,
+  prev: ReturnType<typeof useEditorStore.getState>,
+): boolean {
+  const tl = useTimelineStore.getState();
+  const sel = tl.selection;
+  if (sel.kind !== 'inlineAnimTrack' && sel.kind !== 'inlineAnimKeys') return false;
+  const prevAnim = findAnimDocInSnapshot(prev, sel.animPath);
+  const nextAnim = findAnimDocInSnapshot(state, sel.animPath);
+  if (!prevAnim || !nextAnim || prevAnim === nextAnim) return false;
+  const perm = computeReferencePermutation(prevAnim.tracks ?? [], nextAnim.tracks ?? [])
+    ?? computeKeyPermutation(prevAnim.tracks ?? [], nextAnim.tracks ?? [], (t) => t.property);
+  if (!perm) return false;
+  tl.remapInlineSelectionAfterAnimTrackMove(sel.inputIdx, sel.trackIdx, sel.itemIdx, perm, sel.animPath);
+  return true;
+}
+
+// Clear item-level selection on non-reorder Undo / Redo, and auto-remap pure reference permutations on Undo / Redo.
 useEditorStore.subscribe((state, prev) => {
   if (state.activeKind !== 'timeline') return;
   const tlDoc = (state.document as TimelineData | null) ?? null;
   const prevTlDoc = prev.activeKind === 'timeline' ? ((prev.document as TimelineData | null) ?? null) : null;
   const sameDoc = state.activeAssetPath === prev.activeAssetPath && prev.activeKind === 'timeline';
+
+  let didPermutationRemap = false;
+  if (!suppressDocPermutationRemap && sameDoc) {
+    if (state.document !== prev.document && prevTlDoc && tlDoc) {
+      didPermutationRemap = detectAndApplyTimelinePermutation(prevTlDoc, tlDoc);
+    } else if (state.document === prev.document && (state.linkedDocs !== prev.linkedDocs || state.openTabs !== prev.openTabs)) {
+      didPermutationRemap = detectAndApplyInlineAnimPermutation(state, prev);
+    }
+  }
+
   if (state.historyNonce !== prev.historyNonce) {
-    useTimelineStore.getState().validateSelection(tlDoc, true);
+    useTimelineStore.getState().validateSelection(tlDoc, !didPermutationRemap);
     useTimelineStore.getState().reconcileExpandedInline(tlDoc);
     if (state.document !== prev.document) {
       useTimelineStore.getState().reconcilePinnedTracks(tlDoc, prevTlDoc, sameDoc);

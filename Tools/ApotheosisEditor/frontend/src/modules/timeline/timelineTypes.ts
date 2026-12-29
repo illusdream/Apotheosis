@@ -8,6 +8,10 @@ import type {
 import type { KeyRef } from '../animation/animationEval';
 import type { CurveTimeTransform } from '../animation/AnimationInlineCurveDrawer';
 import { EDITOR_FPS, frameToSec, secToFrame, secToSignedFrame, snapFrame } from '../../utils/frameTime';
+export {
+  buildMoveIndexMap, computeKeyPermutation, computeReferencePermutation, remapRecordKeys,
+  reorderArray, resolveVisibleReorderSlot, type ReorderArrayResult,
+} from '../../utils/reorder';
 
 export type SafeWrapMode = 'Clamp' | 'Loop';
 export type TrackKind = TimelineTrackData['kind'];
@@ -547,4 +551,43 @@ export function flattenInputInheritanceTree(nodes: readonly TimelineInputTreeNod
   };
   walk(nodes);
   return out;
+}
+
+function parseStrictNonNegInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+/** Remap an inline curve/drawer key (`inputIdx:trackIdx:itemIdx::property`) after reordering tracks within `scope`. */
+export function remapInlineCurveKeyAfterTrackMove(key: string, scope: TrackScope, indexMap: readonly number[]): string {
+  if (typeof scope !== 'number') return key;
+  const sep = key.indexOf('::');
+  if (sep < 0) return key;
+  const parts = key.slice(0, sep).split(':');
+  if (parts.length !== 3) return key;
+  const inputIdx = parseStrictNonNegInt(parts[0]);
+  const trackIdx = parseStrictNonNegInt(parts[1]);
+  const itemIdx = parseStrictNonNegInt(parts[2]);
+  if (inputIdx === null || trackIdx === null || itemIdx === null) return key;
+  if (inputIdx !== scope || trackIdx >= indexMap.length) return key;
+  const nextTrackIdx = indexMap[trackIdx];
+  if (nextTrackIdx === undefined || nextTrackIdx === trackIdx) return key;
+  return `${makeInlineClipKey(inputIdx, nextTrackIdx, itemIdx)}${key.slice(sep)}`;
+}
+
+/** Remap an inline curve/drawer key (`inputIdx:trackIdx:itemIdx::property`) after reordering `doc.inputs`. */
+export function remapInlineCurveKeyAfterInputMove(key: string, indexMap: readonly number[]): string {
+  const sep = key.indexOf('::');
+  if (sep < 0) return key;
+  const parts = key.slice(0, sep).split(':');
+  if (parts.length !== 3) return key;
+  const inputIdx = parseStrictNonNegInt(parts[0]);
+  const trackIdx = parseStrictNonNegInt(parts[1]);
+  const itemIdx = parseStrictNonNegInt(parts[2]);
+  if (inputIdx === null || trackIdx === null || itemIdx === null) return key;
+  if (inputIdx >= indexMap.length) return key;
+  const nextInputIdx = indexMap[inputIdx];
+  if (nextInputIdx === undefined || nextInputIdx === inputIdx) return key;
+  return `${makeInlineClipKey(nextInputIdx, trackIdx, itemIdx)}${key.slice(sep)}`;
 }

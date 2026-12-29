@@ -14,6 +14,7 @@ import {
   writeChannelValue, type KeyRef, type UiInterpMode,
 } from './animationEval';
 import { EDITOR_FPS, formatFrameWithSec, frameToSec, secToFrame, snapFrame } from '../../utils/frameTime';
+import { remapRecordKeys } from '../../utils/reorder';
 
 export const DRAWER_H = 216;
 export const INLINE_DRAWER_H = 150;
@@ -35,9 +36,10 @@ interface DrawerUiStore {
   setResizingKey: (key: string | null) => void;
   setVisibleChannels: (key: string, mask: boolean[]) => void;
   setActiveChannel: (key: string, ch: number) => void;
+  remapDrawerKeys: (mapKey: (key: string) => string) => void;
 }
 
-const useDrawerUiStore = create<DrawerUiStore>((set) => ({
+export const useDrawerUiStore = create<DrawerUiStore>((set) => ({
   heights: {},
   resizingKey: null,
   visibleChannels: {},
@@ -49,6 +51,21 @@ const useDrawerUiStore = create<DrawerUiStore>((set) => ({
   setResizingKey: (resizingKey) => set({ resizingKey }),
   setVisibleChannels: (key, mask) => set((s) => ({ visibleChannels: { ...s.visibleChannels, [key]: mask } })),
   setActiveChannel: (key, ch) => set((s) => (s.activeChannels[key] === ch ? s : { activeChannels: { ...s.activeChannels, [key]: ch } })),
+  remapDrawerKeys: (mapKey) => set((s) => {
+    const heights = remapRecordKeys(s.heights, mapKey);
+    const visibleChannels = remapRecordKeys(s.visibleChannels, mapKey);
+    const activeChannels = remapRecordKeys(s.activeChannels, mapKey);
+    const resizingKey = s.resizingKey !== null ? mapKey(s.resizingKey) : null;
+    if (
+      heights === s.heights
+      && visibleChannels === s.visibleChannels
+      && activeChannels === s.activeChannels
+      && resizingKey === s.resizingKey
+    ) {
+      return s;
+    }
+    return { heights, visibleChannels, activeChannels, resizingKey };
+  }),
 }));
 
 export function useDrawerHeights(): Readonly<Record<string, number>> {

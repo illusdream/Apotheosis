@@ -4,7 +4,7 @@ import {
   ActionIcon, Button, Divider, Group, Menu, Select, Switch, Text, Tooltip,
 } from '@mantine/core';
 import {
-  ChevronDown, ChevronRight, Eraser, Eye, EyeOff, Magnet, Maximize2, Pause, Play, Plus, Repeat, RotateCcw,
+  ChevronDown, ChevronRight, Eraser, Eye, EyeOff, GripVertical, Magnet, Maximize2, Pause, Play, Plus, Repeat, RotateCcw,
   Search, SkipBack, StepBack, StepForward, Trash2, X, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import { FrameNumberInput } from '../../components/FrameNumberInput';
@@ -18,7 +18,7 @@ import {
 import { AnimationAddTrackModal, QUICK_MENU_PRESETS, type TrackAddRequest } from './AnimationAddTrackModal';
 import {
   defaultValueForType, deleteKeyframes, evaluateTrack, getNumericChannels, moveKeyframesByDelta,
-  normalizeWrap, readChannelValue, toUiInterpMode, trackColor, upsertTrackKeyframe,
+  normalizeWrap, readChannelValue, reorderAnimationTracks, toUiInterpMode, trackColor, upsertTrackKeyframe,
   type KeyRef,
 } from './animationEval';
 import {
@@ -75,16 +75,64 @@ function formatFrameTick(frame: number, majorFrames: number): string {
 const sameRef = (a: KeyRef, b: KeyRef) => a.trackIndex === b.trackIndex && a.keyIndex === b.keyIndex;
 const hasRef = (list: KeyRef[], r: KeyRef) => list.some((x) => sameRef(x, r));
 
-function bindDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent) => void): void {
-  const handleUp = (ev: PointerEvent) => {
+function bindDrag(onMove: (ev: PointerEvent) => void, onUp?: (ev: PointerEvent | null) => void): () => void {
+  let settled = false;
+  const teardown = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', handleUp);
     window.removeEventListener('pointercancel', handleUp);
+    window.removeEventListener('blur', handleAbort);
+  };
+  const handleUp = (ev: PointerEvent) => {
+    if (settled) return;
+    settled = true;
+    teardown();
     onUp?.(ev);
+  };
+  const handleAbort = () => {
+    if (settled) return;
+    settled = true;
+    teardown();
+    onUp?.(null);
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', handleUp);
   window.addEventListener('pointercancel', handleUp);
+  window.addEventListener('blur', handleAbort);
+  return handleAbort;
+}
+
+const ANIM_REORDER_DRAG_THRESHOLD_PX = 4;
+
+interface AnimTrackReorderState {
+  fromIdx: number;
+  insertSlot: number | null;
+  indicatorY: number | null;
+}
+
+function computeAnimReorderPlacement(
+  fromIdx: number,
+  clientY: number,
+  container: HTMLElement,
+): { insertSlot: number | null; indicatorY: number | null } {
+  const nodes = Array.from(container.querySelectorAll<HTMLElement>('[data-reorder-anim-track]'));
+  if (nodes.length <= 1) return { insertSlot: null, indicatorY: null };
+  const containerTop = container.getBoundingClientRect().top;
+  const rects = nodes.map((el) => el.getBoundingClientRect());
+  let slot = rects.length;
+  for (let i = 0; i < rects.length; i++) {
+    if (clientY < (rects[i].top + rects[i].bottom) * 0.5) {
+      slot = i;
+      break;
+    }
+  }
+  if (slot === fromIdx || slot === fromIdx + 1) return { insertSlot: null, indicatorY: null };
+  const rawY = slot === 0
+    ? rects[0].top - containerTop
+    : slot >= rects.length
+      ? rects[rects.length - 1].bottom - containerTop
+      : rects[slot].top - containerTop;
+  return { insertSlot: slot, indicatorY: Math.max(0, Math.round(rawY) - 1) };
 }
 
 function initialTrackValue(property: string, type: KnownValueType): unknown {
@@ -335,6 +383,10 @@ export function AnimationTimelinePanel() {
 
   const rulerHostRef = useRef<HTMLDivElement>(null);
   const dopeLanesRef = useRef<HTMLDivElement>(null);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
+  const scrollInnerRef = useRef<HTMLDivElement>(null);
+  const activeReorderCleanupRef = useRef<(() => void) | null>(null);
+  const isMountedRef = useRef(true);
 
   const [rulerWidth, setRulerWidth] = useState(800);
   const [lanesWidth, setLanesWidth] = useState(800);
@@ -345,13 +397,26 @@ export function AnimationTimelinePanel() {
   const [addOpen, setAddOpen] = useState(false);
   const [trackChannels, setTrackChannels] = useState<Record<string, number>>({});
   const [customYRanges, setCustomYRanges] = useState<Record<string, CurveYRange | null>>({});
+  const [reorderDrag, setReorderDrag] = useState<AnimTrackReorderState | null>(null);
   const drawerHeights = useDrawerHeights();
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      activeReorderCleanupRef.current?.();
+      activeReorderCleanupRef.current = null;
+    };
+  }, []);
 
   // Reset per-track local curve state when switching animation asset.
   useEffect(() => {
+    activeReorderCleanupRef.current?.();
+    activeReorderCleanupRef.current = null;
     setTrackChannels({});
     setCustomYRanges({});
     setDraftDuration(null);
+    setReorderDrag(null);
   }, [activeAssetPath]);
 
   const tracks = doc?.tracks ?? [];
@@ -624,6 +689,120 @@ export function AnimationTimelinePanel() {
     );
   }, [setScrollX]);
 
+  const startTrackReorderDrag = useCallback((e: React.PointerEvent, fromIdx: number) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    activeReorderCleanupRef.current?.();
+
+    const initEd = useEditorStore.getState();
+    const lockedActivePath = initEd.activeAssetPath;
+    const lockedHistoryNonce = initEd.historyNonce;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let latestClientY = startY;
+    let activated = false;
+    let cancelled = false;
+    let latestInsertSlot: number | null = null;
+    let hasRenderedDrag = false;
+    let lastRenderedSlot: number | null = null;
+    let lastRenderedIndicatorY: number | null = null;
+
+    let abortDrag: () => void = () => {};
+    const onEscKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      cancelled = true;
+      abortDrag();
+    };
+    window.addEventListener('keydown', onEscKeyDown, true);
+
+    const recomputePlacement = (clientY: number) => {
+      const container = scrollInnerRef.current;
+      if (!container) return;
+      const placement = computeAnimReorderPlacement(fromIdx, clientY, container);
+      latestInsertSlot = placement.insertSlot;
+      if (
+        !hasRenderedDrag
+        || placement.insertSlot !== lastRenderedSlot
+        || placement.indicatorY !== lastRenderedIndicatorY
+      ) {
+        hasRenderedDrag = true;
+        lastRenderedSlot = placement.insertSlot;
+        lastRenderedIndicatorY = placement.indicatorY;
+        if (isMountedRef.current) {
+          setReorderDrag({ fromIdx, insertSlot: placement.insertSlot, indicatorY: placement.indicatorY });
+        }
+      }
+    };
+
+    const scrollEl = scrollBodyRef.current;
+    const onScroll = () => {
+      if (!activated || cancelled) return;
+      recomputePlacement(latestClientY);
+    };
+    scrollEl?.addEventListener('scroll', onScroll, { passive: true });
+
+    abortDrag = bindDrag(
+      (ev) => {
+        const liveEd = useEditorStore.getState();
+        if (liveEd.historyNonce !== lockedHistoryNonce || liveEd.activeAssetPath !== lockedActivePath) {
+          cancelled = true;
+          abortDrag();
+          return;
+        }
+        latestClientY = ev.clientY;
+        if (!activated) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) <= ANIM_REORDER_DRAG_THRESHOLD_PX) return;
+          activated = true;
+          setAddOpen(false);
+          document.body.style.cursor = 'grabbing';
+          document.body.style.userSelect = 'none';
+        }
+        const curScrollEl = scrollBodyRef.current;
+        if (curScrollEl) {
+          const sr = curScrollEl.getBoundingClientRect();
+          if (latestClientY < sr.top + 24) curScrollEl.scrollTop = Math.max(0, curScrollEl.scrollTop - 12);
+          else if (latestClientY > sr.bottom - 24) curScrollEl.scrollTop += 12;
+        }
+        recomputePlacement(latestClientY);
+      },
+      (ev) => {
+        window.removeEventListener('keydown', onEscKeyDown, true);
+        scrollEl?.removeEventListener('scroll', onScroll);
+        if (activeReorderCleanupRef.current === abortDrag) activeReorderCleanupRef.current = null;
+        if (activated) {
+          document.body.style.cursor = '';
+          document.body.style.userSelect = '';
+        }
+        if (activated && !cancelled && ev !== null && ev.type === 'pointerup') {
+          latestClientY = ev.clientY;
+          const container = scrollInnerRef.current;
+          if (container) {
+            latestInsertSlot = computeAnimReorderPlacement(fromIdx, latestClientY, container).insertSlot;
+          }
+        }
+        if (isMountedRef.current) setReorderDrag(null);
+        if (activated && !cancelled && ev !== null && ev.type === 'pointerup' && latestInsertSlot !== null) {
+          const curEd = useEditorStore.getState();
+          if (curEd.historyNonce !== lockedHistoryNonce || curEd.activeAssetPath !== lockedActivePath) return;
+          const curDoc = curEd.activeKind === 'anim' ? (curEd.document as AnimationClipData | null) : null;
+          if (!curDoc) return;
+          const res = reorderAnimationTracks(curDoc, fromIdx, latestInsertSlot);
+          if (!res) return;
+          useAnimationStore.getState().remapStateAfterTrackMove(res.indexMap, res.nextClip.tracks.map((t) => t.property));
+          updateDocument<AnimationClipData>((prev) => {
+            const r = reorderAnimationTracks(prev, fromIdx, latestInsertSlot!);
+            return r ? r.nextClip : prev;
+          }, { recordUndo: true });
+          requestViewportRedraw();
+        }
+      },
+    );
+    activeReorderCleanupRef.current = abortDrag;
+  }, [updateDocument]);
+
   if (!doc) {
     return (
       <div className="panel">
@@ -763,10 +942,11 @@ export function AnimationTimelinePanel() {
         setMarquee({ x0, y0, x1: ev.clientX - r.left, y1: ev.clientY - r.top });
       },
       (ev) => {
+        setMarquee(null);
+        if (!ev) return;
         const r = host.getBoundingClientRect();
         const x1 = ev.clientX - r.left;
         const y1 = ev.clientY - r.top;
-        setMarquee(null);
         if (Math.hypot(x1 - x0, y1 - y0) < 4) return;
         const minX = Math.min(x0, x1);
         const maxX = Math.max(x0, x1);
@@ -1184,7 +1364,7 @@ export function AnimationTimelinePanel() {
         </div>
 
         {/* Single Unified Vertical Scroll Area for Track Labels + Inline Curve Drawers */}
-        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', position: 'relative', background: '#FAFBFD' }}>
+        <div ref={scrollBodyRef} style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', position: 'relative', background: '#FAFBFD' }}>
           {tracks.length === 0 ? (
             <div className="panel-empty" style={{ minHeight: 110 }}>
               <Text size="xs" c="dimmed">暂无属性轨道</Text>
@@ -1198,7 +1378,7 @@ export function AnimationTimelinePanel() {
               <Button variant="default" onClick={() => setSearchQuery('')}>清除过滤</Button>
             </div>
           ) : (
-            <div style={{ display: 'flex', minHeight: '100%' }}>
+            <div ref={scrollInnerRef} style={{ position: 'relative', display: 'flex', minHeight: '100%' }}>
               {/* Left Column: Track Header Rows + Expanded Inline Curve Headers */}
               <div style={{ width: HEADER_W, flexShrink: 0, borderRight: '1px solid var(--border)', background: '#FFFFFF' }}>
                 {rowLayouts.map(({ tr, ti, expanded }) => {
@@ -1208,14 +1388,17 @@ export function AnimationTimelinePanel() {
                   const boneMatch = tr.property.match(/^([^.]+)\.(Position|Rotation|Scale)$/);
                   const dimmed = soloTrack ? !solo : disabled;
                   const activeCh = trackChannels[tr.property] ?? 0;
+                  const isAnimReorderBlocked = searchQuery.trim().length > 0;
+                  const showAnimGrip = tracks.length > 1;
+                  const isAnimDragSource = reorderDrag?.fromIdx === ti;
 
                   return (
-                    <Fragment key={`${tr.property}-${ti}`}>
+                    <div key={`${tr.property}-${ti}`} data-reorder-anim-track={ti}>
                       <div
-                        className={`tree-row anim-track-row${active ? ' active' : ''}`}
+                        className={`tree-row anim-track-row${active ? ' active' : ''}${isAnimDragSource ? ' anim-reorder-source' : ''}`}
                         style={{
                           height: ROW_H,
-                          paddingLeft: 3,
+                          paddingLeft: showAnimGrip ? 2 : 3,
                           paddingRight: 4,
                           gap: 3,
                           borderBottom: '1px solid var(--border-subtle)',
@@ -1227,6 +1410,20 @@ export function AnimationTimelinePanel() {
                         onMouseEnter={() => { if (boneMatch) setHoveredBoneName(boneMatch[1]); }}
                         onMouseLeave={() => { if (boneMatch) setHoveredBoneName(null); }}
                       >
+                        {showAnimGrip && (
+                          <span
+                            className={`anim-drag-handle${isAnimReorderBlocked ? ' disabled' : ''}${isAnimDragSource ? ' dragging' : ''}`}
+                            title={isAnimReorderBlocked ? '清空搜索过滤后可拖拽排序' : '上下拖拽调整属性轨顺序'}
+                            onClick={(e) => e.stopPropagation()}
+                            onDoubleClick={(e) => e.stopPropagation()}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              if (!isAnimReorderBlocked) startTrackReorderDrag(e, ti);
+                            }}
+                          >
+                            <GripVertical size={10.5} />
+                          </span>
+                        )}
                         <Tooltip label={expanded ? '收起内联曲线' : '展开内联曲线 (双击轨道头)'}>
                           <ActionIcon
                             variant="subtle"
@@ -1313,7 +1510,7 @@ export function AnimationTimelinePanel() {
                           onFitY={() => handleChangeCustomY(tr.property, null)}
                         />
                       )}
-                    </Fragment>
+                    </div>
                   );
                 })}
               </div>
@@ -1367,10 +1564,12 @@ export function AnimationTimelinePanel() {
                   const solo = soloTrack === tr.property;
                   const dimmed = soloTrack ? !solo : disabled;
                   const activeCh = trackChannels[tr.property] ?? 0;
+                  const isAnimLaneDragSource = reorderDrag?.fromIdx === ti;
 
                   return (
                     <Fragment key={`${tr.property}-${ti}`}>
                       <div
+                        className={isAnimLaneDragSource ? 'anim-reorder-source' : undefined}
                         onDoubleClick={(e) => insertKeyOnRow(e, tr)}
                         style={{
                           position: 'relative',
@@ -1469,6 +1668,10 @@ export function AnimationTimelinePanel() {
                   }}
                 />
               </div>
+
+              {reorderDrag !== null && reorderDrag.indicatorY !== null && (
+                <div className="anim-reorder-indicator" style={{ top: reorderDrag.indicatorY }} />
+              )}
             </div>
           )}
         </div>
